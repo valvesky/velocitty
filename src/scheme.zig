@@ -44,8 +44,11 @@
 //! Unknown keys and tables (including array tables) are skipped without
 //! interpreting their values; this is not a full TOML validator.
 //!
-//! `load` overlays user config then the current Omarchy theme so SIGUSR can
-//! re-read colors and font without a restart. Unset family uses fontconfig
+//! `load` overlays user config then the current desktop theme so SIGUSR can
+//! re-read colors and font without a restart. Desktop themes are Omarchy's
+//! and vici's (`$XDG_CONFIG_HOME/vici/current/theme/colors.toml`, the same
+//! format); inside a vici session (`XDG_CURRENT_DESKTOP=vici`) vici's wins,
+//! elsewhere Omarchy's. Unset family uses fontconfig
 //! `monospace` (`omarchy font current`). Size falls back to Alacritty, then
 //! 9 pt if the Omarchy theme's colors.toml exists, otherwise 8 pt.
 
@@ -182,17 +185,39 @@ pub fn loadFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ?Config {
     return cfg;
 }
 
-/// User config, then Omarchy current theme (theme colors win when present).
+/// User config, then the desktop themes (theme colors win when present):
+/// vici's and Omarchy's, the current desktop's last.
 pub fn load(io: std.Io, gpa: std.mem.Allocator) Config {
     var cfg: Config = .{};
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     var cbufs: ConfigBufs = undefined;
     if (userConfigPath(io, &cbufs)) |path| overlayFile(io, gpa, path, &cfg);
     overlayFile(io, gpa, "config.toml", &cfg);
+    const vici_last = inViciSession();
+    if (!vici_last) overlayVici(io, gpa, &buf, &cfg);
     if (omarchyThemePath(&buf, "colors.toml")) |path| overlayFile(io, gpa, path, &cfg);
     if (omarchyThemePath(&buf, "alacritty.toml")) |path| overlayFile(io, gpa, path, &cfg);
+    if (vici_last) overlayVici(io, gpa, &buf, &cfg);
     fillUnsetFont(io, gpa, &buf, &cfg);
     return cfg;
+}
+
+fn overlayVici(io: std.Io, gpa: std.mem.Allocator, buf: []u8, cfg: *Config) void {
+    if (viciThemePath(buf, "colors.toml")) |path| overlayFile(io, gpa, path, cfg);
+}
+
+/// vici (an Arch + X11 desktop) exports XDG_CURRENT_DESKTOP=vici in its session.
+fn inViciSession() bool {
+    return isViciDesktop(envSpan("XDG_CURRENT_DESKTOP"));
+}
+
+fn isViciDesktop(desktop: ?[]const u8) bool {
+    const d = desktop orelse return false;
+    var it = std.mem.splitScalar(u8, d, ':');
+    while (it.next()) |name| {
+        if (std.ascii.eqlIgnoreCase(name, "vici")) return true;
+    }
+    return false;
 }
 
 fn fillUnsetFont(io: std.Io, gpa: std.mem.Allocator, buf: []u8, cfg: *Config) void {
@@ -232,6 +257,7 @@ pub fn watchStamp(io: std.Io) u64 {
     if (omarchyCurrentPath(&buf, "theme.name")) |path| stamp = mix(stamp, fileStamp(io, path));
     if (omarchyThemePath(&buf, "colors.toml")) |path| stamp = mix(stamp, fileStamp(io, path));
     if (omarchyThemePath(&buf, "alacritty.toml")) |path| stamp = mix(stamp, fileStamp(io, path));
+    if (viciThemePath(&buf, "colors.toml")) |path| stamp = mix(stamp, fileStamp(io, path));
     if (fontconfigPath(&buf)) |path| stamp = mix(stamp, fileStamp(io, path));
     if (xdgConfigPath(&buf, "alacritty/alacritty.toml")) |path| stamp = mix(stamp, fileStamp(io, path));
     return stamp;
@@ -348,6 +374,15 @@ fn omarchyThemePath(buf: []u8, name: []const u8) ?[]u8 {
         return std.fmt.bufPrint(buf, "{s}/.local/state/omarchy/current/theme/{s}", .{ home, name }) catch null;
     }
     return null;
+}
+
+/// vici keeps its current theme at $XDG_CONFIG_HOME/vici/current/theme
+/// (a symlink to the theme directory, swapped by `vici theme set`).
+fn viciThemePath(buf: []u8, name: []const u8) ?[]u8 {
+    if (builtin.os.tag != .linux) return null;
+    var rel: [64]u8 = undefined;
+    const r = std.fmt.bufPrint(&rel, "vici/current/theme/{s}", .{name}) catch return null;
+    return xdgConfigPath(buf, r);
 }
 
 fn fontconfigPath(buf: []u8) ?[]u8 {
@@ -1044,6 +1079,16 @@ test "alacritty primary cursor" {
     try std.testing.expectEqual(@as(u8, 0xaa), s.cursor.r);
     try std.testing.expectEqual(@as(u8, 0x11), s.palette[0].r);
     try std.testing.expectEqual(@as(u8, 0xee), s.palette[7].r);
+}
+
+test "vici session detection" {
+    try std.testing.expect(isViciDesktop("vici"));
+    try std.testing.expect(isViciDesktop("VICI"));
+    try std.testing.expect(isViciDesktop("GNOME:vici"));
+    try std.testing.expect(!isViciDesktop("Hyprland"));
+    try std.testing.expect(!isViciDesktop("vicious"));
+    try std.testing.expect(!isViciDesktop(""));
+    try std.testing.expect(!isViciDesktop(null));
 }
 
 test "omarchy colors.toml" {
