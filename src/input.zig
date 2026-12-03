@@ -175,6 +175,7 @@ fn encodeLegacy(
         .backspace => {
             if (mods.ctrl and !mods.alt and !mods.super) return "\x08";
             if (onlyAlt(mods)) return "\x1b\x7f";
+            if (m == 2 and modify_other_keys < 2) return "\x7f";
             if (any and modify_other_keys >= 1) return mok(127, m, buf);
             return "\x7f";
         },
@@ -519,4 +520,10 @@ test "mouse encodings distinguish no-button motion and offset urxvt buttons" {
     const urxvt: Modes = .{ .mouse_urxvt = true, .cols = 8, .rows = 2 };
     try std.testing.expectEqualStrings("\x1b[32;1;1M", mouse(urxvt, .{ .button = .left, .press = true, .motion = false, .x = 0, .y = 0, .mods = .{} }, 0, 0, 8, 16, &buf));
     try std.testing.expectEqualStrings("\x1b[35;1;1M", mouse(urxvt, .{ .button = .left, .press = false, .motion = false, .x = 0, .y = 0, .mods = .{} }, 0, 0, 8, 16, &buf));
+}
+
+test "shift+backspace sends DEL unless modifyOtherKeys is 2" {
+    var buf: [64]u8 = undefined;
+    try std.testing.expectEqualStrings("\x7f", enc(.backspace, .{ .shift = true }, 0, 1, 0, &buf));
+    try std.testing.expectEqualStrings("\x1b[27;2;127~", enc(.backspace, .{ .shift = true }, 0, 2, 0, &buf));
 }
