@@ -60,6 +60,8 @@ test "every source file with tests is listed above" {
         if (!std.mem.startsWith(u8, source, "test ") and std.mem.indexOf(u8, source, "\ntest ") == null) continue;
         var buf: [256]u8 = undefined;
         const import = try std.fmt.bufPrint(&buf, "@import(\"{s}\")", .{entry.path});
+        // Imports use '/' on every OS; the walk gives Windows separators there.
+        std.mem.replaceScalar(u8, import, '\\', '/');
         if (std.mem.indexOf(u8, list, import) == null) {
             std.debug.print("src/{s} has tests but src/tests.zig does not import it\n", .{entry.path});
             return error.TestNotListed;
