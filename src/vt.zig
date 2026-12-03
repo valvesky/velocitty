@@ -8,6 +8,7 @@ const Kitty = @import("kitty.zig");
 const CsiSeq = @import("csi.zig");
 const Esc = @import("esc.zig");
 const Osc = @import("osc.zig");
+const Link = @import("link.zig");
 const Dcs = @import("dcs.zig");
 const C0 = @import("c0.zig");
 const Grapheme = @import("type/grapheme.zig");
@@ -20,6 +21,7 @@ pub const Color = GridMod.Color;
 pub const Scheme = GridMod.Scheme;
 pub const Attrs = GridMod.Attrs;
 pub const Cell = GridMod.Cell;
+const placeholder_cp = Kitty.placeholder;
 pub const Style = GridMod.Style;
 pub const StyleId = GridMod.StyleId;
 pub const Styles = GridMod.Styles;
@@ -155,6 +157,14 @@ pub const VtState = struct {
     table: [256]Color = undefined,
     ul_color: Color = .{ .r = 0, .g = 0, .b = 0 },
     ul_set: bool = false,
+    /// Palette index of the last indexed foreground SGR (`38;5;N`, 30-37,
+    /// 90-97), for kitty Unicode placeholders, whose image id is that
+    /// index. Holds only while the pen's fg is still `fg_index_color` on
+    /// grid `fg_index_which`; otherwise the id is the fg's RGB.
+    fg_index: u8 = 0,
+    fg_index_set: bool = false,
+    fg_index_which: u1 = 0,
+    fg_index_color: Color = .{ .r = 0, .g = 0, .b = 0 },
     color_stack: [16]ColorSnap = undefined,
     color_stack_size: u8 = 0,
     color_stack_idx: u8 = 0,
@@ -198,6 +208,10 @@ pub const VtState = struct {
     kitty: Kitty.Store,
     storage: []u8,
     reply: std.ArrayListUnmanaged(u8) = .empty,
+    /// OSC 8 targets the cells' styles name (see `Link.Table`).
+    hyperlinks: Link.Table = .{},
+    /// The open OSC 8 link's id while `flags.osc8` (0: none or unstored).
+    link_id: u24 = 0,
 
     pub fn init(allocator: std.mem.Allocator, cols: u16, rows: u16, scrollback: u32, storage: []u8) !VtState {
         const styles = try Styles.create(allocator);
@@ -231,6 +245,7 @@ pub const VtState = struct {
 
     pub fn deinit(self: *VtState) void {
         self.reply.deinit(self.allocator);
+        self.hyperlinks.deinit(self.allocator);
         self.title.deinit(self.allocator);
         self.cwd.deinit(self.allocator);
         self.app_id.deinit(self.allocator);
@@ -250,6 +265,7 @@ pub const VtState = struct {
     pub fn reset(self: *VtState) void {
         self.which = 0;
         self.flags = .{};
+        self.link_id = 0;
         self.cursor_style = .block;
         self.mouse = .off;
         self.modify_other_keys = 1;
@@ -770,8 +786,41 @@ pub const VtState = struct {
         j.state = .{};
         if (self.ghost) return;
         slot.codepoint = self.styles.internCluster(buf[0..n]);
+        if (j.base == placeholder_cp) self.stampPlaceholder(slot);
         g.noteWrite(j.row, j.col + 1);
         self.markDirty(j.row);
+    }
+
+    /// A kitty Unicode placeholder got its diacritics: record the image id
+    /// the pen's foreground names in the cell's style (see `Style.image`).
+    fn stampPlaceholder(self: *VtState, slot: *Cell) void {
+        var st = self.styles.of(slot.*);
+        const id = self.placeholderId();
+        if (st.image == id and !st.attrs.link) return;
+        // `image` holds one id: a placeholder drops its hyperlink.
+        st.image = id;
+        st.attrs.link = false;
+        slot.style = self.styles.intern(st);
+    }
+
+    /// Low 24 bits of the image id the pen's foreground names: the palette
+    /// index of an indexed SGR, else the color as 0xRRGGBB.
+    fn placeholderId(self: *const VtState) u24 {
+        const fg = self.gridConst().fg;
+        if (self.fg_index_set and self.fg_index_which == self.which and std.meta.eql(fg, self.fg_index_color)) return self.fg_index;
+        return (@as(u24, fg.r) << 16) | (@as(u24, fg.g) << 8) | fg.b;
+    }
+
+    /// Indexed foreground SGR: set the pen and remember the index.
+    pub fn setFgIndex(self: *VtState, idx: u32) void {
+        const c = self.colorIndex(idx);
+        const g = self.grid();
+        g.fg = c;
+        g.attrs.fg_explicit = true;
+        self.fg_index = @intCast(@min(idx, 255));
+        self.fg_index_set = true;
+        self.fg_index_which = self.which;
+        self.fg_index_color = c;
     }
 
     /// Mode 2027 on: `cp` continues the open cluster (no UAX #29 break).
@@ -804,6 +853,7 @@ pub const VtState = struct {
         @memcpy(buf[0..n], cur[0..n]);
         buf[n] = cp;
         slot.codepoint = self.styles.internCluster(buf[0 .. n + 1]);
+        if (j.base == placeholder_cp) self.stampPlaceholder(slot);
         g.noteWrite(j.row, j.col + 1);
         self.markDirty(j.row);
     }
@@ -1220,6 +1270,11 @@ pub const VtState = struct {
         return a;
     }
 
+    /// The pen's `Style.image`: the open hyperlink's id (see `Link.Table`).
+    fn penLink(self: *const VtState) u24 {
+        return if (self.flags.osc8) self.link_id else 0;
+    }
+
     fn penUl(self: *const VtState) GridMod.Rgb {
         if (!self.ul_set) return .{};
         return .{ .r = self.ul_color.r, .g = self.ul_color.g, .b = self.ul_color.b };
@@ -1229,7 +1284,7 @@ pub const VtState = struct {
     /// underline-color state.
     pub fn penStyle(self: *const VtState) Style {
         const g = self.gridConst();
-        return .{ .fg = g.fg, .bg = g.bg, .ul = self.penUl(), .attrs = self.paintAttrs() };
+        return .{ .fg = g.fg, .bg = g.bg, .ul = self.penUl(), .attrs = self.paintAttrs(), .image = self.penLink() };
     }
 
     /// `penStyle`'s id: a lookup in the table's memo of recent interns unless
@@ -1596,12 +1651,10 @@ pub const VtState = struct {
         if (rest.len == 0) return 0;
         if (rest[0] == 5) {
             if (rest.len < 2) return rest.len;
-            const c = self.colorIndex(rest[1]);
             if (fg) {
-                self.grid().fg = c;
-                self.grid().attrs.fg_explicit = true;
+                self.setFgIndex(rest[1]);
             } else {
-                self.grid().bg = c;
+                self.grid().bg = self.colorIndex(rest[1]);
                 self.grid().attrs.bg_explicit = true;
             }
             return 2;
@@ -2133,7 +2186,7 @@ pub const VtState = struct {
         g.scroll_top = 0;
         g.scroll_bottom = self.rows - 1;
         // The pen without its underline color (only the flag).
-        const id = self.styles.intern(.{ .attrs = self.paintAttrs(), .fg = g.fg, .bg = g.bg });
+        const id = self.styles.intern(.{ .attrs = self.paintAttrs(), .fg = g.fg, .bg = g.bg, .image = self.penLink() });
         var r: u16 = 0;
         while (r < self.rows) : (r += 1) {
             GridMod.fillCells(g.rowSlice(r, self.cols), .{ .codepoint = 'E', .style = id });
@@ -2277,7 +2330,7 @@ pub const VtState = struct {
         if (!((ch >= 32 and ch < 126) or ch >= 160)) return;
         const area = self.rectArea(params, 1) orelse return;
         const g = self.grid();
-        const id = self.styles.intern(.{ .attrs = self.paintAttrs(), .fg = g.fg, .bg = g.bg });
+        const id = self.styles.intern(.{ .attrs = self.paintAttrs(), .fg = g.fg, .bg = g.bg, .image = self.penLink() });
         var r = area.top;
         while (r <= area.bottom) : (r += 1) {
             var c = area.left;
@@ -3215,6 +3268,51 @@ test "only kitty commands that change images mark every line dirty" {
     // Deleting the image is a change again.
     vt.feedKitty("\x1b_Ga=d,d=I,i=8,q=2;\x1b\\", true, null);
     try std.testing.expect(vt.lineDirty(0) and vt.lineDirty(7));
+}
+
+test "claude code image probe sees a kitty-graphics terminal" {
+    // Claude Code 2.1 enables kitty Unicode placeholder images only when the
+    // graphics query is answered and XTVERSION names kitty (>= 0.28) or
+    // ghostty; the DA1 sentinel must come last. Its probe, byte for byte:
+    const t = try TestTerm.create(10, 4);
+    defer t.destroy();
+    t.feed("\x1b[>0q\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
+    try std.testing.expectEqualStrings(
+        "\x1bP>|ghostty\x1b\\" ++ "\x1b_Gi=31;OK\x1b\\" ++ "\x1b[?62;22;28c",
+        t.vt.reply.items,
+    );
+}
+
+test "kitty unicode placeholders keep the image id their fg names" {
+    const t = try TestTerm.create(10, 6);
+    defer t.destroy();
+    t.vt.cell_px_w = 4;
+    t.vt.cell_px_h = 4;
+    // A virtual placement (U=1) is not on the grid and leaves the cursor.
+    t.feed("\x1b_Ga=T,U=1,q=2,f=32,s=2,v=1,i=42,c=2,r=1;/wAA/wAA//8=\x1b\\");
+    try t.expectCursor(0, 0, false);
+    try std.testing.expect(t.vt.kitty.virtualFor(42, 0) != null);
+    try std.testing.expectEqual(@as(usize, 0), t.vt.kitty.placements.items.len);
+    // 38;5;N names image N (its resolved RGB would not).
+    t.feed("\x1b[38;5;42m\u{10EEEE}\u{305}\u{305}\u{10EEEE}\u{305}\u{30D}\x1b[39m");
+    try t.expectCursor(0, 2, false);
+    try std.testing.expectEqual(@as(u24, 42), t.vt.styleOf(t.vt.cell(0, 0)).image);
+    try std.testing.expectEqual(@as(u24, 42), t.vt.styleOf(t.vt.cell(0, 1)).image);
+    // 38;2 names it by RGB, also after an indexed color it replaced.
+    t.feed("\r\n\x1b[38;2;0;1;2m\u{10EEEE}\u{305}\u{305}");
+    try std.testing.expectEqual(@as(u24, 0x000102), t.vt.styleOf(t.vt.cell(1, 0)).image);
+    t.feed("\r\n\x1b[38;5;42m\x1b[38;2;9;9;9m\u{10EEEE}\u{305}\u{305}");
+    try std.testing.expectEqual(@as(u24, 0x090909), t.vt.styleOf(t.vt.cell(2, 0)).image);
+    // Mode 2027 joins the same way.
+    t.feed("\r\n\x1b[?2027h\x1b[38;5;42m\u{10EEEE}\u{305}\u{305}\x1b[?2027l");
+    try std.testing.expectEqual(@as(u24, 42), t.vt.styleOf(t.vt.cell(3, 0)).image);
+    // Other clusters in that color are plain text.
+    t.feed("\r\n\x1b[38;5;42me\u{301}");
+    try std.testing.expectEqual(@as(u24, 0), t.vt.styleOf(t.vt.cell(4, 0)).image);
+    // Deleting the image (d=I) drops its virtual placement.
+    t.feed("\x1b_Ga=d,d=I,i=42,q=2\x1b\\");
+    try std.testing.expect(t.vt.kitty.virtualFor(42, 0) == null);
+    try std.testing.expect(t.vt.kitty.find(42) == null);
 }
 
 test "image cursor insertion point survives reflow through blank cells" {

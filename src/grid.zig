@@ -74,7 +74,11 @@ pub const Style = packed struct(u128) {
     /// Underline color, used when `attrs.ul_color` is set.
     ul: Rgb = .{},
     attrs: Attrs = .{},
-    _pad: u24 = 0,
+    /// Kitty Unicode placeholder (U+10EEEE) cells: the low 24 bits of the
+    /// image id their foreground SGR named (`38;5;N` keeps N, which the
+    /// resolved `fg` loses). With `attrs.link` (never on a placeholder):
+    /// the OSC 8 target's id in `VtState.hyperlinks`. 0 everywhere else.
+    image: u24 = 0,
 
     pub inline fn key(self: Style) u128 {
         return @bitCast(self);
@@ -233,7 +237,7 @@ pub const Styles = struct {
     const cache_bits = 5;
     const cache_len = 1 << cache_bits;
     const Entry = struct { key: u128, id: StyleId };
-    /// Never a real key: `Style._pad` is always zero.
+    /// Never a real key: `Attrs._padding` is always zero.
     const no_entry: Entry = .{ .key = std.math.maxInt(u128), .id = 0 };
     pub const Root = struct { cells: []Cell = &.{}, tail: []u64 = &.{} };
 

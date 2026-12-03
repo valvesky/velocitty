@@ -16,6 +16,54 @@ const max_images: usize = 64;
 pub const max_placements: usize = 64;
 const max_header: usize = 256;
 
+/// Kitty Unicode placeholder: a cell that shows one cell of a virtual
+/// placement (`U=1`). Its foreground color names the image (low 24 bits,
+/// `Style.image`); combining diacritics give the row, column and the id's
+/// high byte, in that order.
+pub const placeholder: u21 = 0x10EEEE;
+
+/// The placeholder diacritics in value order (kitty's
+/// rowcolumn-diacritics.txt): the n-th one stands for n.
+const diacritics = [_]u21{
+    0x0305, 0x030D, 0x030E, 0x0310, 0x0312, 0x033D, 0x033E, 0x033F, 0x0346, 0x034A, 0x034B, 0x034C,
+    0x0350, 0x0351, 0x0352, 0x0357, 0x035B, 0x0363, 0x0364, 0x0365, 0x0366, 0x0367, 0x0368, 0x0369,
+    0x036A, 0x036B, 0x036C, 0x036D, 0x036E, 0x036F, 0x0483, 0x0484, 0x0485, 0x0486, 0x0487, 0x0592,
+    0x0593, 0x0594, 0x0595, 0x0597, 0x0598, 0x0599, 0x059C, 0x059D, 0x059E, 0x059F, 0x05A0, 0x05A1,
+    0x05A8, 0x05A9, 0x05AB, 0x05AC, 0x05AF, 0x05C4, 0x0610, 0x0611, 0x0612, 0x0613, 0x0614, 0x0615,
+    0x0616, 0x0617, 0x0657, 0x0658, 0x0659, 0x065A, 0x065B, 0x065D, 0x065E, 0x06D6, 0x06D7, 0x06D8,
+    0x06D9, 0x06DA, 0x06DB, 0x06DC, 0x06DF, 0x06E0, 0x06E1, 0x06E2, 0x06E4, 0x06E7, 0x06E8, 0x06EB,
+    0x06EC, 0x0730, 0x0732, 0x0733, 0x0735, 0x0736, 0x073A, 0x073D, 0x073F, 0x0740, 0x0741, 0x0743,
+    0x0745, 0x0747, 0x0749, 0x074A, 0x07EB, 0x07EC, 0x07ED, 0x07EE, 0x07EF, 0x07F0, 0x07F1, 0x07F3,
+    0x0816, 0x0817, 0x0818, 0x0819, 0x081B, 0x081C, 0x081D, 0x081E, 0x081F, 0x0820, 0x0821, 0x0822,
+    0x0823, 0x0825, 0x0826, 0x0827, 0x0829, 0x082A, 0x082B, 0x082C, 0x082D, 0x0951, 0x0953, 0x0954,
+    0x0F82, 0x0F83, 0x0F86, 0x0F87, 0x135D, 0x135E, 0x135F, 0x17DD, 0x193A, 0x1A17, 0x1A75, 0x1A76,
+    0x1A77, 0x1A78, 0x1A79, 0x1A7A, 0x1A7B, 0x1A7C, 0x1B6B, 0x1B6D, 0x1B6E, 0x1B6F, 0x1B70, 0x1B71,
+    0x1B72, 0x1B73, 0x1CD0, 0x1CD1, 0x1CD2, 0x1CDA, 0x1CDB, 0x1CE0, 0x1DC0, 0x1DC1, 0x1DC3, 0x1DC4,
+    0x1DC5, 0x1DC6, 0x1DC7, 0x1DC8, 0x1DC9, 0x1DCB, 0x1DCC, 0x1DD1, 0x1DD2, 0x1DD3, 0x1DD4, 0x1DD5,
+    0x1DD6, 0x1DD7, 0x1DD8, 0x1DD9, 0x1DDA, 0x1DDB, 0x1DDC, 0x1DDD, 0x1DDE, 0x1DDF, 0x1DE0, 0x1DE1,
+    0x1DE2, 0x1DE3, 0x1DE4, 0x1DE5, 0x1DE6, 0x1DFE, 0x20D0, 0x20D1, 0x20D4, 0x20D5, 0x20D6, 0x20D7,
+    0x20DB, 0x20DC, 0x20E1, 0x20E7, 0x20E9, 0x20F0, 0x2CEF, 0x2CF0, 0x2CF1, 0x2DE0, 0x2DE1, 0x2DE2,
+    0x2DE3, 0x2DE4, 0x2DE5, 0x2DE6, 0x2DE7, 0x2DE8, 0x2DE9, 0x2DEA, 0x2DEB, 0x2DEC, 0x2DED, 0x2DEE,
+    0x2DEF, 0x2DF0, 0x2DF1, 0x2DF2, 0x2DF3, 0x2DF4, 0x2DF5, 0x2DF6, 0x2DF7, 0x2DF8, 0x2DF9, 0x2DFA,
+    0x2DFB, 0x2DFC, 0x2DFD, 0x2DFE, 0x2DFF, 0xA66F, 0xA67C, 0xA67D, 0xA6F0, 0xA6F1, 0xA8E0, 0xA8E1,
+    0xA8E2, 0xA8E3, 0xA8E4, 0xA8E5, 0xA8E6, 0xA8E7, 0xA8E8, 0xA8E9, 0xA8EA, 0xA8EB, 0xA8EC, 0xA8ED,
+    0xA8EE, 0xA8EF, 0xA8F0, 0xA8F1, 0xAAB0, 0xAAB2, 0xAAB3, 0xAAB7, 0xAAB8, 0xAABE, 0xAABF, 0xAAC1,
+    0xFE20, 0xFE21, 0xFE22, 0xFE23, 0xFE24, 0xFE25, 0xFE26, 0x10A0F, 0x10A38, 0x1D185, 0x1D186,
+    0x1D187, 0x1D188, 0x1D189, 0x1D1AA, 0x1D1AB, 0x1D1AC, 0x1D1AD, 0x1D242, 0x1D243, 0x1D244,
+};
+
+/// The number a placeholder diacritic stands for, or null.
+pub fn diacriticValue(cp: u32) ?u32 {
+    var lo: usize = 0;
+    var hi: usize = diacritics.len;
+    while (lo < hi) {
+        const mid = (lo + hi) / 2;
+        if (diacritics[mid] == cp) return @intCast(mid);
+        if (diacritics[mid] < cp) lo = mid + 1 else hi = mid;
+    }
+    return null;
+}
+
 /// A buffer holding the APC string being fed that the owner can give away
 /// (see `Store.feedDonor`): `take` returns the whole allocation (made with
 /// the allocator passed) that holds the string at `off..off + len`, or null.
@@ -47,6 +95,8 @@ pub const Command = struct {
     delete: u8 = 'a',
     quiet: u32 = 0,
     cursor_move: bool = true,
+    /// `U=1`: a virtual placement, shown only through placeholder cells.
+    virtual: bool = false,
     payload: []const u8 = &.{},
 };
 
@@ -199,6 +249,32 @@ pub const Placement = struct {
     }
 };
 
+/// A `U=1` placement: the image fitted into `columns` x `rows` cells,
+/// centered, drawn wherever placeholder cells name it. Not on the grid.
+pub const Virtual = struct {
+    image_id: u32,
+    place_id: u32,
+    columns: u32,
+    rows: u32,
+
+    /// The placement's size in cells (natural size where unset).
+    pub fn cells(self: Virtual, img: Image, cell_w: u32, cell_h: u32) struct { cols: u32, rows: u32 } {
+        const cw = @max(cell_w, 1);
+        const ch = @max(cell_h, 1);
+        var nc = self.columns;
+        var nr = self.rows;
+        if (nc == 0 and nr == 0) {
+            nc = (img.width + cw - 1) / cw;
+            nr = (img.height + ch - 1) / ch;
+        } else if (nc == 0 and img.height != 0) {
+            nc = @intCast(@min(max_dim, (@as(u64, nr) * ch * img.width / img.height + cw - 1) / cw));
+        } else if (nr == 0 and img.width != 0) {
+            nr = @intCast(@min(max_dim, (@as(u64, nc) * cw * img.height / img.width + ch - 1) / ch));
+        }
+        return .{ .cols = @max(nc, 1), .rows = @max(nr, 1) };
+    }
+};
+
 pub const Cursor = struct {
     row: u16 = 0,
     col: u16 = 0,
@@ -255,6 +331,7 @@ pub fn parse(bytes: []const u8) ?Command {
             'w' => cmd.src_w = std.fmt.parseUnsigned(u32, v, 10) catch 0,
             'h' => cmd.src_h = std.fmt.parseUnsigned(u32, v, 10) catch 0,
             'C' => cmd.cursor_move = !(v.len == 1 and v[0] == '1'),
+            'U' => cmd.virtual = v.len == 1 and v[0] == '1',
             'q' => cmd.quiet = std.fmt.parseUnsigned(u32, v, 10) catch 0,
             'd' => if (v.len == 1) {
                 cmd.delete = v[0];
@@ -271,6 +348,8 @@ pub const Store = struct {
     allocator: std.mem.Allocator,
     images: std.ArrayList(Image) = .empty,
     placements: std.ArrayList(Placement) = .empty,
+    /// `U=1` placements (at most `max_placements`).
+    virtuals: std.ArrayList(Virtual) = .empty,
     chunks: std.ArrayList(u8) = .empty,
     header: std.ArrayList(u8) = .empty,
     assembling: bool = false,
@@ -314,6 +393,7 @@ pub const Store = struct {
         self.header.deinit(self.allocator);
         self.chunks.deinit(self.allocator);
         self.placements.deinit(self.allocator);
+        self.virtuals.deinit(self.allocator);
         self.images.deinit(self.allocator);
         self.* = undefined;
     }
@@ -326,6 +406,7 @@ pub const Store = struct {
         for (self.images.items) |img| self.release(img);
         self.images.clearRetainingCapacity();
         self.placements.clearRetainingCapacity();
+        self.virtuals.clearRetainingCapacity();
         self.min_end = @splat(std.math.maxInt(i64));
         self.chunks.clearRetainingCapacity();
         self.header.clearRetainingCapacity();
@@ -369,7 +450,35 @@ pub const Store = struct {
         for (self.placements.items) |p| {
             if (p.image_id == id) return true;
         }
+        for (self.virtuals.items) |v| {
+            if (v.image_id == id) return true;
+        }
         return false;
+    }
+
+    /// The virtual placement placeholder cells naming `id` (and, when not
+    /// 0, `place_id`) show.
+    pub fn virtualFor(self: *const Store, id: u32, place_id: u32) ?Virtual {
+        for (self.virtuals.items) |v| {
+            if (v.image_id == id and (place_id == 0 or v.place_id == place_id)) return v;
+        }
+        return null;
+    }
+
+    fn placeVirtual(self: *Store, cmd: Command) void {
+        const v = Virtual{ .image_id = cmd.id, .place_id = cmd.place_id, .columns = cmd.columns, .rows = cmd.rows };
+        for (self.virtuals.items) |*old| {
+            if (old.image_id == cmd.id and old.place_id == cmd.place_id) {
+                old.* = v;
+                self.dirty = true;
+                return;
+            }
+        }
+        if (self.virtuals.items.len >= max_placements) _ = self.virtuals.orderedRemove(0);
+        self.virtuals.append(self.allocator, v) catch return;
+        if (self.findMut(cmd.id)) |img| img.placed = true;
+        self.gcUnplaced();
+        self.dirty = true;
     }
 
     /// History scrolled: drops placements whose last line is older than
@@ -475,6 +584,11 @@ pub const Store = struct {
         if (cmd.action == 'p') {
             if (self.find(cmd.id) == null) {
                 self.fail(cmd, "ENOENT:image not found");
+                return null;
+            }
+            if (cmd.virtual) {
+                self.placeVirtual(cmd);
+                self.ok(cmd);
                 return null;
             }
             self.place(cmd, cursor, which);
@@ -595,7 +709,9 @@ pub const Store = struct {
         placed.id = id;
         self.dirty = true;
         self.ok(placed);
-        if (cmd.action == 'T') {
+        if (cmd.action == 'T' and cmd.virtual) {
+            self.placeVirtual(placed);
+        } else if (cmd.action == 'T') {
             self.place(placed, cursor, which);
             return self.movedCursor(placed, cursor, cols, rows);
         }
@@ -660,8 +776,16 @@ pub const Store = struct {
     /// `0..rows` counted from absolute line `base`.
     pub fn decodeVisible(self: *Store, which: u1, base: i64, rows: u16, cell_h: u32) void {
         self.setCellSize(self.cell_w, cell_h);
-        var ids: [max_placements]u32 = undefined;
+        var ids: [2 * max_placements]u32 = undefined;
         var n: usize = 0;
+        // Placeholder cells may show a virtual placement anywhere.
+        for (self.virtuals.items) |v| {
+            const img = self.find(v.image_id) orelse continue;
+            if (img.pending == null) continue;
+            if (std.mem.indexOfScalar(u32, ids[0..n], v.image_id) != null) continue;
+            ids[n] = v.image_id;
+            n += 1;
+        }
         for (self.placements.items) |p| {
             if (p.screen != which) continue;
             const img = self.find(p.image_id) orelse continue;
@@ -879,6 +1003,7 @@ pub const Store = struct {
         self.chunks.clearAndFree(self.allocator);
         self.header.clearRetainingCapacity();
         const placements_before = self.placements.items.len;
+        const virtuals_before = self.virtuals.items.len;
         const images_before = self.images.items.len;
         var affected: [max_placements]u32 = undefined;
         var n: usize = 0;
@@ -907,7 +1032,8 @@ pub const Store = struct {
             if (kind == 'i' and !self.hasPlacement(cmd.id)) self.removeImage(cmd.id);
         }
         self.gcUnplaced();
-        if (self.placements.items.len == placements_before and self.images.items.len == images_before) return;
+        if (self.placements.items.len == placements_before and self.virtuals.items.len == virtuals_before and
+            self.images.items.len == images_before) return;
         self.placementsChanged(cursor.cell_w, cursor.cell_h);
     }
 
@@ -952,6 +1078,18 @@ pub const Store = struct {
                 _ = self.placements.orderedRemove(i);
             }
         }
+        self.removeVirtual(id, 0);
+    }
+
+    fn removeVirtual(self: *Store, id: u32, place_id: u32) void {
+        var i: usize = self.virtuals.items.len;
+        while (i > 0) {
+            i -= 1;
+            const v = self.virtuals.items[i];
+            if (v.image_id == id and (place_id == 0 or v.place_id == place_id)) {
+                _ = self.virtuals.orderedRemove(i);
+            }
+        }
     }
 
     fn removePlacement(self: *Store, id: u32, place_id: u32) void {
@@ -963,6 +1101,7 @@ pub const Store = struct {
                 _ = self.placements.orderedRemove(i);
             }
         }
+        self.removeVirtual(id, place_id);
     }
 
     fn removeAtCursor(self: *Store, cursor: Cursor, which: u1) void {

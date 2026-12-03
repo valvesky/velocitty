@@ -1,0 +1,25 @@
+pkgbase = velocitty-bin
+	pkgdesc = Lightning-fast, CPU-rendered terminal emulator (prebuilt release)
+	pkgver = 1.3.0.hotfix2
+	pkgrel = 1
+	url = https://github.com/valvesky/velocitty
+	arch = x86_64
+	arch = aarch64
+	license = MIT
+	depends = glibc
+	depends = fontconfig
+	depends = hicolor-icon-theme
+	optdepends = wayland: Wayland backend
+	optdepends = libx11: X11 backend
+	optdepends = libxkbcommon: keyboard layouts
+	optdepends = libpulse: audible bell
+	conflicts = velocitty
+	conflicts = velocitty-git
+	options = !strip
+	options = !debug
+	source_x86_64 = https://github.com/valvesky/velocitty/releases/download/v1.3.0-hotfix2/velocitty-1.3.0-hotfix2-x86_64-linux-gnu.tar.gz
+	sha256sums_x86_64 = 34fa128273a5bb4d3ef2297fa814f9feeabda809567fb105845a09921fc6fc54
+	source_aarch64 = https://github.com/valvesky/velocitty/releases/download/v1.3.0-hotfix2/velocitty-1.3.0-hotfix2-aarch64-linux-gnu.tar.gz
+	sha256sums_aarch64 = 983a5e54e2cd3353018900b6762bb8333b14bbe69be952275539d20f7d7d81c7
+
+pkgname = velocitty-bin

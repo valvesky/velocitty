@@ -110,6 +110,18 @@ When mouse reporting is enabled (DECSET 1000/1002/1003, SGR/urxvt/pixel
 modes), Shift+drag still selects instead of reporting. Middle-click pastes
 PRIMARY. Wheel events go to the application when reporting, otherwise scroll
 the primary screen history or send arrow keys on the alternate screen.
+.PP
+Plain-text http://, https:// and www. URLs (opened as http://www.) and
+OSC 8 hyperlinks are underlined;
+detected URLs are followed onto the next row when the line wraps.
+Ctrl+click opens the link with
+.BR xdg-open (1)
+on Linux (Ctrl+Shift+click while mouse reporting is on), and the pointer
+becomes a hand while Ctrl is held over one. A detected URL cut off by the
+bottom of a scrolled-back view does not open. An OSC 8 target opens only
+with an http, https, ftp, file or mailto scheme and plain URI characters;
+a mailto: target loses its ?query, and a file:// target opens only when its
+host is this machine's name and it is not an executable or launcher file.
 .SH CONFIGURATION
 Config uses a TOML subset, similar to Alacritty. Supported settings use bare
 table/key names and single-line quoted strings (including basic string escapes).
@@ -284,6 +296,15 @@ fallback. macOS: HOME locates both the Library and .config locations.
 .B GDK_SCALE ", " QT_SCALE_FACTOR
 Linux UI scale fallback when Hyprland scale is unavailable.
 .TP
+.B XDG_RUNTIME_DIR ", " HYPRLAND_INSTANCE_SIGNATURE
+Locate the Hyprland socket queried for the monitor scale and refresh rate.
+.TP
+.B VELOCITTY_STARTUP_TRACE
+When set, print one
+.B startup
+.I stage monotonic-nanoseconds
+line per startup stage to standard error.
+.TP
 .B TERM ", " COLORTERM ", " TERM_PROGRAM ", " KITTY_WINDOW_ID
 Set in the child. Incoming
 .B KITTY_LISTEN_ON
@@ -323,6 +344,11 @@ Linux Omarchy live theme (overlaid on user config).
 .TP
 .I $XDG_CONFIG_HOME/alacritty/alacritty.toml
 Font size fallback when unset.
+.TP
+.I $XDG_CACHE_HOME/velocitty/fonts
+Linux cache of fontconfig matches, re-checked against
+.BR fc-match (1)
+after each start. Safe to delete.
 .SH PROTOCOL
 Implements a large subset of xterm / foot control sequences: C0/C1, ESC
 charsets, CSI (SGR, CUP, DECSET/DECRQM, rectangular ops, kitty keyboard,
@@ -331,9 +357,15 @@ cwd, notify, alpha, selection, cursor shape, OSC 52 clipboard, OSC 176
 app-id), DCS (DECRQSS, iTerm sync, XTGETTCAP, sixel), and kitty graphics
 (APC G, including
 .B a=q
-replies for icat and
+replies for icat,
 .B o=z
-zlib compression). Compressed PNG transfers require
+zlib compression, and
+.B U=1
+Unicode placeholders, which Claude Code uses for inline images). XTVERSION
+(CSI > q) answers
+.B ghostty
+because Claude Code enables images only for terminals named kitty or Ghostty.
+Compressed PNG transfers require
 .B S=
 with the uncompressed PNG byte size. File/temporary-file kitty transfers and desktop
 notifications currently use the Linux implementation. On Windows/macOS,

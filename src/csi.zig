@@ -171,7 +171,12 @@ fn applyGt(final: u8, params: []const Param, vt: *Vt) void {
             vt.modify_other_keys = 1;
         },
         'u' => vt.kittyKbdPush(p0),
-        'q' => if (p0 == 0) vt.respond("\x1bP>|velocitty\x1b\\"),
+        // XTVERSION answers "ghostty" on purpose: Claude Code enables kitty
+        // graphics (Unicode placeholders) only for terminals named kitty or
+        // ghostty. Velocitty is still identified by TERM_PROGRAM and DA2.
+        // Pinned by the vt test "claude code image probe sees a
+        // kitty-graphics terminal".
+        'q' => if (p0 == 0) vt.respond("\x1bP>|ghostty\x1b\\"),
         else => {},
     }
 }
@@ -307,10 +312,7 @@ pub fn sgr(params: []const Param, subs: []const u32, vt: *Vt) void {
             27 => g.attrs.inverse = false,
             28 => g.attrs.hidden = false,
             29 => g.attrs.strikethrough = false,
-            30...37 => {
-                g.fg = vt.colorIndex(p.value - 30);
-                g.attrs.fg_explicit = true;
-            },
+            30...37 => vt.setFgIndex(p.value - 30),
             39 => {
                 g.fg = vt.scheme.fg;
                 g.attrs.fg_explicit = false;
@@ -327,10 +329,7 @@ pub fn sgr(params: []const Param, subs: []const u32, vt: *Vt) void {
             48 => i += sgrColor(vt, params, subs, i, .bg),
             58 => i += sgrColor(vt, params, subs, i, .ul),
             59 => vt.clearUnderlineColor(),
-            90...97 => {
-                g.fg = vt.colorIndex(p.value - 90 + 8);
-                g.attrs.fg_explicit = true;
-            },
+            90...97 => vt.setFgIndex(p.value - 90 + 8),
             100...107 => {
                 g.bg = vt.colorIndex(p.value - 100 + 8);
                 g.attrs.bg_explicit = true;
@@ -400,10 +399,7 @@ fn sgrColor(vt: *Vt, params: []const Param, subs: []const u32, i: usize, target:
 fn applyIndexed(vt: *Vt, idx: u32, target: ColorTarget) void {
     const c = vt.colorIndex(idx);
     switch (target) {
-        .fg => {
-            vt.grid().fg = c;
-            vt.grid().attrs.fg_explicit = true;
-        },
+        .fg => vt.setFgIndex(idx),
         .bg => {
             vt.grid().bg = c;
             vt.grid().attrs.bg_explicit = true;

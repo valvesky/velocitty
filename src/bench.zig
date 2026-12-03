@@ -213,7 +213,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var blobs: std.ArrayList(Font) = .empty;
     defer {
         for (blobs.items) |b| {
-            gpa.free(b.bytes);
+            FontSource.release(gpa, b.bytes, b.mapped);
             gpa.free(b.path);
         }
         blobs.deinit(gpa);
@@ -1749,7 +1749,7 @@ fn hashTerm(term: *const VtState) u64 {
     return h ^ (@as(u64, c.row) << 32) ^ c.col;
 }
 
-const Font = struct { path: []u8, bytes: []u8, index: u32 = 0 };
+const Font = struct { path: []u8, bytes: []u8, index: u32 = 0, mapped: bool = false };
 
 fn loadFonts(io: std.Io, gpa: std.mem.Allocator, override: ?[]const u8, config: *const Scheme.Config, out: *std.ArrayList(Font)) !void {
     const name = override orelse config.family() orelse "monospace";
@@ -1757,10 +1757,10 @@ fn loadFonts(io: std.Io, gpa: std.mem.Allocator, override: ?[]const u8, config: 
         .{ .bytes = try FontSource.loadFile(io, gpa, name) }
     else
         try FontSource.loadFamily(gpa, io, name, false, false, false);
-    errdefer gpa.free(loaded.bytes);
+    errdefer loaded.deinit(gpa);
     const owned = try gpa.dupe(u8, name);
     errdefer gpa.free(owned);
-    try out.append(gpa, .{ .path = owned, .bytes = loaded.bytes, .index = loaded.index });
+    try out.append(gpa, .{ .path = owned, .bytes = loaded.bytes, .index = loaded.index, .mapped = loaded.mapped });
 }
 
 test "parser-only benchmark selections do not load fonts or atlases" {

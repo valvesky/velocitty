@@ -227,6 +227,10 @@ typedef struct {
 	struct xkb_state *xkb_state;
 	struct xkb_compose_table *xkb_compose_table;
 	struct xkb_compose_state *xkb_compose;
+	int xkb_compose_tried;
+	int keymap_pending;
+	int keymap_fd;
+	uint32_t keymap_size;
 } PeakWayland;
 
 static PeakWlApi peak_wl;
@@ -259,6 +263,7 @@ static int peak_wayland_key_mod(uint32_t key);
 static void peak_wayland_repeat_stop(void);
 static void peak_wayland_repeat_start(uint32_t key);
 static void peak_wayland_repeat_tick(void);
+static void peak_wayland_keymap_flush(void);
 static void peak_wayland_touch_down(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, struct wl_surface *s, int32_t id, wl_fixed_t x, wl_fixed_t y);
 static void peak_wayland_touch_up(void *data, struct wl_touch *t, uint32_t serial, uint32_t time, int32_t id);
 static void peak_wayland_touch_motion(void *data, struct wl_touch *t, uint32_t time, int32_t id, wl_fixed_t x, wl_fixed_t y);
@@ -1328,6 +1333,9 @@ static void
 peak_wayland_xkb_quit(void)
 {
 	peak_wayland_xkb_drop_state();
+	if (peak_wayland.keymap_pending)
+		close(peak_wayland.keymap_fd);
+	peak_wayland.keymap_pending = 0;
 	if (peak_xkb.xkb_compose_state_unref && peak_wayland.xkb_compose)
 		peak_xkb.xkb_compose_state_unref(peak_wayland.xkb_compose);
 	if (peak_xkb.xkb_compose_table_unref && peak_wayland.xkb_compose_table)
@@ -1336,7 +1344,28 @@ peak_wayland_xkb_quit(void)
 		peak_xkb.xkb_context_unref(peak_wayland.xkb_ctx);
 	peak_wayland.xkb_compose = NULL;
 	peak_wayland.xkb_compose_table = NULL;
+	peak_wayland.xkb_compose_tried = 0;
 	peak_wayland.xkb_ctx = NULL;
+}
+
+static void
+peak_wayland_compose_load(void)
+{
+	const char *locale;
+
+	peak_wayland.xkb_compose_tried = 1;
+	if (!peak_wayland.xkb_ctx || !peak_xkb.xkb_compose_table_new_from_locale)
+		return;
+	locale = getenv("LC_ALL");
+	if (!locale || !locale[0])
+		locale = getenv("LC_CTYPE");
+	if (!locale || !locale[0])
+		locale = getenv("LANG");
+	if (!locale || !locale[0])
+		locale = "C";
+	peak_wayland.xkb_compose_table = peak_xkb.xkb_compose_table_new_from_locale(peak_wayland.xkb_ctx, locale, 0);
+	if (peak_wayland.xkb_compose_table)
+		peak_wayland.xkb_compose = peak_xkb.xkb_compose_state_new(peak_wayland.xkb_compose_table, 0);
 }
 
 static PeakKeyMod
@@ -1385,6 +1414,8 @@ peak_wayland_key_utf8(uint32_t key, int compose, char *buf, size_t cap, size_t *
 	}
 	kc = key + 8;
 	n = peak_xkb.xkb_state_key_get_utf8(peak_wayland.xkb_state, kc, buf, cap);
+	if (compose && !peak_wayland.xkb_compose_tried)
+		peak_wayland_compose_load();
 	if (compose && peak_wayland.xkb_compose && peak_xkb.xkb_compose_state_feed) {
 		sym = peak_xkb.xkb_state_key_get_one_sym(peak_wayland.xkb_state, kc);
 		peak_xkb.xkb_compose_state_feed(peak_wayland.xkb_compose, sym);
@@ -1443,16 +1474,39 @@ peak_wayland_key_emit(struct peak_wayland_win *w, uint32_t key, int down, int co
 static void
 peak_wayland_keyboard_keymap(void *data, struct wl_keyboard *k, uint32_t fmt, int fd, uint32_t size)
 {
-	const char *map;
-	const char *locale;
-	struct xkb_keymap *km;
-	struct xkb_state *st;
-
 	(void)data;
 	(void)k;
 	if (fd < 0)
 		return;
-	if (fmt != 1 || !size || !peak_wayland_xkb_load()) {
+	if (peak_wayland.keymap_pending)
+		close(peak_wayland.keymap_fd);
+	peak_wayland.keymap_pending = 0;
+	if (fmt != 1 || !size) {
+		close(fd);
+		return;
+	}
+	peak_wayland.keymap_fd = fd;
+	peak_wayland.keymap_size = size;
+	peak_wayland.keymap_pending = 1;
+	if (peak_wayland.xkb_keymap)
+		peak_wayland_keymap_flush();
+}
+
+static void
+peak_wayland_keymap_flush(void)
+{
+	const char *map;
+	struct xkb_keymap *km;
+	struct xkb_state *st;
+	uint32_t size;
+	int fd;
+
+	if (!peak_wayland.keymap_pending)
+		return;
+	peak_wayland.keymap_pending = 0;
+	fd = peak_wayland.keymap_fd;
+	size = peak_wayland.keymap_size;
+	if (!peak_wayland_xkb_load()) {
 		close(fd);
 		return;
 	}
@@ -1462,16 +1516,6 @@ peak_wayland_keyboard_keymap(void *data, struct wl_keyboard *k, uint32_t fmt, in
 			close(fd);
 			return;
 		}
-		locale = getenv("LC_ALL");
-		if (!locale || !locale[0])
-			locale = getenv("LC_CTYPE");
-		if (!locale || !locale[0])
-			locale = getenv("LANG");
-		if (!locale || !locale[0])
-			locale = "C";
-		peak_wayland.xkb_compose_table = peak_xkb.xkb_compose_table_new_from_locale(peak_wayland.xkb_ctx, locale, 0);
-		if (peak_wayland.xkb_compose_table)
-			peak_wayland.xkb_compose = peak_xkb.xkb_compose_state_new(peak_wayland.xkb_compose_table, 0);
 	}
 	map = mmap(NULL, size, PROT_READ, MAP_PRIVATE, fd, 0);
 	close(fd);
@@ -1502,6 +1546,7 @@ peak_wayland_keyboard_enter(void *data, struct wl_keyboard *k, uint32_t serial, 
 	(void)data;
 	(void)k;
 	(void)keys;
+	peak_wayland_keymap_flush();
 	peak_wayland.serial = serial;
 	w = peak_wayland_win_from_surface(s);
 	if (!w)
@@ -1668,6 +1713,7 @@ peak_wayland_keyboard_key(void *data, struct wl_keyboard *k, uint32_t serial, ui
 	(void)data;
 	(void)k;
 	(void)time;
+	peak_wayland_keymap_flush();
 	w = peak_wayland.focus;
 	if (!w)
 		return;
@@ -1717,6 +1763,7 @@ peak_wayland_keyboard_mod(void *data, struct wl_keyboard *k, uint32_t serial, ui
 
 	(void)data;
 	(void)k;
+	peak_wayland_keymap_flush();
 	peak_wayland.serial = serial;
 	if (peak_wayland.xkb_state && peak_xkb.xkb_state_update_mask) {
 		peak_xkb.xkb_state_update_mask(peak_wayland.xkb_state, depressed, latched, locked, 0, 0, group);
@@ -2208,6 +2255,16 @@ peak_wayland_window_open(const char *name, uint32_t width, uint32_t height, uint
 	if (!w->surface)
 		goto fail;
 	{
+		int i;
+
+		for (i = 0; i < 8; i++) {
+			if (!peak_wayland.wins[i]) {
+				peak_wayland.wins[i] = w;
+				break;
+			}
+		}
+	}
+	{
 		static const struct {
 			void (*enter)(void *, struct wl_surface *, struct wl_output *);
 			void (*leave)(void *, struct wl_surface *, struct wl_output *);
@@ -2282,19 +2339,11 @@ peak_wayland_window_open(const char *name, uint32_t width, uint32_t height, uint
 		peak_wayland_marshal((struct wl_proxy *)w->surface, 6, NULL, NULL);
 		w->attached_w = w->width;
 		w->attached_h = w->height;
+		peak_wl.wl_display_flush(peak_wayland.display);
+		peak_wayland_keymap_flush();
 		peak_wl.wl_display_roundtrip(peak_wayland.display);
 	}
 	peak_wayland.focus = w;
-	{
-		int i;
-
-		for (i = 0; i < 8; i++) {
-			if (!peak_wayland.wins[i]) {
-				peak_wayland.wins[i] = w;
-				break;
-			}
-		}
-	}
 	return intern;
 fail:
 	peak_wayland_window_close(&intern);

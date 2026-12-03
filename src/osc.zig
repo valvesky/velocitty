@@ -90,6 +90,8 @@ fn osc8(vt: *Vt, payload: []const u8) void {
     }
     const uri = payload[i + 1 ..];
     vt.flags.osc8 = uri.len > 0;
+    // A target that cannot be stored still underlines (id 0: no click).
+    vt.link_id = if (uri.len > 0) vt.hyperlinks.intern(vt.allocator, uri, vt.styles, vt.link_id) else 0;
 }
 
 fn osc7(vt: *Vt, payload: []const u8) void {

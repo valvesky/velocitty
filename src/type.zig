@@ -120,7 +120,7 @@ pub const GlyphStats = struct {
     atlas_ns: u64 = 0,
 };
 
-/// A successful loader transfers allocator-owned bytes and their selected face.
+/// A successful loader transfers owned bytes (freed with `Loaded.deinit`) and their selected face.
 pub const FontLoader = *const fn (std.mem.Allocator, std.Io, []const u8, bool, bool, bool) anyerror!FontSource.Loaded;
 const LazyFont = struct {
     name: []u8,
@@ -139,7 +139,7 @@ pub const Context = struct {
     faces: std.ArrayList(Face),
     fallbacks: std.ArrayList(FontId),
     lazy_fonts: std.ArrayList(LazyFont) = .empty,
-    owned_fonts: std.ArrayList([]u8) = .empty,
+    owned_fonts: std.ArrayList(FontSource.Loaded) = .empty,
     primary: ?FontId,
     bold: ?FontId = null,
     italic: ?FontId = null,
@@ -231,7 +231,7 @@ pub const Context = struct {
 
     fn clearLazyFonts(self: *Context) void {
         for (self.lazy_fonts.items) |font| self.allocator.free(font.name);
-        for (self.owned_fonts.items) |bytes| self.allocator.free(bytes);
+        for (self.owned_fonts.items) |font| font.deinit(self.allocator);
         self.lazy_fonts.clearRetainingCapacity();
         self.owned_fonts.clearRetainingCapacity();
     }
@@ -259,7 +259,7 @@ pub const Context = struct {
         };
         const bytes = loaded.bytes;
         var keep = false;
-        defer if (!keep) self.allocator.free(bytes);
+        defer if (!keep) loaded.deinit(self.allocator);
         for (self.faces.items) |face| {
             if (face.font.index == loaded.index and std.mem.eql(u8, face.font.bytes, bytes)) {
                 candidate.attempted = true;
@@ -276,7 +276,7 @@ pub const Context = struct {
             candidate.attempted = true;
             return null;
         };
-        self.owned_fonts.appendAssumeCapacity(bytes);
+        self.owned_fonts.appendAssumeCapacity(loaded);
         keep = true;
         candidate.attempted = true;
         candidate.id = id;
@@ -753,7 +753,7 @@ test "lazy font misses and styles load once and reset on reload" {
     const io = threaded.io();
     const loaded = FontSource.loadFamily(gpa, io, "monospace", false, false, false) catch return error.SkipZigTest;
     const bytes = loaded.bytes;
-    defer gpa.free(bytes);
+    defer loaded.deinit(gpa);
     const Loader = struct {
         var calls = [2]usize{ 0, 0 };
         var source: []const u8 = &.{};
@@ -822,7 +822,7 @@ test "fontconfig collection loads the selected outline face" {
     var threaded = std.Io.Threaded.init(a, .{ .environ = std.testing.environ });
     defer threaded.deinit();
     const loaded = FontSource.loadFamily(a, threaded.io(), "Noto Sans CJK SC", false, false, true) catch return error.SkipZigTest;
-    defer a.free(loaded.bytes);
+    defer loaded.deinit(a);
     if (loaded.index == 0) return error.SkipZigTest;
     const first = try TrueType.Font.open(loaded.bytes);
     const selected = try TrueType.Font.openIndex(loaded.bytes, loaded.index);

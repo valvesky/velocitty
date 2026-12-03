@@ -71,7 +71,7 @@ pub const Atlas = struct {
     }
 
     pub fn clear(self: *Atlas) void {
-        @memset(self.pixels, 0);
+        @memset(self.pixels[0 .. (self.shelf_y + self.shelf_h) * self.width], 0);
         self.shelf_x = 0;
         self.shelf_y = 0;
         self.shelf_h = 0;
@@ -143,7 +143,7 @@ pub const AtlasRgba = struct {
     }
 
     pub fn clear(self: *AtlasRgba) void {
-        @memset(self.pixels, 0);
+        @memset(self.pixels[0 .. (self.shelf_y + self.shelf_h) * self.width], 0);
         self.shelf_x = 0;
         self.shelf_y = 0;
         self.shelf_h = 0;

@@ -10,8 +10,10 @@ const Draw = @import("draw.zig");
 const TypeCtx = @import("type.zig").Context;
 const Scheme = @import("scheme.zig");
 const Select = @import("select.zig");
+const Link = @import("link.zig");
 const Key = @import("key.zig");
 
+const Startup = @import("startup.zig");
 const FontSource = @import("fontsource.zig");
 const fontMatchPath = FontSource.matchPath;
 const resolveFamilyFile = FontSource.resolveFamilyFile;
@@ -26,6 +28,7 @@ const FontBlob = struct {
     deferred: bool = false,
     emoji_only: bool = false,
     exact: bool = true,
+    mapped: bool = false,
     io: ?std.Io = null,
 };
 
@@ -42,8 +45,8 @@ fn deferFont(io: std.Io, gpa: std.mem.Allocator, out: *std.ArrayList(FontBlob), 
 fn loadFonts(io: std.Io, gpa: std.mem.Allocator, out: *std.ArrayList(FontBlob), config: *const Scheme.Config) !void {
     const family = config.family() orelse "monospace";
     const loaded = try FontSource.loadFamily(gpa, io, family, false, false, false);
-    out.append(gpa, .{ .bytes = loaded.bytes, .index = loaded.index }) catch |err| {
-        gpa.free(loaded.bytes);
+    out.append(gpa, .{ .bytes = loaded.bytes, .index = loaded.index, .mapped = loaded.mapped }) catch |err| {
+        loaded.deinit(gpa);
         return err;
     };
     try deferFont(io, gpa, out, family, .{ .bold = true }, false, false);
@@ -124,24 +127,43 @@ const HyprMonitor = struct {
     hz: ?u32 = null,
 };
 
-fn hyprlandFocusedMonitor(io: std.Io, gpa: std.mem.Allocator) HyprMonitor {
-    if (builtin.os.tag != .linux) return .{};
-    const result = std.process.run(gpa, io, .{
-        .argv = &.{ "hyprctl", "monitors", "-j" },
-        .stdout_limit = .limited(64 * 1024),
-        .stderr_limit = .limited(4096),
-    }) catch return .{};
-    defer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
-    switch (result.term) {
-        .exited => |code| if (code != 0) return .{},
-        else => return .{},
+fn hyprlandRequest(request: []const u8, reply: []u8) ?[]const u8 {
+    if (builtin.os.tag != .linux) return null;
+    const linux = std.os.linux;
+    const env = @import("env.zig");
+    const runtime = env.get("XDG_RUNTIME_DIR") orelse return null;
+    const instance = env.get("HYPRLAND_INSTANCE_SIGNATURE") orelse return null;
+    var addr: linux.sockaddr.un = .{ .path = @splat(0) };
+    _ = std.fmt.bufPrint(addr.path[0 .. addr.path.len - 1], "{s}/hypr/{s}/.socket.sock", .{ runtime, instance }) catch return null;
+    const sock = linux.socket(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC | linux.SOCK.NONBLOCK, 0);
+    if (linux.errno(sock) != .SUCCESS) return null;
+    const fd: linux.fd_t = @intCast(sock);
+    defer _ = linux.close(fd);
+    if (linux.errno(linux.connect(fd, &addr, @sizeOf(linux.sockaddr.un))) != .SUCCESS) return null;
+    if (linux.write(fd, request.ptr, request.len) != request.len) return null;
+    var len: usize = 0;
+    while (len < reply.len) {
+        var pfd = [1]linux.pollfd{.{ .fd = fd, .events = linux.POLL.IN }};
+        const ready = linux.poll(&pfd, 1, 250);
+        if (linux.errno(ready) == .INTR) continue;
+        if (linux.errno(ready) != .SUCCESS or ready == 0) return null;
+        const n = linux.read(fd, reply[len..].ptr, reply.len - len);
+        if (linux.errno(n) == .INTR or linux.errno(n) == .AGAIN) continue;
+        if (linux.errno(n) != .SUCCESS) return null;
+        if (n == 0) return reply[0..len];
+        len += n;
     }
+    return null;
+}
+
+fn hyprlandFocusedMonitor() HyprMonitor {
+    var reply: [64 * 1024]u8 = undefined;
+    const json = hyprlandRequest("j/monitors", &reply) orelse return .{};
     var mon: HyprMonitor = .{};
-    if (parseFocusedScale(result.stdout)) |scale| {
+    if (parseFocusedScale(json)) |scale| {
         if (scale >= 0.25 and scale <= 8) mon.scale = scale;
     }
-    if (parseFocusedFloat(result.stdout, "\"refreshRate\":")) |hz| {
+    if (parseFocusedFloat(json, "\"refreshRate\":")) |hz| {
         if (hz >= 20 and hz <= 500) mon.hz = @max(1, @as(u32, @intFromFloat(@round(hz))));
     }
     return mon;
@@ -158,18 +180,18 @@ fn gdkScale() f32 {
     return envScale("GDK_SCALE") orelse envScale("QT_SCALE_FACTOR") orelse 1;
 }
 
-fn uiScale(io: std.Io, gpa: std.mem.Allocator) f32 {
-    if (hyprlandFocusedMonitor(io, gpa).scale) |s| return s;
+fn uiScale() f32 {
+    if (hyprlandFocusedMonitor().scale) |s| return s;
     return gdkScale();
 }
 
 var scale_cache: f32 = 0;
 var scale_cache_ms: i64 = 0;
 
-fn uiScaleCached(io: std.Io, gpa: std.mem.Allocator, force: bool) f32 {
+fn uiScaleCached(io: std.Io, force: bool) f32 {
     const now_ms: i64 = @intCast(@divTrunc(std.Io.Timestamp.now(io, .awake).nanoseconds, 1_000_000));
     if (!force and scale_cache != 0 and now_ms -| scale_cache_ms < 500) return scale_cache;
-    scale_cache = uiScale(io, gpa);
+    scale_cache = uiScale();
     scale_cache_ms = now_ms;
     return scale_cache;
 }
@@ -339,11 +361,100 @@ fn spawnNotify(_: std.mem.Allocator, title: []const u8, body: []const u8) void {
     std.os.linux.exit(127);
 }
 
+/// Opening links needs `xdg-open`: Linux only. Elsewhere Ctrl+click
+/// selects as usual and no hand pointer shows.
+const can_open_links = builtin.os.tag == .linux;
+
+/// Hand a link target to the desktop after `Link.openTarget`'s checks; a
+/// local file must also not be executable (a symlink is judged by its
+/// target), since its handler may run it rather than show it.
+fn openLink(uri: []const u8) void {
+    if (!can_open_links) return;
+    const linux = std.os.linux;
+    var uts: linux.utsname = undefined;
+    const host: []const u8 = if (linux.errno(linux.uname(&uts)) == .SUCCESS)
+        std.mem.sliceTo(&uts.nodename, 0)
+    else
+        "";
+    var buf: [Link.Table.max_uri]u8 = undefined;
+    const target = Link.openTarget(uri, host, &buf) orelse return;
+    if (std.ascii.startsWithIgnoreCase(target, "file:")) {
+        var pbuf: [Link.Table.max_uri + 1]u8 = undefined;
+        const path = Link.fileTarget(target, &pbuf) orelse return;
+        var st: linux.Statx = undefined;
+        const rc = linux.statx(linux.AT.FDCWD, path.ptr, 0, .{ .TYPE = true, .MODE = true }, &st);
+        if (linux.errno(rc) != .SUCCESS) return;
+        const dir = linux.S.ISDIR(st.mode);
+        if (!dir and st.mode & 0o111 != 0) return;
+    }
+    spawnDetached(&.{ "xdg-open", target });
+}
+
+/// Run `argv[0]` (found on PATH) with stdio on /dev/null and no other
+/// inherited descriptors, in its own session and reparented to init, so it
+/// neither holds the PTY nor needs reaping. Everything that could allocate
+/// happens before `fork`: worker threads may hold allocator locks.
+fn spawnDetached(argv: []const []const u8) void {
+    if (builtin.os.tag != .linux) return;
+    const linux = std.os.linux;
+    var bufs: [2][Link.Table.max_uri + 1]u8 = undefined;
+    var ptrs: [3:null]?[*:0]const u8 = @splat(null);
+    if (argv.len == 0 or argv.len > bufs.len) return;
+    for (argv, 0..) |arg, i| {
+        if (arg.len >= bufs[i].len) return;
+        ptrs[i] = zcopy(&bufs[i], arg).ptr;
+    }
+    var path_buf: [4096]u8 = undefined;
+    const file = findOnPath(argv[0], &path_buf) orelse return;
+    const envp: [*:null]const ?[*:0]const u8 = @ptrCast(std.c.environ);
+    const rc = linux.fork();
+    if (linux.errno(rc) != .SUCCESS) return;
+    if (rc != 0) {
+        // The intermediate child exits at once after forking the real one.
+        var status: i32 = 0;
+        while (linux.errno(linux.waitpid(@intCast(rc), &status, 0)) == .INTR) {}
+        return;
+    }
+    _ = linux.setsid();
+    const grandchild = linux.fork();
+    if (linux.errno(grandchild) != .SUCCESS or grandchild != 0) linux.exit(0);
+    const null_fd = linux.open("/dev/null", .{ .ACCMODE = .RDWR }, 0);
+    if (linux.errno(null_fd) == .SUCCESS) {
+        const fd: i32 = @intCast(null_fd);
+        _ = linux.dup2(fd, 0);
+        _ = linux.dup2(fd, 1);
+        _ = linux.dup2(fd, 2);
+    }
+    if (linux.errno(linux.syscall3(.close_range, 3, std.math.maxInt(u32), 0)) != .SUCCESS) {
+        // Pre-5.9 kernels or a filter: close what a terminal plausibly holds.
+        var fd: i32 = 3;
+        while (fd < 4096) : (fd += 1) _ = linux.close(fd);
+    }
+    _ = linux.execve(file, &ptrs, envp);
+    linux.exit(127);
+}
+
+/// `name` resolved against $PATH to an executable file, NUL-terminated in `buf`.
+fn findOnPath(name: []const u8, buf: *[4096]u8) ?[*:0]const u8 {
+    if (std.mem.indexOfScalar(u8, name, '/') != null) return zcopy(buf, name).ptr;
+    const path = std.mem.span(std.c.getenv("PATH") orelse return null);
+    var it = std.mem.tokenizeScalar(u8, path, ':');
+    while (it.next()) |dir| {
+        if (dir.len + 1 + name.len >= buf.len) continue;
+        @memcpy(buf[0..dir.len], dir);
+        buf[dir.len] = '/';
+        @memcpy(buf[dir.len + 1 ..][0..name.len], name);
+        buf[dir.len + 1 + name.len] = 0;
+        const z: [*:0]const u8 = @ptrCast(buf);
+        if (std.c.access(z, std.c.X_OK) == 0) return z;
+    }
+    return null;
+}
+
 fn layoutIfNeeded(
     need_layout: *bool,
     need_draw: *bool,
     io: std.Io,
-    allocator: std.mem.Allocator,
     config: Scheme.Config,
     scale: *f32,
     size_px: *f32,
@@ -360,7 +471,7 @@ fn layoutIfNeeded(
     rows: *u16,
 ) !void {
     if (!need_layout.*) return;
-    const next_scale = if (builtin.os.tag == .linux) uiScaleCached(io, allocator, false) else window.scale();
+    const next_scale = if (builtin.os.tag == .linux) uiScaleCached(io, false) else window.scale();
     var changed = false;
     if (scaleChanged(next_scale, scale.*)) {
         scale.* = next_scale;
@@ -589,6 +700,8 @@ const EventLoop = struct {
     click_col: u16 = 0,
     click_row: u16 = 0,
     mouse_held: u8 = 0,
+    /// The hand pointer is up: Ctrl is held over a link.
+    link_hover: bool = false,
 
     fn pump(ptr: *anyopaque) void {
         const self: *EventLoop = @ptrCast(@alignCast(ptr));
@@ -685,6 +798,7 @@ const EventLoop = struct {
                 writePaste(self.pty, self.term, self.allocator, text);
             },
             .text_input => |text| {
+                Startup.mark(.key);
                 const n = textLen(text);
                 if (n == 1 and text[0] == 0x7f) {
                     // Lone DEL is tty erase (backspace). Forward delete is CSI 3~.
@@ -770,6 +884,13 @@ const EventLoop = struct {
         }
         if (m.button != 1) return;
         const p = self.hit(m.x, m.y);
+        if (can_open_links and m.mods.ctrl) {
+            var buf: [Link.Table.max_uri]u8 = undefined;
+            if (self.linkTarget(p, &buf)) |uri| {
+                openLink(uri);
+                return;
+            }
+        }
         const kind = self.clickKind(p, m.time);
         if (m.mods.shift and self.sel.on) {
             self.sel.drag(self.term, p.col, p.row);
@@ -782,7 +903,15 @@ const EventLoop = struct {
     }
 
     fn onMouseMove(self: *EventLoop, m: Platform.Event.Mouse) void {
-        if (!self.dragging and !self.inside(m.x, m.y)) return;
+        if (!self.dragging and !self.inside(m.x, m.y)) {
+            self.setLinkHover(false);
+            return;
+        }
+        // Over a link while a click would open it: Ctrl held, no reporting
+        // app owns the click (or Shift overrides it) and no drag under way.
+        var buf: [Link.Table.max_uri]u8 = undefined;
+        self.setLinkHover(can_open_links and m.mods.ctrl and !self.dragging and !self.reporting(m.mods) and
+            self.linkTarget(self.hit(m.x, m.y), &buf) != null);
         if (self.term.mouse == .any or (self.term.mouse == .drag and self.mouse_held != 0)) {
             if (!m.mods.shift) {
                 const btn = motionButton(self.mouse_held);
@@ -818,6 +947,21 @@ const EventLoop = struct {
         self.commitPrimary();
         self.need_draw.* = true;
     }
+
+    /// The cell's OSC 8 target, else the URL detected in the text there.
+    fn linkTarget(self: *const EventLoop, p: Select.Point, buf: []u8) ?[]const u8 {
+        if (Link.hyperlinkAt(self.term, p.col, p.row)) |uri| return uri;
+        const span = Link.find(self.term, p.col, p.row) orelse return null;
+        return Link.url(self.term, span, buf);
+    }
+
+    fn setLinkHover(self: *EventLoop, on: bool) void {
+        if (on == self.link_hover) return;
+        self.link_hover = on;
+        // Off restores whatever the application last asked for (OSC 22).
+        self.window.setPointer(if (on) 2 else self.term.pointer);
+    }
+
 
     fn followOutput(self: *EventLoop) void {
         if (self.term.scrollOffset() == 0) return;
@@ -946,6 +1090,8 @@ fn parseCli(argv: []const [*:0]const u8) Cli {
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
+    Startup.init();
+    Startup.mark(.main);
     // Debug builds check for leaks; release builds use libc malloc, which
     // reuses freed large blocks (image transfers) instead of mapping and
     // faulting in fresh pages for each one.
@@ -968,7 +1114,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     installReloadSignal();
 
     var config = loadConfig(io.io(), allocator);
-    const hypr = hyprlandFocusedMonitor(io.io(), allocator);
+    Startup.mark(.config);
+    const hypr = hyprlandFocusedMonitor();
+    Startup.mark(.monitor);
     var display_hz: u32 = hypr.hz orelse 60;
     var hz: u32 = display_hz;
     var scale: f32 = hypr.scale orelse gdkScale();
@@ -993,11 +1141,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var font_blobs: std.ArrayList(FontBlob) = .empty;
     defer {
-        for (font_blobs.items) |b| allocator.free(b.bytes);
+        for (font_blobs.items) |b| FontSource.release(allocator, b.bytes, b.mapped);
         font_blobs.deinit(allocator);
     }
 
     var type_ptr: ?*TypeCtx = null;
+    FontSource.cache.load(io.io());
     if (loadFonts(io.io(), allocator, &font_blobs, &config)) |_| {
         bindFonts(allocator, &type_ctx, font_blobs.items) catch {};
         cellMetrics(&type_ctx, size_px, &cell_w, &cell_h);
@@ -1005,6 +1154,34 @@ pub fn main(init: std.process.Init.Minimal) !void {
     } else |_| {
         Scheme.report("no usable font for \"{s}\"; drawing without glyphs", .{config.family() orelse "monospace"});
     }
+    Startup.mark(.fonts);
+
+    var px_w = @as(u32, cols) * cell_w + 2 * pad_px;
+    var px_h = @as(u32, rows) * cell_h + 2 * pad_px;
+    var window = try Platform.Window.open(allocator, cli.title, cli.class, px_w, px_h);
+    defer window.close();
+    Startup.mark(.window);
+    if (builtin.os.tag == .macos) {
+        const rate = window.refreshRate();
+        if (rate != 0) display_hz = rate;
+        hz = display_hz;
+    }
+    if (builtin.os.tag == .linux) {
+        px_w = window.framebuffer().width;
+        px_h = window.framebuffer().height;
+        const fit = gridDims(px_w, px_h, cell_w, cell_h, pad_px);
+        cols = fit.cols;
+        rows = fit.rows;
+    }
+
+    var pty: Platform.Pty = try Platform.Pty.open(.{
+        .cols = cols,
+        .rows = rows,
+        .px_h = @intCast(@min(px_h, std.math.maxInt(u16))),
+        .px_w = @intCast(@min(px_w, std.math.maxInt(u16))),
+    }, .{ .argv = cli.cmd, .cwd = if (cli.cwd) |d| d.ptr else null });
+    defer pty.close();
+    Startup.mark(.pty);
 
     var circbuffer: CircBuffer = try CircBuffer.create(allocator, CircBuffer.default_capacity);
     defer circbuffer.destroy();
@@ -1019,26 +1196,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     term.cell_px_w = @intCast(@min(cell_w, std.math.maxInt(u16)));
     term.cell_px_h = @intCast(@min(cell_h, std.math.maxInt(u16)));
 
-    const win_w = @as(u32, cols) * cell_w + 2 * pad_px;
-    const win_h = @as(u32, rows) * cell_h + 2 * pad_px;
-    var window = try Platform.Window.open(allocator, cli.title, cli.class, win_w, win_h);
-    defer window.close();
-    if (builtin.os.tag == .macos) {
-        const rate = window.refreshRate();
-        if (rate != 0) display_hz = rate;
-        hz = display_hz;
-    }
-
     var frame = try Draw.Frame.init(allocator, @as(u32, cols) * cell_w, @as(u32, rows) * cell_h);
     defer frame.deinit();
-
-    var pty: Platform.Pty = try Platform.Pty.open(.{
-        .cols = cols,
-        .rows = rows,
-        .px_h = @intCast(win_h),
-        .px_w = @intCast(win_w),
-    }, .{ .argv = cli.cmd, .cwd = if (cli.cwd) |d| d.ptr else null });
-    defer pty.close();
+    Startup.mark(.state);
 
     const x_fd = window.eventFd();
 
@@ -1050,6 +1210,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var last_ime: [4]i32 = .{ -1, -1, -1, -1 };
     var last_watch_ns: i128 = 0;
     var sync_hold: u32 = 0;
+    var settle_wait: u32 = 0;
     // Config and font errors from startup, shown in-window when stderr is not visible.
     term.feedText(Scheme.takeDiagnostics());
 
@@ -1092,25 +1253,26 @@ pub fn main(init: std.process.Init.Minimal) !void {
         if (reload_requested.swap(false, .acq_rel)) {
             config = loadConfig(io.io(), allocator);
             hz = display_hz;
-            scale = if (builtin.os.tag == .linux) uiScaleCached(io.io(), allocator, true) else window.scale();
+            scale = if (builtin.os.tag == .linux) uiScaleCached(io.io(), true) else window.scale();
             size_px = fontPixels(config, scale);
             term.applyScheme(config.scheme);
 
             var new_blobs: std.ArrayList(FontBlob) = .empty;
+            FontSource.cache.refresh(io.io());
             if (loadFonts(io.io(), allocator, &new_blobs, &config)) |_| {
                 if (bindFonts(allocator, &type_ctx, new_blobs.items)) |_| {
-                    for (font_blobs.items) |b| allocator.free(b.bytes);
+                    for (font_blobs.items) |b| FontSource.release(allocator, b.bytes, b.mapped);
                     font_blobs.deinit(allocator);
                     font_blobs = new_blobs;
                     type_ptr = &type_ctx;
                 } else |_| {
                     bindFonts(allocator, &type_ctx, font_blobs.items) catch {};
-                    for (new_blobs.items) |b| allocator.free(b.bytes);
+                    for (new_blobs.items) |b| FontSource.release(allocator, b.bytes, b.mapped);
                     new_blobs.deinit(allocator);
                 }
             } else |_| {
                 Scheme.report("no usable font for \"{s}\" after reload", .{config.family() orelse "monospace"});
-                for (new_blobs.items) |b| allocator.free(b.bytes);
+                for (new_blobs.items) |b| FontSource.release(allocator, b.bytes, b.mapped);
                 new_blobs.deinit(allocator);
             }
             term.feedText(Scheme.takeDiagnostics());
@@ -1129,7 +1291,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
             &need_layout,
             &need_draw,
             io.io(),
-            allocator,
             config,
             &scale,
             &size_px,
@@ -1167,7 +1328,6 @@ pub fn main(init: std.process.Init.Minimal) !void {
             &need_layout,
             &need_draw,
             io.io(),
-            allocator,
             config,
             &scale,
             &size_px,
@@ -1197,12 +1357,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
         flushReply(&pty, &term);
         pty.flush();
 
+        const idle = !need_draw;
         const hold_sync = term.flags.sync_output and sync_hold < hz;
         if (need_draw and !hold_sync) {
             term.prepareImages();
             frame.renderSel(&term, cell_w, cell_h, type_ptr, size_px, eloop.sel);
             term.clearDirty();
             eloop.presenter.present(&window, &frame, padColor(&term));
+            Startup.mark(.frame);
             need_draw = false;
             sync_hold = 0;
             {
@@ -1227,6 +1389,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
             sync_hold += 1;
         }
 
+        settle_wait += 1;
+        if (idle or settle_wait >= hz) {
+            FontSource.settle();
+            settle_wait = 0;
+        }
+        if (FontSource.cache.poll(io.io())) reload_requested.store(true, .release);
         if (hangup) running = false;
     }
 }
@@ -1257,7 +1425,7 @@ test "native fonts load real primary faces and reject unrelated substitutions" {
     if (builtin.os.tag == .linux) return error.SkipZigTest;
     var blobs: std.ArrayList(FontBlob) = .empty;
     defer {
-        for (blobs.items) |blob| std.testing.allocator.free(blob.bytes);
+        for (blobs.items) |blob| FontSource.release(std.testing.allocator, blob.bytes, blob.mapped);
         blobs.deinit(std.testing.allocator);
     }
     const config: Scheme.Config = .{};
@@ -1335,7 +1503,7 @@ test "configured fonts defer coverage and styles while preserving fallback order
         const config = try Scheme.parse(src);
         var blobs: std.ArrayList(FontBlob) = .empty;
         defer {
-            for (blobs.items) |blob| gpa.free(blob.bytes);
+            for (blobs.items) |blob| FontSource.release(gpa, blob.bytes, blob.mapped);
             blobs.deinit(gpa);
         }
         try loadFonts(io, gpa, &blobs, &config);
