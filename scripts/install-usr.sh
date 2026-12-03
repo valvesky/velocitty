@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Copy the host ReleaseFast binary, desktop entry, and icon to /usr.
+# Copy the host ReleaseFast binary, desktop entry, icon and man page to /usr
+# (the layout scripts/package.py LINUX_SHARE stages; tests/package_test.py checks it).
 # Re-execs via sudo (TTY) or pkexec (no TTY) when not already root.
 set -euo pipefail
 

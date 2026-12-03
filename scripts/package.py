@@ -12,6 +12,33 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
+ARCHIVE_SUFFIX = {"windows": ".zip", "macos": ".dmg", "linux": ".tar.gz"}
+INSTALLER_SUFFIX = "-setup"  # Inno Setup appends .exe
+# Data files a Linux install puts under PREFIX, next to bin/velocitty. build.zig's
+# install step and scripts/install-usr.sh install the same files; the Makefile
+# installs whatever is staged here. tests/package_test.py checks they agree.
+LINUX_SHARE = {
+    "share/applications/velocitty.desktop": "assets/velocitty.desktop",
+    "share/icons/hicolor/512x512/apps/velocitty.png": "assets/icon.png",
+    "share/man/man1/velocitty.1": "velocitty.1",
+}
+
+
+def platform_of(triple):
+    for name in ARCHIVE_SUFFIX:
+        if name in triple:
+            return name
+    raise ValueError(f"unsupported package target: {triple}")
+
+
+def artifact_names(version, triple, *, portable_only=False):
+    """The files package() writes to its output directory."""
+    name = f"velocitty-{version}-{triple}"
+    kind = platform_of(triple)
+    names = [name + ARCHIVE_SUFFIX[kind]]
+    if kind == "windows" and not portable_only:
+        names.append(name + INSTALLER_SUFFIX + ".exe")
+    return names
 
 
 def copy(source, target, executable=False):
@@ -52,15 +79,16 @@ def package(version, triple, binary, output, *, portable_only=False, app_only=Fa
     output.mkdir(parents=True, exist_ok=True)
     binary = Path(binary).resolve()
     name = f"velocitty-{version}-{triple}"
+    kind = platform_of(triple)
+    archive = output / (name + ARCHIVE_SUFFIX[kind])
     with tempfile.TemporaryDirectory(prefix="velocitty-package-") as temp:
         stage = Path(temp)
         root = stage / name
         root.mkdir()
-        if "windows" in triple:
+        if kind == "windows":
             copy(binary, root / "velocitty.exe", True)
             copy(ROOT / "LICENSE", root / "LICENSE")
             copy(ROOT / "example.config.toml", root / "example.config.toml")
-            archive = output / f"{name}.zip"
             with zipfile.ZipFile(archive, "w", compression=zipfile.ZIP_DEFLATED) as stream:
                 for file in sorted(root.rglob("*")):
                     if file.is_file():
@@ -76,10 +104,10 @@ def package(version, triple, binary, output, *, portable_only=False, app_only=Fa
                     raise RuntimeError("Inno Setup 6 is required for the Windows installer; use --portable-only for ZIP only")
                 subprocess.run([
                     iscc, f"/DAppVersion={version}", f"/DSourceDir={root}",
-                    f"/DOutputDir={output}", f"/DOutputName={name}-setup",
+                    f"/DOutputDir={output}", f"/DOutputName={name}{INSTALLER_SUFFIX}",
                     str(ROOT / "scripts" / "windows.iss"),
                 ], check=True)
-        elif "macos" in triple:
+        elif kind == "macos":
             app = bundle(binary, root, version, universal)
             if app_only:
                 target = output / "Velocitty.app"
@@ -93,27 +121,22 @@ def package(version, triple, binary, output, *, portable_only=False, app_only=Fa
             subprocess.run(["codesign", "--force", "--sign", "-", str(app)], check=True)
             subprocess.run(["codesign", "--verify", "--strict", str(app)], check=True)
             (root / "Applications").symlink_to("/Applications", target_is_directory=True)
-            archive = output / f"{name}.dmg"
             subprocess.run([
                 "hdiutil", "create", "-volname", "Velocitty", "-srcfolder", str(root),
                 "-ov", "-format", "UDZO", str(archive),
             ], check=True)
             subprocess.run(["hdiutil", "verify", str(archive)], check=True)
             print(f"wrote {archive}")
-        elif "linux" in triple:
+        else:
             copy(ROOT / "scripts/linux-package.mk", root / "Makefile")
             copy(binary, root / "bin" / "velocitty", True)
-            copy(ROOT / "assets/velocitty.desktop", root / "share/applications/velocitty.desktop")
-            copy(ROOT / "assets/icon.png", root / "share/icons/hicolor/512x512/apps/velocitty.png")
-            copy(ROOT / "velocitty.1", root / "share/man/man1/velocitty.1")
+            for target, source in LINUX_SHARE.items():
+                copy(ROOT / source, root / target)
             copy(ROOT / "LICENSE", root / "LICENSE")
             copy(ROOT / "example.config.toml", root / "example.config.toml")
-            archive = output / f"{name}.tar.gz"
             with tarfile.open(archive, "w:gz") as stream:
                 stream.add(root, arcname=name)
             print(f"wrote {archive}")
-        else:
-            raise ValueError(f"unsupported package target: {triple}")
 
 
 def main():

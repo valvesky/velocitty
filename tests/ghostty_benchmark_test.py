@@ -3,6 +3,7 @@ import base64
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import tempfile
@@ -78,22 +79,16 @@ class Charts(unittest.TestCase):
         self.assertEqual(len(root.findall('{*}rect[@data-role="bar"]')), 2)
         self.assertNotIn("Velocitty text skipping", " ".join(root.itertext()))
 
-    def test_embedded_icons_and_only_skip_lightning_is_inverted(self):
+    def test_markers_are_embedded_and_distinct_per_series(self):
         root = ET.fromstring(bench.chart(fixture()))
-        symbols = root.findall("{*}defs/{*}symbol")
-        self.assertEqual(len(symbols), 3)
-        filenames = {"velocitty": "lightning.png", "velocitty_skip": "lightning-inverted.png", "ghostty": "ghost-emoji.png"}
-        for symbol in symbols:
-            key = symbol.attrib["id"].removeprefix("marker-")
-            uri = symbol.find("{*}image").attrib["href"]
+        symbols = {s.attrib["id"]: s for s in root.findall("{*}defs/{*}symbol")}
+        markers = root.findall("{*}use")
+        self.assertEqual({m.attrib["data-series"] for m in markers}, set(bench.SERIES))
+        self.assertEqual(len({m.attrib["href"] for m in markers}), len(bench.SERIES))
+        for marker in markers:
+            uri = symbols[marker.attrib["href"].removeprefix("#")].find("{*}image").attrib["href"]
             self.assertTrue(uri.startswith("data:image/png;base64,"))
-            png = base64.b64decode(uri.split(",", 1)[1])
-            self.assertTrue(png.startswith(b"\x89PNG\r\n\x1a\n"))
-            self.assertEqual(png, (ROOT / "assets" / "benchmarks" / filenames[key]).read_bytes())
-        for marker in root.findall("{*}use"):
-            self.assertEqual(marker.attrib["href"], "#marker-" + marker.attrib["data-series"])
-        self.assertNotEqual((ROOT / "assets/benchmarks/lightning.png").read_bytes(),
-                            (ROOT / "assets/benchmarks/lightning-inverted.png").read_bytes())
+            self.assertTrue(base64.b64decode(uri.split(",", 1)[1]).startswith(b"\x89PNG\r\n\x1a\n"))
 
     def test_inconsistent_modes_are_rejected(self):
         result = fixture()
@@ -107,53 +102,65 @@ class Charts(unittest.TestCase):
             path = Path(directory) / "results.json"
             original = json.dumps(fixture())
             path.write_text(original)
+            # An empty PATH makes any attempt to build or run a benchmark fail.
             with mock.patch.object(sys, "argv", ["bench_vs_ghostty.py", "--chart-only", "--out", directory]), \
-                    mock.patch.object(bench, "measure") as measure, \
-                    mock.patch.object(bench.shutil, "which", return_value=None), \
-                    contextlib.redirect_stdout(io.StringIO()):
+                    mock.patch.dict(os.environ, {"PATH": ""}), \
+                    contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 bench.main()
-            measure.assert_not_called()
             self.assertEqual(path.read_text(), original)
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["chart.svg", "results.json"])
             ET.parse(Path(directory) / "chart.svg")
 
 
+FAKE_BENCH = """#!{python}
+import pathlib, sys
+args = sys.argv[1:]
+print("ghostty version=1.4.0", file=sys.stderr)
+if "--dump" in args:
+    out = pathlib.Path(args[args.index("--dump") + 1])
+    for name in ("csi", "single_image", "future_payload", "ascii"):
+        with (out / f"kitten-{{name}}.bin").open("wb") as stream:
+            stream.truncate({size})
+elif args[:1] == ["+terminal-stream"]:
+    data = next(a for a in args if a.startswith("--data="))
+    pathlib.Path(data.removeprefix("--data=")).read_bytes()
+"""
+
+
 class Measurement(unittest.TestCase):
-    def test_exact_skip_and_ghostty_use_identical_payloads_and_rotating_order(self):
+    def test_every_dumped_payload_is_timed_in_all_modes_on_the_same_file(self):
         with tempfile.TemporaryDirectory() as directory:
-            args = SimpleNamespace(velocitty_bench="velocitty-bench", ghostty_bench="ghostty-bench",
-                                   out=directory, reps=2, runs=3, metric="cpu")
-            calls = []
-
-            def dump(command, **kwargs):
-                data = Path(command[-1])
-                for key, _ in bench.TESTS:
-                    with (data / f"kitten-{key}.bin").open("wb") as stream:
-                        stream.truncate(bench.MIB)
-
-            def timed(command):
-                calls.append(command)
-                cpu = 0.03 if command[0] == "ghostty-bench" else (0.01 if "--drop" in command else 0.02)
-                return cpu, cpu * 2
-
-            with mock.patch.object(bench, "run", side_effect=dump), \
-                    mock.patch.object(bench, "timed", side_effect=timed), \
-                    mock.patch.object(bench, "git_rev", return_value="revision-dirty"), \
-                    mock.patch.object(bench, "ghostty_version", return_value="1.4.0"), \
-                    contextlib.redirect_stdout(io.StringIO()):
+            directory = Path(directory)
+            tools = {}
+            for name in ("velocitty-bench", "ghostty-bench"):
+                tools[name] = directory / name
+                tools[name].write_text(FAKE_BENCH.format(python=sys.executable, size=bench.MIB))
+                tools[name].chmod(0o755)
+            out = directory / "out"
+            (out / "data").mkdir(parents=True)
+            (out / "data" / "kitten-removed.bin").write_bytes(b"stale")
+            args = SimpleNamespace(velocitty_bench=str(tools["velocitty-bench"]),
+                                   ghostty_bench=str(tools["ghostty-bench"]),
+                                   out=str(out), reps=2, runs=3, metric="cpu")
+            with contextlib.redirect_stdout(io.StringIO()):
                 result = bench.measure(args)
-            self.assertEqual(len(calls), len(bench.TESTS) * args.runs * 3)
-            self.assertEqual(sum("--drop" in command for command in calls), len(bench.TESTS) * args.runs)
-            for row in result["rows"]:
-                self.assertEqual(set(row["round_order"][i][0] for i in range(args.runs)), set(bench.SERIES))
-                payloads = {row[key]["command"][2] for key in bench.SERIES}
-                self.assertEqual(len(payloads), 1)
-                self.assertIn("--drop", row["velocitty_skip"]["command"])
-                for key in ("velocitty", "ghostty"):
-                    self.assertNotIn("--drop", row[key]["command"])
-                self.assertEqual(row["velocitty"]["cpu_mbps"], 50)
-                self.assertEqual(row["velocitty_skip"]["cpu_mbps"], 100)
-                for key in bench.SERIES:
-                    self.assertEqual(len(row[key]["samples"]), args.runs)
+        self.assertEqual([row["test"] for row in result["rows"]], ["ascii", "csi", "future_payload"])
+        self.assertEqual([row["label"] for row in result["rows"]], ["ASCII", "CSI", "future_payload"])
+        self.assertEqual(result["ghostty"], "1.4.0")
+        for row in result["rows"]:
+            self.assertEqual(row["bytes"], bench.MIB)
+            payloads = {next(a for a in row[key]["command"] if a.startswith("--data=")) for key in bench.SERIES}
+            self.assertEqual(len(payloads), 1)
+            self.assertEqual(row["velocitty"]["command"][0], str(tools["velocitty-bench"]))
+            self.assertEqual(row["velocitty_skip"]["command"][0], str(tools["velocitty-bench"]))
+            self.assertEqual(row["ghostty"]["command"][0], str(tools["ghostty-bench"]))
+            self.assertIn("--drop", row["velocitty_skip"]["command"])
+            for key in ("velocitty", "ghostty"):
+                self.assertNotIn("--drop", row[key]["command"])
+            self.assertEqual({order[0] for order in row["round_order"]}, set(bench.SERIES))
+            for key in bench.SERIES:
+                self.assertEqual(len(row[key]["samples"]), args.runs)
+                self.assertGreater(row[key]["cpu_mbps"], 0)
 
 
 if __name__ == "__main__":

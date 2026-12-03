@@ -58,7 +58,7 @@ Download from [releases](https://github.com/valvesky/velocitty/releases).
 - **Linux:** Download the GNU or musl tarball for your architecture. For example, on x86_64 GNU/Linux, set `VERSION` to a release version and run:
 
   ```sh
-  VERSION=1.3.0  # Replace with the desired release version
+  VERSION=1.3.1  # Replace with the desired release version
   curl -fLO "https://github.com/valvesky/velocitty/releases/download/v${VERSION}/velocitty-${VERSION}-x86_64-linux-gnu.tar.gz"
   tar xf "velocitty-${VERSION}-x86_64-linux-gnu.tar.gz"
   cd "velocitty-${VERSION}-x86_64-linux-gnu"

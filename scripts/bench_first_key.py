@@ -25,7 +25,6 @@ compiler (cc or zig) for the probe. Standard library only.
 
 import argparse
 import json
-import math
 import os
 from pathlib import Path
 import random
@@ -39,7 +38,8 @@ import sys
 import tempfile
 import time
 
-ROOT = Path(__file__).resolve().parent.parent
+import benchlib
+
 WORKSPACE = "special:velocitty-bench"
 TRACED = "VELOCITTY_STARTUP_TRACE=1 {binary} --title {{title}} -e {{probe}} 2>{{trace}}"
 
@@ -66,20 +66,13 @@ def stage_times(trace_text, start_ns):
     return stages
 
 
-def percentile(values, fraction):
-    ordered = sorted(values)
-    position = (len(ordered) - 1) * fraction
-    lower, upper = math.floor(position), math.ceil(position)
-    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
-
-
 def summarize(values):
-    return {"min": min(values), "median": statistics.median(values),
-            "p90": percentile(values, 0.9), "max": max(values)}
+    stats = benchlib.summarize(values)
+    return {key: stats[key] for key in ("min", "median", "p90", "max")}
 
 
 def build_probe(out_dir):
-    source = ROOT / "scripts" / "keyprobe.c"
+    source = benchlib.ROOT / "scripts" / "keyprobe.c"
     probe = out_dir / "keyprobe"
     if probe.exists() and probe.stat().st_mtime >= source.stat().st_mtime:
         return probe
@@ -204,9 +197,9 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--velocitty", action="append", default=[], metavar="NAME=PATH")
     parser.add_argument("--terminal", action="append", default=[], metavar="NAME=COMMAND")
-    parser.add_argument("--runs", type=int, default=30)
-    parser.add_argument("--warmup", type=int, default=3)
-    parser.add_argument("--timeout", type=float, default=10, help="seconds per launch (default: 10)")
+    parser.add_argument("--runs", type=benchlib.positive_int, default=30)
+    parser.add_argument("--warmup", type=benchlib.nonnegative_int, default=3)
+    parser.add_argument("--timeout", type=benchlib.positive_float, default=10, help="seconds per launch (default: 10)")
     parser.add_argument("--settle", type=float, default=0.05, help="seconds between launches (default: 0.05)")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--visible", action="store_true",
@@ -215,7 +208,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     terminals = {}
     try:
-        for item in args.velocitty or ([f"velocitty={ROOT / 'zig-out' / 'bin' / 'velocitty'}"] if not args.terminal else []):
+        for item in args.velocitty or ([f"velocitty={benchlib.ROOT / 'zig-out' / 'bin' / 'velocitty'}"] if not args.terminal else []):
             name, binary = item.split("=", 1)
             if not os.access(binary, os.X_OK):
                 raise ValueError(f"not an executable: {binary}")
@@ -224,7 +217,7 @@ def main(argv=None):
             name, command = item.split("=", 1)
             terminals[name] = command
         hypr = Hyprland()
-        probe = build_probe(ROOT / "bench" / "tools")
+        probe = build_probe(benchlib.BENCH_DIR / "tools")
         rng = random.Random(args.seed)
         samples = {name: [] for name in terminals}
         serial = 0

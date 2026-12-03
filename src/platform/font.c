@@ -1,15 +1,10 @@
-/* Native font discovery only; glyph rasterization stays in Velocitty. */
+/* Native font discovery only; glyph rasterization stays in Velocitty.
+ * velocitty_font_load returns the sfnt bytes of `family` (NULL: the system's
+ * monospace font) in the given style, or NULL when it is not installed (with
+ * `exact`) or larger than `limit` bytes. */
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-
-/* Apple Color Emoji carries several sbix strikes and exceeds 64 MiB. Keep
- * native discovery bounded without excluding the system's emoji fallback. */
-#ifdef __APPLE__
-#define FONT_LIMIT (512u * 1024u * 1024u)
-#else
-#define FONT_LIMIT (64u * 1024u * 1024u)
-#endif
 
 static uint32_t be32(const unsigned char *p) { return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3]; }
 
@@ -64,7 +59,7 @@ face_matches(HDC dc, const WCHAR *name, const WCHAR *actual)
 }
 
 unsigned char *
-velocitty_font_load(const char *family, int bold, int italic, int exact, size_t *len, unsigned *index)
+velocitty_font_load(const char *family, int bold, int italic, int exact, size_t limit, size_t *len, unsigned *index)
 {
     WCHAR name[LF_FACESIZE], actual[LF_FACESIZE];
     HDC dc;
@@ -72,9 +67,9 @@ velocitty_font_load(const char *family, int bold, int italic, int exact, size_t 
     HGDIOBJ old;
     DWORD n, ttc;
     unsigned char *data = NULL;
-    if (!family || !len || !index) return NULL;
+    if (!len || !index) return NULL;
     *index = 0;
-    if (!exact && strcmp(family, "monospace") == 0) family = "Consolas";
+    if (!family) family = "Consolas";
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, family, -1, name, LF_FACESIZE)) return NULL;
     dc = CreateCompatibleDC(NULL);
     if (!dc) return NULL;
@@ -91,7 +86,7 @@ velocitty_font_load(const char *family, int bold, int italic, int exact, size_t 
          * whole collection and locate the selected member by its directory. */
         unsigned char head[12], *dir;
         DWORD tables, dir_len;
-        if (ttc > FONT_LIMIT || ttc < 12) goto done;
+        if (ttc > limit || ttc < 12) goto done;
         if (GetFontData(dc, 0, 0, head, 12) != 12) goto done;
         tables = (DWORD)head[4] << 8 | head[5];
         dir_len = 12 + 16 * tables;
@@ -108,7 +103,7 @@ velocitty_font_load(const char *family, int bold, int italic, int exact, size_t 
         goto done;
     }
     n = GetFontData(dc, 0, 0, NULL, 0);
-    if (n == GDI_ERROR || !n || n > FONT_LIMIT) goto done;
+    if (n == GDI_ERROR || !n || n > limit) goto done;
     data = malloc(n);
     if (data && GetFontData(dc, 0, 0, data, n) != n) { free(data); data = NULL; }
     if (data) *len = n;
@@ -125,7 +120,7 @@ static void put16(unsigned char *p, uint16_t v) { p[0] = v >> 8; p[1] = v; }
 static void put32(unsigned char *p, uint32_t v) { p[0] = v >> 24; p[1] = v >> 16; p[2] = v >> 8; p[3] = v; }
 
 unsigned char *
-velocitty_font_load(const char *family, int bold, int italic, int exact, size_t *len, unsigned *index)
+velocitty_font_load(const char *family, int bold, int italic, int exact, size_t limit, size_t *len, unsigned *index)
 {
     CFStringRef name, actual;
     CTFontRef font, styled;
@@ -135,21 +130,24 @@ velocitty_font_load(const char *family, int bold, int italic, int exact, size_t 
     size_t n = 0, total, offset, count = 0;
     unsigned char *data = NULL;
     int cff = 0;
-    if (!family || !len || !index) return NULL;
+    if (!len || !index) return NULL;
     *index = 0;
-    name = CFStringCreateWithCString(NULL, family, kCFStringEncodingUTF8);
-    if (!name) return NULL;
-    font = !exact && strcmp(family, "monospace") == 0
-        ? CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, 16, NULL)
-        : CTFontCreateWithName(name, 16, NULL);
-    if (!font) { CFRelease(name); return NULL; }
-    actual = CTFontCopyFamilyName(font);
-    if (exact && (!actual || CFStringCompare(name, actual, kCFCompareCaseInsensitive) != kCFCompareEqualTo)) {
+    if (!family) {
+        font = CTFontCreateUIFontForLanguage(kCTFontUIFontUserFixedPitch, 16, NULL);
+        if (!font) return NULL;
+    } else {
+        name = CFStringCreateWithCString(NULL, family, kCFStringEncodingUTF8);
+        if (!name) return NULL;
+        font = CTFontCreateWithName(name, 16, NULL);
+        if (!font) { CFRelease(name); return NULL; }
+        actual = CTFontCopyFamilyName(font);
+        if (exact && (!actual || CFStringCompare(name, actual, kCFCompareCaseInsensitive) != kCFCompareEqualTo)) {
+            if (actual) CFRelease(actual);
+            CFRelease(name); CFRelease(font); return NULL;
+        }
         if (actual) CFRelease(actual);
-        CFRelease(name); CFRelease(font); return NULL;
+        CFRelease(name);
     }
-    if (actual) CFRelease(actual);
-    CFRelease(name);
     CTFontSymbolicTraits traits = (bold ? kCTFontBoldTrait : 0) | (italic ? kCTFontItalicTrait : 0);
     styled = traits ? CTFontCreateCopyWithSymbolicTraits(font, 16, NULL, traits, kCTFontBoldTrait | kCTFontItalicTrait) : NULL;
     if (styled) { CFRelease(font); font = styled; }
@@ -163,7 +161,7 @@ velocitty_font_load(const char *family, int bold, int italic, int exact, size_t 
         CFDataRef table = CTFontCopyTable(font, tag, kCTFontTableOptionNoOptions);
         if (!table) continue;
         size_t bytes = (size_t)CFDataGetLength(table);
-        if (bytes > FONT_LIMIT || total > FONT_LIMIT - ((bytes + 3) & ~(size_t)3)) { CFRelease(table); goto done; }
+        if (bytes > limit || total > limit - ((bytes + 3) & ~(size_t)3)) { CFRelease(table); goto done; }
         total += (bytes + 3) & ~(size_t)3;
         tables[count] = table; table_tags[count++] = tag;
         if (tag == 0x43464620) cff = 1; /* CFF */
@@ -193,9 +191,9 @@ done:
 }
 #else
 unsigned char *
-velocitty_font_load(const char *family, int bold, int italic, int exact, size_t *len, unsigned *index)
+velocitty_font_load(const char *family, int bold, int italic, int exact, size_t limit, size_t *len, unsigned *index)
 {
-    (void)family; (void)bold; (void)italic; (void)exact; (void)len;
+    (void)family; (void)bold; (void)italic; (void)exact; (void)limit; (void)len;
     if (index) *index = 0;
     return NULL;
 }

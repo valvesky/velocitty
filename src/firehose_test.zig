@@ -45,9 +45,9 @@ const Pair = struct {
         p.ring[1] = try CircBuffer.create(gpa, ring_size);
         errdefer p.ring[1].destroy();
         p.ring[0].exact = true;
-        p.vt[0] = try VtState.init(gpa, cols, rows, 20, p.ring[0].storage);
+        p.vt[0] = try VtState.init(gpa, cols, rows, 20);
         errdefer p.vt[0].deinit();
-        p.vt[1] = try VtState.init(gpa, cols, rows, 20, p.ring[1].storage);
+        p.vt[1] = try VtState.init(gpa, cols, rows, 20);
         return p;
     }
 
@@ -59,39 +59,23 @@ const Pair = struct {
         gpa.destroy(p);
     }
 
-    /// Copy into the ring (both halves, so it works mapped or not) without draining.
-    fn put(p: *Pair, i: usize, bytes: []const u8) void {
-        const ring = &p.ring[i];
-        const mask = ring.capacity - 1;
-        for (bytes) |b| {
-            const pos: usize = @intCast((ring.head) & mask);
-            ring.storage[pos] = b;
-            ring.storage[pos + ring.capacity] = b;
-            ring.head += 1;
-        }
-    }
-
-    fn freeSpace(p: *Pair, i: usize) usize {
-        const ring = &p.ring[i];
-        return @intCast(ring.capacity - (ring.head - ring.tail));
-    }
-
-    /// The way src/vt.zig tests feed: write what fits, drain, repeat.
+    /// Write what fits and drain after every write, as a busy reader would;
+    /// a ring that frees no space fails the test.
     fn write(p: *Pair, i: usize, bytes: []const u8) !void {
         var rest = bytes;
         while (rest.len != 0) {
-            var free = p.freeSpace(i);
+            var free = p.ring[i].freeSpace();
             if (free == 0) {
-                p.ring[i].drain(p.vt[i].sink(), true);
-                free = p.freeSpace(i);
+                p.ring[i].drain(p.vt[i].sink(), .pressure);
+                free = p.ring[i].freeSpace();
                 if (free == 0) return error.RingStalled;
             }
             const n = @min(free, rest.len);
-            p.put(i, rest[0..n]);
-            p.ring[i].drain(p.vt[i].sink(), true);
+            p.ring[i].append(rest[0..n]);
+            p.ring[i].drain(p.vt[i].sink(), .pressure);
             rest = rest[n..];
         }
-        p.ring[i].drain(p.vt[i].sink(), false);
+        p.ring[i].drain(p.vt[i].sink(), .frame);
     }
 
     /// Through `readSource` with a fake nonblocking source.
@@ -100,8 +84,8 @@ const Pair = struct {
         var stalls: u32 = 0;
         while (src.pos < bytes.len) {
             const before = src.pos;
-            p.ring[i].readSource(&src, 1_000_000_000, null, p.vt[i].sink()) catch return error.Hangup;
-            p.ring[i].drain(p.vt[i].sink(), false);
+            p.ring[i].readSource(&src, .unpaced, p.vt[i].sink()) catch return error.Hangup;
+            p.ring[i].drain(p.vt[i].sink(), .frame);
             if (src.pos == before) {
                 stalls += 1;
                 if (stalls > 2) return error.RingStalled;
@@ -182,8 +166,8 @@ const Pair = struct {
             const ga = &a.grids[k];
             const gb = &b.grids[k];
             for (0..p.rows) |r| {
-                const ra = ga.rowSliceConst(@intCast(r), p.cols);
-                const rb = gb.rowSliceConst(@intCast(r), p.cols);
+                const ra = ga.rowSliceConst(@intCast(r));
+                const rb = gb.rowSliceConst(@intCast(r));
                 if (!rowEql(a, ra, b, rb)) {
                     p.bad += 1;
                     noteFirst(named(&wbuf, "screen {d} cells", .{k}));
@@ -208,62 +192,58 @@ const Pair = struct {
             }
             p.eq(named(&wbuf, "screen {d} cursor", .{k}), ga.cursor, gb.cursor);
             p.eq(named(&wbuf, "screen {d} wrap_pending", .{k}), ga.wrap_pending, gb.wrap_pending);
-            p.eq(named(&wbuf, "screen {d} pen fg", .{k}), ga.fg, gb.fg);
-            p.eq(named(&wbuf, "screen {d} pen bg", .{k}), ga.bg, gb.bg);
-            p.eq(named(&wbuf, "screen {d} pen attrs", .{k}), ga.attrs, gb.attrs);
-            p.eq(named(&wbuf, "screen {d} saved cursor", .{k}), ga.saved_cursor, gb.saved_cursor);
-            p.eq(named(&wbuf, "screen {d} saved wrap_pending", .{k}), ga.saved_wrap_pending, gb.saved_wrap_pending);
-            p.eq(named(&wbuf, "screen {d} saved fg", .{k}), ga.saved_fg, gb.saved_fg);
-            p.eq(named(&wbuf, "screen {d} saved bg", .{k}), ga.saved_bg, gb.saved_bg);
-            p.eq(named(&wbuf, "screen {d} saved attrs", .{k}), ga.saved_attrs, gb.saved_attrs);
+            p.eq(named(&wbuf, "screen {d} pen", .{k}), ga.pen, gb.pen);
+            p.eq(named(&wbuf, "screen {d} saved cursor and pen", .{k}), ga.saved, gb.saved);
             p.eq(named(&wbuf, "screen {d} scroll_top", .{k}), ga.scroll_top, gb.scroll_top);
             p.eq(named(&wbuf, "screen {d} scroll_bottom", .{k}), ga.scroll_bottom, gb.scroll_bottom);
             p.eq(named(&wbuf, "screen {d} view scroll", .{k}), ga.scroll, gb.scroll);
         }
-        p.eq("flags", @as(u32, @bitCast(a.flags)), @as(u32, @bitCast(b.flags)));
-        p.eq("cursor_style", a.cursor_style, b.cursor_style);
-        p.eq("mouse", a.mouse, b.mouse);
-        p.eq("modify_other_keys", a.modify_other_keys, b.modify_other_keys);
-        p.eq("g0", a.g0, b.g0);
-        p.eq("g1", a.g1, b.g1);
-        p.eq("g2", a.g2, b.g2);
-        p.eq("g3", a.g3, b.g3);
-        p.eq("gl", a.gl, b.gl);
-        p.eq("ss", a.ss, b.ss);
-        p.eq("ss_active", a.ss_active, b.ss_active);
-        // `last_cp` (the REP character) is not compared: it differs after any dropped
-        // text, and only matters through a later REP, which the "REP after dropped
-        // text" case and the fuzz vocabulary check through the visible cells.
-        p.eq("saved_mode", a.saved_mode, b.saved_mode);
-        p.eq("saved_mode_val", a.saved_mode_val, b.saved_mode_val);
-        p.eqBytes("tab stops", std.mem.sliceAsBytes(a.tabs), std.mem.sliceAsBytes(b.tabs));
-        p.eq("scheme", a.scheme, b.scheme);
-        p.eqBytes("palette table", std.mem.sliceAsBytes(a.table[0..]), std.mem.sliceAsBytes(b.table[0..]));
-        p.eq("ul_color", a.ul_color, b.ul_color);
-        p.eq("ul_set", a.ul_set, b.ul_set);
-        p.eq("color_stack_size", a.color_stack_size, b.color_stack_size);
-        p.eq("color_stack_idx", a.color_stack_idx, b.color_stack_idx);
-        p.eq("kitty_kbd", a.kitty_kbd, b.kitty_kbd);
-        p.eq("kitty_kbd_idx", a.kitty_kbd_idx, b.kitty_kbd_idx);
-        p.eqBytes("title", a.title.items, b.title.items);
-        p.eq("title_stack len", a.title_stack.items.len, b.title_stack.items.len);
-        if (a.title_stack.items.len == b.title_stack.items.len) {
-            for (a.title_stack.items, b.title_stack.items) |x, y| p.eqBytes("title_stack entry", x, y);
+        // Every other VtState field, so a new one is compared unless it is
+        // listed here with the reason it may differ or is compared above.
+        const skip = [_][]const u8{
+            "allocator", "styles", // compared through the cells
+            "grids", // above
+            "line_dirty", "ghost", // render and drain bookkeeping
+            // The REP character and an open cluster differ after any dropped
+            // text; both only matter through later cells, which are compared.
+            "last_cp",    "join",
+            "kitty", // `compareImages`
+            "hyperlinks", // targets are compared through the cells' styles
+            "color_stack", "host", "reply", // below
+        };
+        @setEvalBranchQuota(20_000);
+        inline for (@typeInfo(VtState).@"struct".field_names) |name| {
+            const skipped = comptime for (skip) |s| {
+                if (std.mem.eql(u8, s, name)) break true;
+            } else false;
+            if (!skipped) {
+                const fa = @field(a, name);
+                if (@TypeOf(fa) == []u64) {
+                    p.eqBytes(name, std.mem.sliceAsBytes(fa), std.mem.sliceAsBytes(@field(b, name)));
+                } else p.eq(name, fa, @field(b, name));
+            }
         }
-        p.eqBytes("cwd", a.cwd.items, b.cwd.items);
-        p.eqBytes("app_id", a.app_id.items, b.app_id.items);
-        p.eqBytes("notify_title", a.notify_title.items, b.notify_title.items);
-        p.eqBytes("notify_body", a.notify_body.items, b.notify_body.items);
-        p.eqBytes("clipboard", a.clip.items, b.clip.items);
-        p.eq("clip_kind", a.clip_kind, b.clip_kind);
-        p.eq("pointer shape", a.pointer, b.pointer);
-        p.eq("sel colors", .{ a.have_sel_fg, a.have_sel_bg, a.sel_fg, a.sel_bg }, .{ b.have_sel_fg, b.have_sel_bg, b.sel_fg, b.sel_bg });
-        p.eq("sixel state", .{ a.sixel_reg, a.sixel_geo_w, a.sixel_geo_h, a.sixel_palette_ok }, .{ b.sixel_reg, b.sixel_geo_w, b.sixel_geo_h, b.sixel_palette_ok });
-        if (a.sixel_palette_ok and b.sixel_palette_ok) {
-            p.eqBytes("sixel palette", std.mem.sliceAsBytes(a.sixel_palette[0..]), std.mem.sliceAsBytes(b.sixel_palette[0..]));
+        p.eq("color stack", a.color_stack[0..a.color_stack_size].len, b.color_stack[0..b.color_stack_size].len);
+        if (a.color_stack_size == b.color_stack_size) {
+            for (a.color_stack[0..a.color_stack_size], b.color_stack[0..b.color_stack_size]) |x, y| p.eq("color stack entry", x, y);
         }
-        p.eq("shell_mark", a.shell_mark, b.shell_mark);
-        p.eq("kitty open transfer", .{ a.kitty.streaming(), a.kitty.assembling }, .{ b.kitty.streaming(), b.kitty.assembling });
+        // Every outbox field, pending-request flags included: a drain that
+        // loses a request must fail here.
+        inline for (@typeInfo(@TypeOf(a.host)).@"struct".field_names) |name| {
+            const fa = @field(a.host, name);
+            const fb = @field(b.host, name);
+            switch (@TypeOf(fa)) {
+                std.ArrayListUnmanaged(u8) => p.eqBytes("host " ++ name, fa.items, fb.items),
+                std.ArrayListUnmanaged([]u8) => {
+                    p.eq("host " ++ name ++ " len", fa.items.len, fb.items.len);
+                    if (fa.items.len == fb.items.len) {
+                        for (fa.items, fb.items) |x, y| p.eqBytes("host " ++ name ++ " entry", x, y);
+                    }
+                },
+                else => p.eq("host " ++ name, fa, fb),
+            }
+        }
+        p.eq("kitty open transfer", a.kitty.assembling, b.kitty.assembling);
         p.eqBytes("reply bytes", a.reply.items, b.reply.items);
         p.compareImages();
         return p.bad == 0;
@@ -288,11 +268,10 @@ const Pair = struct {
     fn collect(p: *Pair, vt: *VtState, out: *std.ArrayList(Img)) !void {
         vt.prepareImages();
         for (vt.kitty.placements.items) |pl| {
-            const g = &vt.grids[pl.screen];
-            const rel = pl.row - @as(i64, @intCast(g.base));
+            const base: i64 = @intCast(vt.grids[pl.screen].base);
+            if (!pl.visible(base, p.rows)) continue;
+            const rel = pl.row - base;
             const img = vt.kitty.find(pl.image_id);
-            const span: i64 = if (pl.rows != 0) pl.rows else if (img) |im| @divTrunc(@as(i64, im.height) + vt.cell_px_h - 1, vt.cell_px_h) else 1;
-            if (rel >= p.rows or rel + @max(span, 1) <= 0) continue;
             var e = Img{ .id = pl.image_id, .col = pl.col, .rel = rel, .columns = pl.columns, .rows = pl.rows, .src = .{ pl.src_x, pl.src_y, pl.src_w, pl.src_h }, .screen = pl.screen, .w = 0, .h = 0, .have_img = false, .pix = 0, .pend = 0, .has_pend = false };
             if (img) |im| {
                 e.have_img = true;
@@ -342,9 +321,9 @@ const FakeSource = struct {
         return n;
     }
 
-    pub fn wait(self: *FakeSource, event_fd: ?c_int, timeout_ms: c_int) void {
+    pub fn wait(self: *FakeSource, window_events: bool, timeout_ms: c_int) void {
         _ = self;
-        _ = event_fd;
+        _ = window_events;
         _ = timeout_ms;
     }
 };
@@ -440,38 +419,7 @@ fn sweep(name: []const u8, cols: u16, rows: u16, bytes: []const u8) !void {
     }
 }
 
-/// Odd-sized reads that end exactly at each `cuts` offset; counts the reads
-/// that went outside the ring (straight into the stream buffer).
-const PieceSource = struct {
-    data: []const u8,
-    cuts: []const usize,
-    ring: []const u8,
-    pos: usize = 0,
-    step: usize = 0,
-    direct: usize = 0,
-
-    pub fn read(self: *PieceSource, dest: []u8) error{ WouldBlock, Unused }!usize {
-        if (self.pos >= self.data.len) return error.WouldBlock;
-        const sizes = [_]usize{ 1, 7, 4093, 13, 509, 3001, 65 };
-        var n = @min(@min(dest.len, self.data.len - self.pos), sizes[self.step % sizes.len]);
-        self.step += 1;
-        for (self.cuts) |c| if (c > self.pos and c < self.pos + n) {
-            n = c - self.pos;
-        };
-        const d = @intFromPtr(dest.ptr);
-        const r = @intFromPtr(self.ring.ptr);
-        if (d < r or d >= r + self.ring.len) self.direct += 1;
-        @memcpy(dest[0..n], self.data[self.pos..][0..n]);
-        self.pos += n;
-        return n;
-    }
-
-    pub fn wait(self: *PieceSource, event_fd: ?c_int, timeout_ms: c_int) void {
-        _ = self;
-        _ = event_fd;
-        _ = timeout_ms;
-    }
-};
+const PieceSource = Ring.testing.PieceSource;
 
 test "one-string kitty image larger than the ring: read into stream, then handed to the image" {
     // Not subject to the drain/exact mismatches below: ring 4096 and an
@@ -494,9 +442,9 @@ test "one-string kitty image larger than the ring: read into stream, then handed
 
     var src = PieceSource{ .data = stream.items, .cuts = &.{esc_at + 1}, .ring = p.ring[1].storage };
     while (src.pos < stream.items.len) {
-        try p.ring[1].readSource(&src, 1_000_000_000, null, p.vt[1].sink());
+        try p.ring[1].readSource(&src, .unpaced, p.vt[1].sink());
     }
-    p.ring[1].drain(p.vt[1].sink(), true);
+    p.ring[1].drain(p.vt[1].sink(), .pressure);
 
     try std.testing.expect(src.direct > 4);
     const img = p.vt[1].kitty.find(9) orelse return error.NoImage;
@@ -508,12 +456,10 @@ test "one-string kitty image larger than the ring: read into stream, then handed
     try std.testing.expect(p.compare());
     const shown = p.vt[1].kitty.find(9).?;
     try std.testing.expectEqualSlices(u8, &raw, shown.rgba);
-    const dump = try p.vt[1].dumpAlloc(gpa);
+    const dump = try @import("vtdump.zig").text(&p.vt[1], gpa);
     defer gpa.free(dump);
     try std.testing.expect(std.mem.indexOf(u8, dump, "done") != null);
 }
-
-// ------------------------------------------------------------ reviewer cases
 
 test "repeated obsolete-span consumption preserves state queries images and incomplete suffixes" {
     for ([_]usize{ 1024, 4096 }) |ring_size| {
@@ -531,23 +477,23 @@ test "repeated obsolete-span consumption preserves state queries images and inco
             var at: usize = 0;
             var trims: usize = 0;
             while (at < bytes.items.len) {
-                const n = @min(@min(p.freeSpace(1), 113), bytes.items.len - at);
+                const n = @min(@min(p.ring[1].freeSpace(), 113), bytes.items.len - at);
                 try std.testing.expect(n != 0);
                 try p.write(0, bytes.items[at..][0..n]);
-                p.put(1, bytes.items[at..][0..n]);
+                p.ring[1].append(bytes.items[at..][0..n]);
                 at += n;
-                if (p.ring[1].head - p.ring[1].tail > ring_size - ring_size / 4) {
+                if (p.ring[1].underPressure()) {
                     const before = p.ring[1].tail;
-                    p.ring[1].drain(p.vt[1].sink(), true);
+                    p.ring[1].drain(p.vt[1].sink(), .pressure);
                     try std.testing.expect(p.ring[1].tail > before);
                     trims += 1;
                     if (trims % 5 == 0) {
-                        p.ring[1].drain(p.vt[1].sink(), true);
+                        p.ring[1].drain(p.vt[1].sink(), .pressure);
                         try std.testing.expect(p.compare());
                     }
                 }
             }
-            p.ring[1].drain(p.vt[1].sink(), true);
+            p.ring[1].drain(p.vt[1].sink(), .pressure);
             try std.testing.expect(trims > 5);
             try std.testing.expect(p.compare());
         }
@@ -648,8 +594,6 @@ test "kitty query interleaved in a chunked transfer across two drains" {
 test "kitty displayed image around a clear" {
     try one("kitty-display", 8, 3, "\x1b_Ga=T,f=32,s=1,v=1,i=3;AAAAAA==\x1b\\\x1b[H\x1b[2J\x1b_Ga=T,f=32,s=1,v=1,i=4;/wAA/w==\x1b\\");
 }
-
-// ----------------------------------------------------------------- own cases
 
 test "SGR state across a dead region" {
     try one("sgr-cut", 8, 3, "\x1b[31;1mA\x1b[H\x1b[2J\x1b[4mX");
@@ -982,8 +926,6 @@ fn rep(comptime s: []const u8, comptime n: usize) [s.len * n]u8 {
     return out;
 }
 
-// ------------------------------------------------- second review (sol)
-
 const red_px = "/wAA/w==";
 
 test "dead line feeds still scroll a placed image away" {
@@ -1066,14 +1008,14 @@ test "covered progress redraws are omitted only under pressure" {
     var bytes: [3900]u8 = undefined;
     for (0..bytes.len / unit.len) |i| @memcpy(bytes[i * unit.len ..][0..unit.len], unit);
     const used = bytes.len / unit.len * unit.len;
-    p.put(0, bytes[0..used]);
-    p.put(1, bytes[0..used]);
-    p.ring[0].drain(p.vt[0].sink(), true);
-    p.ring[1].drain(p.vt[1].sink(), true);
+    p.ring[0].append(bytes[0..used]);
+    p.ring[1].append(bytes[0..used]);
+    p.ring[0].drain(p.vt[0].sink(), .pressure);
+    p.ring[1].drain(p.vt[1].sink(), .pressure);
     try std.testing.expect(p.ring[1].preparser.test_overwrite_proofs > 0);
     try std.testing.expectEqual(@as(usize, 0), p.ring[0].preparser.test_overwrite_proofs);
-    p.ring[0].drain(p.vt[0].sink(), false);
-    p.ring[1].drain(p.vt[1].sink(), false);
+    p.ring[0].drain(p.vt[0].sink(), .frame);
+    p.ring[1].drain(p.vt[1].sink(), .frame);
     try std.testing.expect(p.compare());
     try std.testing.expectEqual(p.vt[0].last_cp, p.vt[1].last_cp);
 }
@@ -1103,13 +1045,13 @@ test "progress overwrite fails closed for cursor and mode guards" {
         var bytes: [3900]u8 = undefined;
         for (0..bytes.len / unit.len) |i| @memcpy(bytes[i * unit.len ..][0..unit.len], unit);
         const used = bytes.len / unit.len * unit.len;
-        p.put(0, bytes[0..used]);
-        p.put(1, bytes[0..used]);
-        p.ring[0].drain(p.vt[0].sink(), true);
-        p.ring[1].drain(p.vt[1].sink(), true);
+        p.ring[0].append(bytes[0..used]);
+        p.ring[1].append(bytes[0..used]);
+        p.ring[0].drain(p.vt[0].sink(), .pressure);
+        p.ring[1].drain(p.vt[1].sink(), .pressure);
         if (mode != 0) try std.testing.expectEqual(@as(usize, 0), p.ring[1].preparser.test_overwrite_proofs);
-        p.ring[0].drain(p.vt[0].sink(), false);
-        p.ring[1].drain(p.vt[1].sink(), false);
+        p.ring[0].drain(p.vt[0].sink(), .frame);
+        p.ring[1].drain(p.vt[1].sink(), .frame);
         try std.testing.expect(p.compare());
     }
 }
@@ -1121,12 +1063,12 @@ test "progress overwrite retains shrinking tails under pressure" {
     var bytes: [3900]u8 = undefined;
     for (0..bytes.len / unit.len) |i| @memcpy(bytes[i * unit.len ..][0..unit.len], unit);
     const used = bytes.len / unit.len * unit.len;
-    p.put(0, bytes[0..used]);
-    p.put(1, bytes[0..used]);
-    p.ring[0].drain(p.vt[0].sink(), true);
-    p.ring[1].drain(p.vt[1].sink(), true);
-    p.ring[0].drain(p.vt[0].sink(), false);
-    p.ring[1].drain(p.vt[1].sink(), false);
+    p.ring[0].append(bytes[0..used]);
+    p.ring[1].append(bytes[0..used]);
+    p.ring[0].drain(p.vt[0].sink(), .pressure);
+    p.ring[1].drain(p.vt[1].sink(), .pressure);
+    p.ring[0].drain(p.vt[0].sink(), .frame);
+    p.ring[1].drain(p.vt[1].sink(), .frame);
     try std.testing.expect(p.compare());
 }
 
@@ -1139,14 +1081,14 @@ test "progress overwrite resumes after partial update across ring refills" {
     var offset: usize = 0;
     while (offset < bytes.len) {
         const n = @min(1024, bytes.len - offset);
-        p.put(0, bytes[offset..][0..n]);
-        p.put(1, bytes[offset..][0..n]);
+        p.ring[0].append(bytes[offset..][0..n]);
+        p.ring[1].append(bytes[offset..][0..n]);
         offset += n;
-        for (0..2) |i| if (p.ring[i].capacity - (p.ring[i].head - p.ring[i].tail) < p.ring[i].capacity / 4) p.ring[i].drain(p.vt[i].sink(), true);
+        for (0..2) |i| if (p.ring[i].underPressure()) p.ring[i].drain(p.vt[i].sink(), .pressure);
     }
     try std.testing.expect(p.ring[1].preparser.test_overwrite_proofs > 2);
-    p.ring[0].drain(p.vt[0].sink(), false);
-    p.ring[1].drain(p.vt[1].sink(), false);
+    p.ring[0].drain(p.vt[0].sink(), .frame);
+    p.ring[1].drain(p.vt[1].sink(), .frame);
     try std.testing.expect(p.compare());
     try std.testing.expectEqual(p.vt[0].last_cp, p.vt[1].last_cp);
 }
@@ -1160,13 +1102,13 @@ test "progress overwrite does not assume a CR inside malformed UTF-8 was consume
     bytes[1] = '\r';
     for (0..(bytes.len - 2) / unit.len) |i| @memcpy(bytes[2 + i * unit.len ..][0..unit.len], unit);
     const used = 2 + (bytes.len - 2) / unit.len * unit.len;
-    p.put(0, bytes[0..used]);
-    p.put(1, bytes[0..used]);
-    p.ring[0].drain(p.vt[0].sink(), true);
-    p.ring[1].drain(p.vt[1].sink(), true);
+    p.ring[0].append(bytes[0..used]);
+    p.ring[1].append(bytes[0..used]);
+    p.ring[0].drain(p.vt[0].sink(), .pressure);
+    p.ring[1].drain(p.vt[1].sink(), .pressure);
     try std.testing.expectEqual(@as(usize, 0), p.ring[1].preparser.test_overwrite_proofs);
-    p.ring[0].drain(p.vt[0].sink(), false);
-    p.ring[1].drain(p.vt[1].sink(), false);
+    p.ring[0].drain(p.vt[0].sink(), .frame);
+    p.ring[1].drain(p.vt[1].sink(), .frame);
     try std.testing.expect(p.compare());
 }
 
@@ -1181,13 +1123,13 @@ test "progress proof preserves intervening replies, REP and screen switches unde
     const used = bytes.len / unit.len * unit.len;
     try p.write(0, "\x1b[?1049h");
     try p.write(1, "\x1b[?1049h");
-    p.put(0, bytes[0..used]);
-    p.put(1, bytes[0..used]);
-    p.ring[0].drain(p.vt[0].sink(), true);
-    p.ring[1].drain(p.vt[1].sink(), true);
+    p.ring[0].append(bytes[0..used]);
+    p.ring[1].append(bytes[0..used]);
+    p.ring[0].drain(p.vt[0].sink(), .pressure);
+    p.ring[1].drain(p.vt[1].sink(), .pressure);
     try std.testing.expect(p.ring[1].preparser.test_overwrite_proofs > 0);
-    p.ring[0].drain(p.vt[0].sink(), false);
-    p.ring[1].drain(p.vt[1].sink(), false);
+    p.ring[0].drain(p.vt[0].sink(), .frame);
+    p.ring[1].drain(p.vt[1].sink(), .frame);
     try p.write(0, "\x1b[3b\x1b[?1049l\x1b[6n");
     try p.write(1, "\x1b[3b\x1b[?1049l\x1b[6n");
     try std.testing.expect(p.compare());
@@ -1201,7 +1143,7 @@ test "long CSI SGR survives cached input parsing" {
     for (0..2) |i| try p.write(i, input);
     try std.testing.expect(p.compare());
     const style = p.vt[1].styleOf(p.vt[1].grid().cellAt(0, 0));
-    try std.testing.expect(style.attrs.bold and style.attrs.italic and style.attrs.underline and style.attrs.ul_color);
+    try std.testing.expect(style.attrs.bold and style.attrs.italic and style.attrs.underline != .none and style.attrs.ul_color);
     try std.testing.expectEqual(@as(u8, 7), style.ul.r);
     try std.testing.expectEqual(@as(u8, 8), style.ul.g);
     try std.testing.expectEqual(@as(u8, 9), style.ul.b);

@@ -3,38 +3,25 @@
 const std = @import("std");
 const assert = std.debug.assert;
 const Cbdt = @import("cbdt.zig");
+const Sfnt = @import("sfnt.zig");
 const Sbix = @import("sbix.zig");
 
 const c = struct {
+    extern fn zt_stb_info_size() callconv(.c) usize;
+    extern fn zt_stb_info_align() callconv(.c) usize;
     extern fn zt_stb_init(storage: *anyopaque, data: [*]const u8, len: c_int, offset: c_int) callconv(.c) c_int;
-    extern fn zt_stb_vmetrics(storage: *const anyopaque, ascent: *c_int, descent: *c_int, line_gap: *c_int, upem: *c_int) callconv(.c) void;
-    extern fn zt_stb_num_glyphs(storage: *const anyopaque) callconv(.c) c_int;
     extern fn zt_stb_find_glyph(storage: *const anyopaque, codepoint: c_int) callconv(.c) c_int;
-    extern fn zt_stb_advance(storage: *const anyopaque, glyph: c_int) callconv(.c) c_int;
     extern fn zt_stb_glyph_box(storage: *const anyopaque, glyph: c_int, size_px: f32, x0: *c_int, y0: *c_int, x1: *c_int, y1: *c_int) callconv(.c) void;
     extern fn zt_stb_make_glyph(storage: *const anyopaque, glyph: c_int, size_px: f32, out: [*]u8, w: c_int, h: c_int) callconv(.c) void;
     extern fn zt_stb_glyph_empty(storage: *const anyopaque, glyph: c_int) callconv(.c) c_int;
     extern fn zt_stb_glyph_origin(storage: *const anyopaque, glyph: c_int, x: *c_int, y: *c_int) callconv(.c) void;
 };
 
+/// Bytes for stb_truetype's font info (checked against its size in a test).
 const info_cap = 256;
 
-pub const Error = error{
-    InvalidFont,
-    UnsupportedTable,
-    GlyphNotFound,
-    Unimplemented,
-} || std.mem.Allocator.Error;
-
-pub const Bitmap = struct {
-    width: u16,
-    height: u16,
-    bearing_x: i16,
-    bearing_y: i16,
-    advance: u16,
-    pixels: []u8,
-    color: bool = false,
-};
+pub const Error = Sfnt.Error;
+pub const Bitmap = Sfnt.Bitmap;
 
 pub const Metrics = struct {
     ascender: f32,
@@ -43,9 +30,13 @@ pub const Metrics = struct {
     units_per_em: u16,
 };
 
+/// A face: its metrics, and the glyph sources it draws from. Color bitmaps
+/// win over outlines, sbix over CBDT; `glyphIndex`, `hasDrawable` and
+/// `rasterize` all keep that order.
 pub const Font = struct {
     bytes: []const u8,
     index: u32 = 0,
+    hmetrics: Sfnt.HMetrics,
     info: [info_cap]u8 align(8) = undefined,
     outline: bool = false,
     color: ?Cbdt.ColorFont = null,
@@ -58,10 +49,11 @@ pub const Font = struct {
     pub fn openIndex(bytes: []const u8, index: u32) Error!Font {
         const offset = collectionOffset(bytes, index) orelse return error.InvalidFont;
         if (bytes.len > std.math.maxInt(c_int)) return error.InvalidFont;
-        var font: Font = .{ .bytes = bytes, .index = index };
+        const hmetrics = Sfnt.HMetrics.parseAt(bytes, offset) orelse return error.InvalidFont;
+        var font: Font = .{ .bytes = bytes, .index = index, .hmetrics = hmetrics };
         font.outline = c.zt_stb_init(&font.info, bytes.ptr, @intCast(bytes.len), @intCast(offset)) != 0;
         font.color = Cbdt.ColorFont.parseAt(bytes, offset);
-        font.sbix = Sbix.ColorFont.parseAt(bytes, offset);
+        font.sbix = Sbix.ColorFont.parseAt(bytes, offset, hmetrics);
         if (!font.outline and font.color == null and font.sbix == null) return error.InvalidFont;
         return font;
     }
@@ -70,58 +62,27 @@ pub const Font = struct {
         return &self.info;
     }
 
-    pub fn metrics(self: Font, size_px: f32) Error!Metrics {
+    pub fn metrics(self: Font, size_px: f32) Metrics {
         assert(size_px > 0);
-        if (self.outline) {
-            var ascent: c_int = 0;
-            var descent: c_int = 0;
-            var line_gap: c_int = 0;
-            var upem: c_int = 0;
-            c.zt_stb_vmetrics(self.storage(), &ascent, &descent, &line_gap, &upem);
-            if (upem <= 0) return error.InvalidFont;
-            const scale = size_px / @as(f32, @floatFromInt(upem));
-            return .{
-                .ascender = @as(f32, @floatFromInt(ascent)) * scale,
-                .descender = @as(f32, @floatFromInt(descent)) * scale,
-                .line_gap = @as(f32, @floatFromInt(line_gap)) * scale,
-                .units_per_em = @intCast(upem),
-            };
-        }
-        if (self.sbix) |col| {
-            const scale = size_px / @as(f32, @floatFromInt(col.units_per_em));
-            return .{
-                .ascender = @as(f32, @floatFromInt(col.ascender)) * scale,
-                .descender = @as(f32, @floatFromInt(col.descender)) * scale,
-                .line_gap = @as(f32, @floatFromInt(col.line_gap)) * scale,
-                .units_per_em = col.units_per_em,
-            };
-        }
-        const col = self.color orelse return error.InvalidFont;
-        if (col.units_per_em == 0) return error.InvalidFont;
-        const scale = size_px / @as(f32, @floatFromInt(col.units_per_em));
+        const m = self.hmetrics;
+        const scale = self.unitPixels(size_px);
         return .{
-            .ascender = @as(f32, @floatFromInt(col.ascender)) * scale,
-            .descender = @as(f32, @floatFromInt(col.descender)) * scale,
-            .line_gap = @as(f32, @floatFromInt(col.line_gap)) * scale,
-            .units_per_em = col.units_per_em,
+            .ascender = @as(f32, @floatFromInt(m.ascender)) * scale,
+            .descender = @as(f32, @floatFromInt(m.descender)) * scale,
+            .line_gap = @as(f32, @floatFromInt(m.line_gap)) * scale,
+            .units_per_em = m.units_per_em,
         };
     }
 
+    /// Pixels per font unit at `size_px`.
+    fn unitPixels(self: Font, size_px: f32) f32 {
+        return size_px / @as(f32, @floatFromInt(self.hmetrics.units_per_em));
+    }
+
+    /// In font units.
     pub fn advanceWidth(self: Font, glyph_id: u16) Error!u16 {
-        if (self.outline) {
-            const n = c.zt_stb_num_glyphs(self.storage());
-            if (glyph_id >= n) return error.GlyphNotFound;
-            const adv = c.zt_stb_advance(self.storage(), glyph_id);
-            if (adv < 0) return 0;
-            return std.math.cast(u16, adv) orelse std.math.maxInt(u16);
-        }
-        if (self.sbix) |col| {
-            if (glyph_id >= col.num_glyphs) return error.GlyphNotFound;
-            return col.advanceWidth(glyph_id);
-        }
-        const col = self.color orelse return error.GlyphNotFound;
-        if (glyph_id >= col.num_glyphs) return error.GlyphNotFound;
-        return col.advanceWidth(glyph_id);
+        if (glyph_id >= self.hmetrics.num_glyphs) return error.GlyphNotFound;
+        return self.hmetrics.advanceWidth(glyph_id);
     }
 
     pub fn glyphIndex(self: Font, codepoint: u21) Error!?u16 {
@@ -168,49 +129,22 @@ pub const Font = struct {
                     var x: c_int = 0;
                     var y: c_int = 0;
                     c.zt_stb_glyph_origin(self.storage(), glyph_id, &x, &y);
-                    const scale = size_px / @as(f32, @floatFromInt(col.units_per_em));
-                    bx += @as(i16, @intFromFloat(@max(-32768, @min(32767, @round(@as(f32, @floatFromInt(x)) * scale)))));
-                    by += @as(i16, @intFromFloat(@max(-32768, @min(32767, @round(@as(f32, @floatFromInt(y)) * scale)))));
+                    const unit = self.unitPixels(size_px);
+                    bx += @as(i16, @intFromFloat(@max(-32768, @min(32767, @round(@as(f32, @floatFromInt(x)) * unit)))));
+                    by += @as(i16, @intFromFloat(@max(-32768, @min(32767, @round(@as(f32, @floatFromInt(y)) * unit)))));
                 }
-                return .{
-                    .width = bmp.width,
-                    .height = bmp.height,
-                    .bearing_x = clampI16(bx),
-                    .bearing_y = clampI16(by),
-                    .advance = bmp.advance,
-                    .pixels = bmp.pixels,
-                    .color = true,
-                };
+                var placed = bmp;
+                placed.bearing_x = clampI16(bx);
+                placed.bearing_y = clampI16(by);
+                return placed;
             }
         }
         if (self.color) |col| {
-            if (try col.rasterize(allocator, glyph_id, size_px)) |bmp| return .{
-                .width = bmp.width,
-                .height = bmp.height,
-                .bearing_x = bmp.bearing_x,
-                .bearing_y = bmp.bearing_y,
-                .advance = bmp.advance,
-                .pixels = bmp.pixels,
-                .color = true,
-            };
+            if (try col.rasterize(allocator, glyph_id, size_px)) |bmp| return bmp;
         }
-        if (!self.outline) {
-            return .{
-                .width = 0,
-                .height = 0,
-                .bearing_x = 0,
-                .bearing_y = 0,
-                .advance = 0,
-                .pixels = try allocator.alloc(u8, 0),
-            };
-        }
-        const n = c.zt_stb_num_glyphs(self.storage());
-        if (glyph_id >= n) return error.GlyphNotFound;
-        const m = try self.metrics(size_px);
-        const scale = size_px / @as(f32, @floatFromInt(m.units_per_em));
-        const adv_fu = try self.advanceWidth(glyph_id);
-        const adv: u16 = @intFromFloat(@max(0, @min(65535, @round(@as(f32, @floatFromInt(adv_fu)) * scale))));
-
+        const advance = @as(f32, @floatFromInt(try self.advanceWidth(glyph_id))) * self.unitPixels(size_px);
+        const empty: Bitmap = .{ .width = 0, .height = 0, .bearing_x = 0, .bearing_y = 0, .advance = advance, .pixels = &.{} };
+        if (!self.outline) return empty;
         var x0: c_int = 0;
         var y0: c_int = 0;
         var x1: c_int = 0;
@@ -218,27 +152,17 @@ pub const Font = struct {
         c.zt_stb_glyph_box(self.storage(), glyph_id, size_px, &x0, &y0, &x1, &y1);
         const w_i = x1 - x0;
         const h_i = y1 - y0;
-        if (w_i <= 0 or h_i <= 0) {
-            return .{
-                .width = 0,
-                .height = 0,
-                .bearing_x = 0,
-                .bearing_y = 0,
-                .advance = adv,
-                .pixels = try allocator.alloc(u8, 0),
-            };
-        }
+        if (w_i <= 0 or h_i <= 0) return empty;
         const w: u16 = std.math.cast(u16, w_i) orelse return error.InvalidFont;
         const h: u16 = std.math.cast(u16, h_i) orelse return error.InvalidFont;
         const pixels = try allocator.alloc(u8, @as(usize, w) * @as(usize, h));
-        errdefer allocator.free(pixels);
         c.zt_stb_make_glyph(self.storage(), glyph_id, size_px, pixels.ptr, w, h);
         return .{
             .width = w,
             .height = h,
             .bearing_x = clampI16(x0),
             .bearing_y = clampI16(-y0),
-            .advance = adv,
+            .advance = advance,
             .pixels = pixels,
         };
     }
@@ -314,7 +238,7 @@ test "sbix bitmap-only fonts rasterize through standalone and collection faces" 
         try std.testing.expect(font.hasDrawable(gid));
         try std.testing.expect(!font.hasDrawable(0));
         try std.testing.expectEqual(@as(u16, 600), try font.advanceWidth(gid));
-        const metrics_value = try font.metrics(16);
+        const metrics_value = font.metrics(16);
         try std.testing.expectEqual(@as(u16, 1000), metrics_value.units_per_em);
         try std.testing.expectApproxEqAbs(@as(f32, 12.8), metrics_value.ascender, 0.001);
         const bmp = try font.rasterize(std.testing.allocator, gid, 16);
@@ -334,7 +258,7 @@ test "sbix placement uses actual contours rather than an empty glyph bbox" {
     var at: usize = 12 + tags.len * 16;
     var glyf_at: usize = 0;
     for (tags, 0..) |tag, i| {
-        const source = Cbdt.findTable(&fixture, tag);
+        const source = Sfnt.findTable(&fixture, 0, tag);
         const len: usize = if (std.mem.eql(u8, tag, "head")) 54 else if (source) |table| table.len else if (std.mem.eql(u8, tag, "glyf")) 30 else 10;
         @memcpy(data[12 + i * 16 ..][0..4], tag);
         Sbix.testing.write(u32, &data, 20 + i * 16, @intCast(at));
@@ -417,8 +341,8 @@ test "collection selects the requested sfnt and bitmap tables" {
     const b = try Font.openIndex(&testing.collection, 1);
     try std.testing.expectEqual(@as(u32, 0), a.index);
     try std.testing.expectEqual(@as(u32, 1), b.index);
-    try std.testing.expectEqual(@as(u16, 1000), (try a.metrics(16)).units_per_em);
-    try std.testing.expectEqual(@as(u16, 2000), (try b.metrics(16)).units_per_em);
+    try std.testing.expectEqual(@as(u16, 1000), a.metrics(16).units_per_em);
+    try std.testing.expectEqual(@as(u16, 2000), b.metrics(16).units_per_em);
     try std.testing.expectError(error.InvalidFont, Font.openIndex(&testing.collection, 2));
     var truncated = testing.collection;
     std.mem.writeInt(u32, truncated[8..12], 200, .big);
@@ -442,19 +366,14 @@ test "collection selects the requested sfnt and bitmap tables" {
 
 test "rasterize system font" {
     const gpa = std.testing.allocator;
-    const io = std.Io.Threaded.global_single_threaded.io();
-    const file = std.Io.Dir.openFileAbsolute(io, "/usr/share/fonts/liberation/LiberationMono-Regular.ttf", .{}) catch return;
-    defer file.close(io);
-    const n = file.length(io) catch return;
-    const bytes = try gpa.alloc(u8, n);
-    defer gpa.free(bytes);
-    _ = file.readPositionalAll(io, bytes, 0) catch return;
+    const file = try @import("../testfonts.zig").load("DejaVu Sans Mono", .{});
+    defer file.deinit(gpa);
 
-    const font = try Font.open(bytes);
+    const font = try Font.openIndex(file.bytes, file.index);
     const gid = (try font.glyphIndex('A')) orelse return error.GlyphNotFound;
     try std.testing.expect(gid != 0);
     try std.testing.expect((try font.advanceWidth(gid)) > 0);
-    const m = try font.metrics(16);
+    const m = font.metrics(16);
     try std.testing.expect(m.units_per_em > 0);
     try std.testing.expect(m.ascender > 0);
     const bmp = try font.rasterize(gpa, gid, 16);
@@ -466,4 +385,9 @@ test "rasterize system font" {
         if (p != 0) filled += 1;
     }
     try std.testing.expect(filled > 10);
+}
+
+test "the font info storage fits stb_truetype's" {
+    try std.testing.expect(c.zt_stb_info_size() <= info_cap);
+    try std.testing.expect(c.zt_stb_info_align() <= @alignOf(Font));
 }

@@ -2,10 +2,13 @@
 import contextlib
 import io
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+from types import SimpleNamespace
 import unittest
 from unittest import mock
 import xml.etree.ElementTree as ET
@@ -54,14 +57,12 @@ class Statistics(unittest.TestCase):
 
 
 class Charts(unittest.TestCase):
-    def test_svg_style_labels_and_escaping(self):
+    def test_svg_labels_and_escaping(self):
         svg = bench.chart(fixture())
         root = ET.fromstring(svg)
         content = " ".join(root.itertext())
         for label in ("Velocitty", "foot", "Monstar", "Lower is better", "Fixture CPU & <test>"):
             self.assertIn(label, content)
-        self.assertIn(bench.style.SURFACE, svg)
-        self.assertIn(bench.style.SERIES["velocitty"], svg)
         self.assertIn("not time to first frame", content)
         self.assertNotIn("nan", svg)
 
@@ -76,34 +77,62 @@ class Charts(unittest.TestCase):
             path = Path(directory) / "results.json"
             original = json.dumps(fixture())
             path.write_text(original)
-            with mock.patch.object(bench, "measure") as measure, \
-                    mock.patch.object(bench.shutil, "which", return_value=None), \
+            # An empty PATH makes any attempt to launch a terminal fail.
+            with mock.patch.dict(os.environ, {"PATH": ""}), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(bench.main(["--chart-only", "--out", directory]), 0)
-            measure.assert_not_called()
             self.assertEqual(path.read_text(), original)
+            self.assertEqual(sorted(p.name for p in Path(directory).iterdir()), ["chart.svg", "results.json"])
             ET.parse(Path(directory) / "chart.svg")
 
 
+def fixture_terminal(directory, name, log):
+    """A terminal stand-in that records its launch in `log` and runs `-e`."""
+    terminal = directory / name
+    terminal.write_text(
+        f"#!{sys.executable}\n"
+        "import os, sys\n"
+        "if sys.argv[1:] == ['--version']:\n"
+        "    print('fixture version 1')\n"
+        "else:\n"
+        "    assert sys.argv[1] == '-e'\n"
+        f"    with open({str(log)!r}, 'a') as f: f.write({name!r} + '\\n')\n"
+        "    os.execv(sys.argv[2], sys.argv[2:])\n"
+    )
+    terminal.chmod(0o755)
+    return terminal
+
+
+def alive(pid):
+    try:
+        stat = Path(f"/proc/{pid}/stat").read_text()
+    except FileNotFoundError:
+        return False
+    return stat.rsplit(")", 1)[1].split()[0] != "Z"
+
+
 class Measurement(unittest.TestCase):
+    @unittest.skipUnless(sys.platform.startswith("linux"), "Linux measurement harness")
     def test_interleaved_rounds_and_excluded_warmups(self):
-        args = type("Args", (), dict(velocitty="v", foot="f", monstar="m", runs=4,
-                                    warmup=2, seed=0, timeout=10))()
-        with mock.patch.object(bench, "resolve_binary", side_effect=lambda path: f"/bin/{path}"), \
-                mock.patch.object(bench, "binary_metadata", return_value={}), \
-                mock.patch.object(bench, "timed", side_effect=range(1, 19)) as timed, \
-                contextlib.redirect_stdout(io.StringIO()):
-            result = bench.measure(args)
-        self.assertEqual(timed.call_count, 18)
-        self.assertEqual(len(result["round_order"]), 4)
+        with tempfile.TemporaryDirectory() as directory:
+            directory = Path(directory)
+            log = directory / "launches"
+            paths = {key: str(fixture_terminal(directory, key, log)) for key in bench.SERIES}
+            args = SimpleNamespace(**paths, runs=4, warmup=2, seed=0, timeout=10)
+            with contextlib.redirect_stdout(io.StringIO()):
+                result = bench.measure(args)
+            launches = log.read_text().split()
+        self.assertEqual(len(launches), (args.warmup + args.runs) * len(bench.SERIES))
+        self.assertEqual(len(result["round_order"]), args.runs)
         for order in result["round_order"]:
-            self.assertEqual(set(order), set(bench.SERIES))
-        recorded = [sample for row in result["rows"] for sample in row["samples_ms"]]
-        self.assertEqual(sorted(recorded), list(range(7, 19)))
-        for row in result["rows"]:
-            self.assertEqual(len(row["samples_ms"]), 4)
-            self.assertEqual(row["command"][1:], ["-e", "/bin/true"])
+            self.assertEqual(sorted(order), sorted(bench.SERIES))
+        measured = launches[args.warmup * len(bench.SERIES):]
+        self.assertEqual(measured, [key for order in result["round_order"] for key in order])
         self.assertGreater(len({tuple(order) for order in result["round_order"]}), 1)
+        for row in result["rows"]:
+            self.assertEqual(len(row["samples_ms"]), args.runs)
+            self.assertTrue(all(sample > 0 for sample in row["samples_ms"]))
+            self.assertEqual(row["command"][1:], ["-e", bench.resolve_binary("true")])
 
     def test_real_child_success_and_failure(self):
         self.assertGreater(bench.timed([sys.executable, "-c", "pass"], 5), 0)
@@ -111,37 +140,33 @@ class Measurement(unittest.TestCase):
             bench.timed([sys.executable, "-c",
                          "import sys; sys.stderr.write('fixture failure'); sys.exit(7)"], 5)
 
-    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX process groups")
-    def test_timeout_kills_process_group(self):
-        with mock.patch.object(bench.os, "killpg", wraps=bench.os.killpg) as killpg:
+    @unittest.skipUnless(sys.platform.startswith("linux"), "POSIX process groups and /proc")
+    def test_timeout_leaves_no_child_of_the_terminal_alive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            pid_file = Path(directory) / "child.pid"
+            script = ("import subprocess, sys, time\n"
+                      "child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'],\n"
+                      "                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                      f"open({str(pid_file)!r}, 'w').write(str(child.pid))\n"
+                      "time.sleep(30)\n")
             with self.assertRaises(subprocess.TimeoutExpired):
-                bench.timed([sys.executable, "-c", "import time; time.sleep(30)"], 0.05)
-        self.assertEqual(killpg.call_count, 1)
-        self.assertEqual(killpg.call_args.args[1], bench.signal.SIGKILL)
+                bench.timed([sys.executable, "-c", script], 1.5)
+            pid = int(pid_file.read_text())
+        deadline = time.monotonic() + 5
+        while alive(pid) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        self.assertFalse(alive(pid))
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "Linux measurement harness")
     def test_full_cli_with_fixture_executables(self):
         with tempfile.TemporaryDirectory() as directory:
             directory = Path(directory)
-            terminal = directory / "fixture-terminal"
-            terminal.write_text(
-                f"#!{sys.executable}\n"
-                "import os, sys\n"
-                "if sys.argv[1:] == ['--version']:\n"
-                "    print('fixture version 1')\n"
-                "else:\n"
-                "    assert sys.argv[1] == '-e'\n"
-                "    os.execv(sys.argv[2], sys.argv[2:])\n"
-            )
-            terminal.chmod(0o755)
+            terminal = fixture_terminal(directory, "fixture-terminal", directory / "launches")
             out = directory / "out"
             arguments = ["--runs", "2", "--warmup", "1", "--out", str(out)]
             for key in bench.SERIES:
                 arguments += [f"--{key}", str(terminal)]
-            real_which = bench.shutil.which
-            with mock.patch.dict(bench.os.environ, {"WAYLAND_DISPLAY": "fixture-no-display"}), \
-                    mock.patch.object(bench.shutil, "which", side_effect=lambda value:
-                                      None if value == "rsvg-convert" else real_which(value)), \
+            with mock.patch.dict(os.environ, {"WAYLAND_DISPLAY": "fixture-no-display"}), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(bench.main(arguments), 0)
             result = json.loads((out / "results.json").read_text())

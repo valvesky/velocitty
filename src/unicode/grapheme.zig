@@ -210,3 +210,12 @@ test "classes and widths of a few code points" {
     try std.testing.expect(!alwaysBreaks(.regional_indicator, .regional_indicator));
     try std.testing.expect(!alwaysBreaks(.zwj, .ext_pict));
 }
+
+test "the generated table numbers classes as Class does" {
+    const info = @typeInfo(Class).@"enum";
+    try std.testing.expectEqual(info.field_names.len, Table.class_names.len);
+    inline for (info.field_names, info.field_values, 0..) |name, value, i| {
+        try std.testing.expectEqual(i, value);
+        try std.testing.expectEqualStrings(name, Table.class_names[i]);
+    }
+}

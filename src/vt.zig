@@ -5,14 +5,19 @@ const builtin = @import("builtin");
 const GridMod = @import("grid.zig");
 const Debug = @import("debug.zig");
 const Kitty = @import("kitty.zig");
-const CsiSeq = @import("csi.zig");
+const Csi = @import("csi.zig");
+const CsiParse = @import("csiparse.zig");
 const Esc = @import("esc.zig");
+const CtlString = @import("ctlstring.zig");
+const Charsets = @import("charsets.zig").Charsets;
 const Osc = @import("osc.zig");
-const Link = @import("link.zig");
+const Hyperlinks = @import("hyperlinks.zig");
+pub const Host = @import("host.zig");
 const Dcs = @import("dcs.zig");
 const C0 = @import("c0.zig");
-const Grapheme = @import("type/grapheme.zig");
+const Grapheme = @import("unicode/grapheme.zig");
 const Ring = @import("circbuffer.zig");
+const Preparser = @import("preparser.zig").Preparser;
 const Run = Ring.Run;
 const SIMD = @import("simd.zig");
 const assert = std.debug.assert;
@@ -20,6 +25,7 @@ const assert = std.debug.assert;
 pub const Color = GridMod.Color;
 pub const Scheme = GridMod.Scheme;
 pub const Attrs = GridMod.Attrs;
+pub const Underline = GridMod.Underline;
 pub const Cell = GridMod.Cell;
 const placeholder_cp = Kitty.placeholder;
 pub const Style = GridMod.Style;
@@ -27,8 +33,7 @@ pub const StyleId = GridMod.StyleId;
 pub const Styles = GridMod.Styles;
 pub const Cursor = GridMod.Cursor;
 pub const Grid = GridMod.Grid;
-pub const Clusters = GridMod.Clusters;
-pub const cluster_base = GridMod.cluster_base;
+const Clusters = GridMod.Clusters;
 const Sixel = @import("sixel.zig");
 
 /// The cell the last printed character started, while only printing (and
@@ -69,15 +74,22 @@ pub const Join = struct {
 
 pub const Mouse = enum {
     off,
-    x10,
     btn,
     drag,
     any,
 };
 
 pub const CursorStyle = enum(u8) { block, underline, bar };
-pub const Charset = enum { ascii, dec_special };
-const KITTY_KBD_SUPPORTED: u16 = 0x1F;
+
+/// Kitty keyboard protocol flags.
+pub const KittyKeys = struct {
+    pub const disambiguate: u16 = 0x1;
+    pub const all_keys: u16 = 0x8;
+    /// What input.zig encodes. Event types (2), alternate keys (4) and
+    /// associated text (16) are refused, so an application that asks for
+    /// them sees they are off instead of waiting for reports that never come.
+    pub const supported = disambiguate | all_keys;
+};
 
 pub const ColorSnap = struct {
     fg: Color,
@@ -85,10 +97,8 @@ pub const ColorSnap = struct {
     cursor: Color,
     table: [256]Color,
 };
-/// Alias used by draw/select.
-pub const Screen = VtState;
 
-pub const Flags = packed struct {
+pub const Flags = packed struct(u32) {
     origin_mode: bool = false,
     auto_wrap: bool = true,
     insert_mode: bool = false,
@@ -99,7 +109,6 @@ pub const Flags = packed struct {
     mouse_sgr: bool = false,
     mouse_urxvt: bool = false,
     mouse_pixels: bool = false,
-    mouse_hilite: bool = false,
     focus_event: bool = false,
     bracket_paste: bool = false,
     alt_scroll: bool = false,
@@ -118,10 +127,13 @@ pub const Flags = packed struct {
     visibility_reports: bool = false,
     size_notifications: bool = false,
     ime: bool = false,
-    _pad: u3 = 0,
+    _pad: u4 = 0,
 };
 
 pub const VtState = struct {
+    /// Scrollback lines the app keeps.
+    pub const default_scrollback = 1000;
+
     allocator: std.mem.Allocator,
     cols: u16,
     rows: u16,
@@ -132,19 +144,13 @@ pub const VtState = struct {
     flags: Flags = .{},
     cursor_style: CursorStyle = .block,
     mouse: Mouse = .off,
-    modify_other_keys: u8 = 1,
-    g0: Charset = .ascii,
-    g1: Charset = .ascii,
-    g2: Charset = .ascii,
-    g3: Charset = .ascii,
-    gl: u2 = 0,
-    ss: u2 = 0,
-    ss_active: bool = false,
+    modify_other_keys: u8 = default_modify_other_keys,
+    charsets: Charsets = .{},
     /// REP's character: the last code point that started a cell (Ghostty's
     /// `previous_char`; code points that joined a cluster do not count).
     last_cp: u21 = ' ',
     join: Join = .{},
-    /// Feeding dead text (`Run.Flags.ghost`): the cursor moves, cells are
+    /// Feeding text proven obsolete (`Batch.step`): the cursor moves, cells are
     /// not written. Wraps, insert mode and charsets still take the writing
     /// path; what they write is never seen.
     ghost: bool = false,
@@ -155,68 +161,37 @@ pub const VtState = struct {
     scheme: Scheme = .{},
     orig: Scheme = .{},
     table: [256]Color = undefined,
-    ul_color: Color = .{ .r = 0, .g = 0, .b = 0 },
-    ul_set: bool = false,
-    /// Palette index of the last indexed foreground SGR (`38;5;N`, 30-37,
-    /// 90-97), for kitty Unicode placeholders, whose image id is that
-    /// index. Holds only while the pen's fg is still `fg_index_color` on
-    /// grid `fg_index_which`; otherwise the id is the fg's RGB.
-    fg_index: u8 = 0,
-    fg_index_set: bool = false,
-    fg_index_which: u1 = 0,
-    fg_index_color: Color = .{ .r = 0, .g = 0, .b = 0 },
     color_stack: [16]ColorSnap = undefined,
     color_stack_size: u8 = 0,
     color_stack_idx: u8 = 0,
     kitty_kbd: [8]u16 = @splat(0),
     kitty_kbd_idx: u8 = 0,
-    title: std.ArrayListUnmanaged(u8) = .empty,
-    title_stack: std.ArrayListUnmanaged([]u8) = .empty,
     cell_px_w: u16 = 8,
     cell_px_h: u16 = 16,
     win_px_w: u16 = 0,
     win_px_h: u16 = 0,
-    dark_theme: bool = true,
     visible: bool = true,
-    title_dirty: bool = false,
-    notify_pending: bool = false,
-    pointer_dirty: bool = false,
-    app_id_dirty: bool = false,
-    /// Debug-only visual overlay (OSC 556 / CSI ? 556). Always none in Release.
-    debug_overlay: Debug.Overlay = .{},
-    /// Last OSC numeric id (debug HUD). 0 if none since reset.
-    debug_osc_id: u16 = 0,
-    /// 0 none, 1 CLIPBOARD, 2 PRIMARY, 3 both.
-    clip_kind: u8 = 0,
-    pointer: u8 = 0,
-    have_sel_fg: bool = false,
-    have_sel_bg: bool = false,
-    sel_fg: Color = Color.default_fg,
-    sel_bg: Color = Color.default_bg,
-    cwd: std.ArrayListUnmanaged(u8) = .empty,
-    app_id: std.ArrayListUnmanaged(u8) = .empty,
-    notify_title: std.ArrayListUnmanaged(u8) = .empty,
-    notify_body: std.ArrayListUnmanaged(u8) = .empty,
-    clip: std.ArrayListUnmanaged(u8) = .empty,
-    sixel_reg: u16 = 256,
-    sixel_geo_w: u16 = 0,
-    sixel_geo_h: u16 = 0,
-    sixel_palette: [256]Color = undefined,
-    sixel_palette_ok: bool = false,
-    /// Last OSC 133 mark ('A' prompt, 'B' prompt end, 'C' command, 'D' done).
-    shell_mark: u8 = 0,
+    /// The debug HUD's view (OSC 556 / CSI ? 556); unused in Release.
+    debug: Debug.State = .{},
+    /// Selection colors set by OSC 17/19; the default (reversed) when null.
+    sel_fg: ?Color = null,
+    sel_bg: ?Color = null,
+    /// Requests for the window and desktop, until the app takes them.
+    host: Host.Outbox = .{},
+    sixel: Sixel.State = .{},
     kitty: Kitty.Store,
-    storage: []u8,
     reply: std.ArrayListUnmanaged(u8) = .empty,
-    /// OSC 8 targets the cells' styles name (see `Link.Table`).
-    hyperlinks: Link.Table = .{},
+    /// OSC 8 targets the cells' styles name (see `Hyperlinks.Table`).
+    hyperlinks: Hyperlinks.Table = .{},
     /// The open OSC 8 link's id while `flags.osc8` (0: none or unstored).
     link_id: u24 = 0,
 
-    pub fn init(allocator: std.mem.Allocator, cols: u16, rows: u16, scrollback: u32, storage: []u8) !VtState {
+    /// `scrollback`: the lines the primary screen keeps, its own rows
+    /// included (at least `rows`).
+    pub fn init(allocator: std.mem.Allocator, cols: u16, rows: u16, scrollback: u32) !VtState {
         const styles = try Styles.create(allocator);
         errdefer styles.destroy();
-        var primary = try Grid.init(allocator, cols, rows, scrollback, styles, 0);
+        var primary = try Grid.init(allocator, cols, rows, @max(scrollback, rows), styles, 0);
         errdefer primary.deinit(allocator);
         var alt = try Grid.init(allocator, cols, rows, rows, styles, 1);
         errdefer alt.deinit(allocator);
@@ -237,23 +212,16 @@ pub const VtState = struct {
             .line_dirty = line_dirty,
             .tabs = tabs,
             .kitty = Kitty.Store.init(allocator),
-            .storage = storage,
         };
         self.initTable();
+        self.kitty.setCellSize(self.cell_px_w, self.cell_px_h);
         return self;
     }
 
     pub fn deinit(self: *VtState) void {
         self.reply.deinit(self.allocator);
         self.hyperlinks.deinit(self.allocator);
-        self.title.deinit(self.allocator);
-        self.cwd.deinit(self.allocator);
-        self.app_id.deinit(self.allocator);
-        self.notify_title.deinit(self.allocator);
-        self.notify_body.deinit(self.allocator);
-        self.clip.deinit(self.allocator);
-        for (self.title_stack.items) |t| self.allocator.free(t);
-        self.title_stack.deinit(self.allocator);
+        self.host.deinit(self.allocator);
         self.grids[0].deinit(self.allocator);
         self.grids[1].deinit(self.allocator);
         self.styles.destroy();
@@ -262,55 +230,51 @@ pub const VtState = struct {
         self.kitty.deinit();
     }
 
+    /// xterm's modifyOtherKeys level when nothing set it (XTMODKEYS).
+    pub const default_modify_other_keys = 1;
+
+    /// What RIS returns to its declared default. Not here: the replies and
+    /// host requests already owed, the grid size, and the allocations.
+    const reset_fields = [_][]const u8{
+        "which",           "flags",            "link_id",   "cursor_style",     "mouse",
+        "modify_other_keys", "charsets",       "last_cp",   "join",             "saved_mode",
+        "saved_mode_val",  "debug",            "sel_fg",    "sel_bg",           "sixel",
+        "color_stack_size", "color_stack_idx", "kitty_kbd", "kitty_kbd_idx",
+    };
+
+    /// What RIS keeps, or rebuilds itself below.
+    const kept_fields = [_][]const u8{
+        "allocator", "cols",      "rows",      "grids",     "styles",     "ghost",     "line_dirty",
+        "tabs",      "scheme",    "orig",      "table",     "color_stack", "cell_px_w", "cell_px_h",
+        "win_px_w",  "win_px_h",  "visible",   "host",      "kitty",      "reply",     "hyperlinks",
+    };
+
+    comptime {
+        // Every field is either reset or kept, so a new one has to choose.
+        @setEvalBranchQuota(100_000);
+        for (@typeInfo(VtState).@"struct".field_names) |field| {
+            var n: usize = 0;
+            for (reset_fields ++ kept_fields) |name| n += @intFromBool(std.mem.eql(u8, field, name));
+            if (n != 1) @compileError("VtState." ++ field ++ " must be in exactly one of reset_fields and kept_fields");
+        }
+    }
+
     pub fn reset(self: *VtState) void {
-        self.which = 0;
-        self.flags = .{};
-        self.link_id = 0;
-        self.cursor_style = .block;
-        self.mouse = .off;
-        self.modify_other_keys = 1;
-        self.g0 = .ascii;
-        self.g1 = .ascii;
-        self.g2 = .ascii;
-        self.g3 = .ascii;
-        self.gl = 0;
-        self.ss_active = false;
-        self.last_cp = ' ';
-        self.join.ok = false;
-        self.shell_mark = 0;
-        self.saved_mode = @splat(0);
-        self.saved_mode_val = @splat(0);
-        self.ul_set = false;
-        self.title_dirty = false;
-        self.notify_pending = false;
-        self.pointer_dirty = false;
-        self.app_id_dirty = false;
-        self.debug_overlay = .{};
-        self.debug_osc_id = 0;
-        self.clip_kind = 0;
-        self.pointer = 0;
-        self.have_sel_fg = false;
-        self.have_sel_bg = false;
-        self.sixel_reg = 256;
-        self.sixel_geo_w = 0;
-        self.sixel_geo_h = 0;
-        self.sixel_palette_ok = false;
-        self.cwd.clearRetainingCapacity();
-        self.app_id.clearRetainingCapacity();
-        self.notify_title.clearRetainingCapacity();
-        self.notify_body.clearRetainingCapacity();
-        self.clip.clearRetainingCapacity();
-        self.color_stack_size = 0;
-        self.color_stack_idx = 0;
-        self.kitty_kbd = @splat(0);
-        self.kitty_kbd_idx = 0;
+        const info = @typeInfo(VtState).@"struct";
+        inline for (reset_fields) |name| {
+            const i = comptime for (info.field_names, 0..) |field, at| {
+                if (std.mem.eql(u8, field, name)) break at;
+            } else unreachable;
+            @field(self, name) = comptime info.field_attrs[i].defaultValue(info.field_types[i]).?;
+        }
+        // The application's pointer shape goes with it.
+        if (self.host.pointer != .default) self.host.setPointer(.default);
         self.scheme = self.orig;
         self.initTable();
-        self.reply.clearRetainingCapacity();
         self.kitty.clear();
         defaultTabs(self.tabs, self.cols);
-        self.grids[0].reset(self.cols, self.rows, self.scheme);
-        self.grids[1].reset(self.cols, self.rows, self.scheme);
+        self.grids[0].reset(self.scheme);
+        self.grids[1].reset(self.scheme);
         self.markDirtyAll();
     }
 
@@ -332,9 +296,8 @@ pub const VtState = struct {
         self.styles.recolor(&remap, Remap.apply);
         remapPen(&self.grids[0], prev, next);
         remapPen(&self.grids[1], prev, next);
-        self.dark_theme = @as(u16, next.bg.r) + next.bg.g + next.bg.b < 384;
         if (self.flags.report_theme) {
-            self.respond(if (self.dark_theme) "\x1b[?997;1n" else "\x1b[?997;2n");
+            self.reportTheme();
         }
         self.markDirtyAll();
     }
@@ -357,66 +320,42 @@ pub const VtState = struct {
         self.styles.recolor(Set{ .fg = fg, .c = c }, Set.apply);
         for (&self.grids) |*g| {
             if (fg) {
-                if (!g.attrs.fg_explicit) g.fg = c;
-                if (!g.saved_attrs.fg_explicit) g.saved_fg = c;
+                if (!g.pen.attrs.fg_explicit) g.pen.fg = c;
+                if (!g.saved.pen.attrs.fg_explicit) g.saved.pen.fg = c;
             } else {
-                if (!g.attrs.bg_explicit) g.bg = c;
-                if (!g.saved_attrs.bg_explicit) g.saved_bg = c;
+                if (!g.pen.attrs.bg_explicit) g.pen.bg = c;
+                if (!g.saved.pen.attrs.bg_explicit) g.saved.pen.bg = c;
             }
         }
         self.markDirtyAll();
     }
 
-    pub fn feedRuns(self: *VtState, runs: []const Run) void {
-        self.feedFrom(runs, &.{});
-    }
-
-    /// Runs with `stream` set are backed by `stream` instead of the ring.
-    pub fn feedFrom(self: *VtState, runs: []const Run, stream: []const u8) void {
-        _ = self.feedOwned(runs, stream, null);
-    }
-
-    /// `feedFrom` for a drain: `owner` is the ring whose stream buffer backs
-    /// the runs, so a kitty image whose payload is the last string in it can
-    /// keep the buffer instead of copying out of it.
-    pub fn feedOwned(self: *VtState, runs: []const Run, stream: []const u8, owner: ?*Ring.CircBuffer) usize {
-        if (owner) |o| {
-            if (o.retain_live and runs.len != 0) {
-                const first = runs[0];
-                const last = runs[runs.len - 1];
-                // A cost gate, not a visibility proof: keep short-run batches
-                // on the original loop. All actual omission is proved below.
-                if (!first.flags.stream and !last.flags.stream and
-                    @as(usize, last.off) + last.len - first.off >= runs.len * 64)
-                    return self.feedOwnedImpl(true, runs, stream, owner);
-            }
+    /// Consume a drain's runs (see `Ring.Sink`).
+    pub fn feed(self: *VtState, batch: *Ring.Batch) usize {
+        const runs = batch.runs;
+        if (batch.retainsLive() and runs.len != 0) {
+            const first = runs[0];
+            const last = runs[runs.len - 1];
+            // A cost gate, not a visibility proof: keep short-run batches
+            // on the original loop. All actual omission is proved below.
+            if (!first.flags.stream and !last.flags.stream and
+                @as(usize, last.off) + last.len - first.off >= runs.len * 64)
+                return self.feedImpl(true, batch);
         }
-        return self.feedOwnedImpl(false, runs, stream, owner);
+        return self.feedImpl(false, batch);
     }
 
-    fn feedOwnedImpl(self: *VtState, comptime overwrite: bool, runs: []const Run, stream: []const u8, owner: ?*Ring.CircBuffer) usize {
+    fn feedImpl(self: *VtState, comptime overwrite: bool, batch: *Ring.Batch) usize {
         defer self.ghost = false;
         // The drain's scanner parsed every CSI: its k-th result is the k-th
-        // CSI run's (`owner.preparser.csis`). Without it, parse here.
-        const parsed: ?*const @import("preparser.zig").Preparser = if (owner) |o| (if (o.preparser.csi_ok) &o.preparser else null) else null;
+        // CSI run's. Without it, parse here.
         var next_csi: usize = 0;
-        // An obsolete prefix can reframe its live frontier against newer
-        // lookahead; otherwise consume enough to satisfy reader progress.
-        var obsolete_prefix = false;
-        for (runs, 0..) |run, run_index| {
-            const src = if (run.flags.stream) stream else self.storage;
-            const slice = src[run.off .. run.off + run.len];
-            self.ghost = if (owner) |o| o.preparser.isSpanObsolete(run_index, null) else run.flags.ghost;
-            if (owner) |o| {
-                if (o.retain_live) {
-                    if (!self.ghost and (run.kind == .text or run.role == .lf) and
-                        (obsolete_prefix or o.canPauseBefore(run))) return run_index;
-                    obsolete_prefix = obsolete_prefix or self.ghost;
-                    if (overwrite and !self.ghost and run.kind == .text and slice.len >= 129 and
-                        self.feedOverwrittenText(o, run_index, slice)) continue;
-                }
-            }
-            // Only text and SGR keep a grapheme cluster open.
+        for (batch.runs, 0..) |run, run_index| {
+            const slice = batch.bytes(run);
+            self.ghost = batch.step(run_index) orelse return run_index;
+            if (overwrite and !self.ghost and run.kind == .text and slice.len >= Preparser.min_overwrite_run and
+                self.feedOverwrittenText(batch, run_index, slice)) continue;
+            // Text keeps a grapheme cluster open, as may a CSI (`Csi.apply`).
             if (run.kind != .text and run.kind != .csi) self.join.ok = false;
             switch (run.kind) {
                 .text => if (!self.ghost or !self.skipDeadLine(slice)) self.feedTextFrom(slice, run.flags.plain),
@@ -425,53 +364,36 @@ pub const VtState = struct {
                 },
                 .esc => Esc.dispatch(self, slice),
                 .csi => {
-                    var bufs: CsiSeq.Bufs = undefined;
-                    const seq = if (parsed) |o| blk: {
-                        next_csi += 1;
-                        break :blk CsiSeq.of(o.csiAt(next_csi - 1));
-                    } else CsiSeq.parse(slice, &bufs);
-                    if (seq.final == 'm' and seq.private == 0) {
-                        // The common case straight to SGR.
-                        CsiSeq.sgr(seq.params, seq.subs, self);
-                    } else {
-                        self.join.ok = false;
-                        seq.apply(self);
-                    }
+                    var bufs: CsiParse.Bufs = undefined;
+                    const seq = batch.csi(next_csi) orelse Csi.parse(slice, &bufs);
+                    next_csi += 1;
+                    Csi.apply(seq, self);
                 },
                 .osc => Osc.dispatch(self, slice),
                 .str => {
                     if (Kitty.isPrefix(slice)) {
-                        const donor: ?Kitty.Donor = if (run.flags.stream and owner != null)
-                            .{ .ctx = owner.?, .off = run.off, .len = run.len, .take = takeStream }
-                        else
-                            null;
-                        self.feedKitty(slice, true, donor);
+                        var donated: Donated = .{ .batch = batch, .run = run };
+                        const donor: ?Kitty.Donor = if (run.flags.stream) .{ .ctx = &donated, .off = run.off, .take = Donated.take } else null;
+                        self.feedKitty(slice, donor);
                     } else Dcs.dispatch(self, slice);
                 },
             }
         }
-        if (parsed) |o| assert(next_csi == o.csis.items.len);
-        return runs.len;
+        if (batch.csiCount()) |n| assert(next_csi == n);
+        return batch.runs.len;
     }
 
-    // Called only for a pressure-mode text run large enough for two updates.
-    noinline fn feedOverwrittenText(self: *VtState, owner: *Ring.CircBuffer, run_index: usize, slice: []const u8) bool {
-        if (self.flags.insert_mode or self.flags.grapheme_shaping or self.ss_active or self.grid().wrap_pending) return false;
-        const set = switch (self.gl) {
-            0 => self.g0,
-            1 => self.g1,
-            2 => self.g2,
-            3 => self.g3,
-        };
-        if (set != .ascii) return false;
+    // Called only for a pressure-mode text run long enough for two updates.
+    noinline fn feedOverwrittenText(self: *VtState, batch: *const Ring.Batch, run_index: usize, slice: []const u8) bool {
+        if (!self.printsPlain() or self.flags.grapheme_shaping or self.grid().wrap_pending) return false;
         var cut: usize = 0;
         var start: usize = 0;
-        var proven = owner.preparser.isSpanObsolete(run_index, .{ .bytes = slice, .cut = &cut, .col = self.grid().cursor.col, .cols = self.cols });
+        var proven = batch.overwritten(run_index, .{ .bytes = slice, .cut = &cut, .col = self.grid().cursor.col, .cols = self.cols });
         if (!proven) if (std.mem.indexOfScalar(u8, slice, '\r')) |cr| {
             // A malformed UTF-8 sequence may consume a CR as part of decoding.
             if (SIMD.skipOutRange(slice[0..cr], 0x20, 0x7e) != cr) return false;
             start = cr + 1;
-            proven = owner.preparser.isSpanObsolete(run_index, .{ .bytes = slice[start..], .cut = &cut, .col = 0, .cols = self.cols });
+            proven = batch.overwritten(run_index, .{ .bytes = slice[start..], .cut = &cut, .col = 0, .cols = self.cols });
         };
         if (!proven) return false;
         if (start != 0) self.feedText(slice[0..start]);
@@ -492,17 +414,11 @@ pub const VtState = struct {
         // HT, BS and the other C0 controls take the full path (DEL is a
         // no-op, unless it is the last byte and REP's character is wanted).
         if (SIMD.skipToLowerThan(body, 0x20) != body.len) return false;
-        const set = switch (self.gl) {
-            0 => self.g0,
-            1 => self.g1,
-            2 => self.g2,
-            3 => self.g3,
-        };
-        if (self.ss_active or set == .dec_special or self.flags.grapheme_shaping) return false;
+        if (!self.charsets.plain() or self.flags.grapheme_shaping) return false;
         const g = self.grid();
-        const bottom = g.scroll_top == 0 and g.scroll_bottom + 1 == self.rows and g.cursor.row + 1 == self.rows;
+        const bottom = g.fullRegion() and g.cursor.row + 1 == self.rows;
         // A wrap must scroll for real when placements have to move.
-        if (self.flags.auto_wrap and (!bottom or self.kitty.placements.items.len != 0)) return false;
+        if (self.flags.auto_wrap and (!bottom or self.kitty.hasPlacements())) return false;
         // REP's character is the last one the line prints. Malformed UTF-8
         // can swallow the bytes after it, so non-ASCII lines are decoded
         // (as printing would) rather than read from the end.
@@ -541,10 +457,6 @@ pub const VtState = struct {
         return true;
     }
 
-    /// Decode one UTF-8 sequence whose length came from its lead byte.
-    /// Rejects bad continuation bytes, overlongs, surrogates and > U+10FFFF.
-    const decodeUtf8 = SIMD.decodeUtf8Seq;
-
     /// Printable ASCII and space (0x20..0x7E) in bulk; other C0 and DEL through C0;
     /// UTF-8 from its first non-ASCII byte through `printUtf8` (which also
     /// takes the printable ASCII mixed into it); stray 0x80..0xBF/0xF8.. are
@@ -558,7 +470,6 @@ pub const VtState = struct {
     /// below `Run.max_plain` the byte after them is known not to be.
     inline fn feedTextFrom(self: *VtState, bytes: []const u8, plain: u9) void {
         if (plain != 0) self.printPlain(bytes[0..plain]);
-        // A zero prefix also occurs in manually constructed, unscanned runs.
         self.feedTextAt(bytes, plain, plain != 0 and plain != Run.max_plain);
     }
 
@@ -592,10 +503,10 @@ pub const VtState = struct {
     /// run the pen cannot change, so cells are written straight into the
     /// row with one template; wraps, wide characters at the margin, insert
     /// mode and single shifts take `printCodepoint`.
-    // Not inlined into `feedOwned`: its own frame keeps more of the loop in registers.
+    // Not inlined into `feed`: its own frame keeps more of the loop in registers.
     noinline fn printUtf8(self: *VtState, bytes: []const u8, start: usize) usize {
         var buf: [256]u32 = undefined;
-        if (self.flags.insert_mode or self.ss_active) {
+        if (self.flags.insert_mode or self.charsets.single != null) {
             var i = start;
             while (true) {
                 const r = SIMD.decodeUtf8Run(.non_ascii, bytes[i..], &buf);
@@ -604,14 +515,8 @@ pub const VtState = struct {
                 if (r.done) return i;
             }
         }
-        const set = switch (self.gl) {
-            0 => self.g0,
-            1 => self.g1,
-            2 => self.g2,
-            3 => self.g3,
-        };
         const shaping = self.flags.grapheme_shaping;
-        if (set == .dec_special) {
+        if (self.charsets.active() == .dec_special) {
             if (shaping) return if (self.ghost) self.printUtf8Fast(.non_ascii, false, true, bytes, start, &buf) else self.printUtf8Fast(.non_ascii, true, true, bytes, start, &buf);
             return if (self.ghost) self.printUtf8Fast(.non_ascii, false, false, bytes, start, &buf) else self.printUtf8Fast(.non_ascii, true, false, bytes, start, &buf);
         }
@@ -806,21 +711,17 @@ pub const VtState = struct {
     /// Low 24 bits of the image id the pen's foreground names: the palette
     /// index of an indexed SGR, else the color as 0xRRGGBB.
     fn placeholderId(self: *const VtState) u24 {
-        const fg = self.gridConst().fg;
-        if (self.fg_index_set and self.fg_index_which == self.which and std.meta.eql(fg, self.fg_index_color)) return self.fg_index;
-        return (@as(u24, fg.r) << 16) | (@as(u24, fg.g) << 8) | fg.b;
+        const pen = self.gridConst().pen;
+        if (pen.fg_index) |i| return i;
+        return (@as(u24, pen.fg.r) << 16) | (@as(u24, pen.fg.g) << 8) | pen.fg.b;
     }
 
     /// Indexed foreground SGR: set the pen and remember the index.
     pub fn setFgIndex(self: *VtState, idx: u32) void {
-        const c = self.colorIndex(idx);
         const g = self.grid();
-        g.fg = c;
-        g.attrs.fg_explicit = true;
-        self.fg_index = @intCast(@min(idx, 255));
-        self.fg_index_set = true;
-        self.fg_index_which = self.which;
-        self.fg_index_color = c;
+        g.pen.fg = self.colorIndex(idx);
+        g.pen.attrs.fg_explicit = true;
+        g.pen.fg_index = @intCast(@min(idx, 255));
     }
 
     /// Mode 2027 on: `cp` continues the open cluster (no UAX #29 break).
@@ -935,20 +836,31 @@ pub const VtState = struct {
         return .{ .ctx = self, .feed = sinkFeed, .view = sinkView };
     }
 
-    fn sinkFeed(ctx: *anyopaque, runs: []const Run, stream: []const u8, owner: *Ring.CircBuffer) usize {
+    fn sinkFeed(ctx: *anyopaque, batch: *Ring.Batch) usize {
         const self: *VtState = @ptrCast(@alignCast(ctx));
-        return self.feedOwned(runs, stream, owner);
+        return self.feed(batch);
     }
 
-    fn takeStream(ctx: *anyopaque, off: usize, len: usize, allocator: std.mem.Allocator) ?[]u8 {
-        const cb: *Ring.CircBuffer = @ptrCast(@alignCast(ctx));
-        return cb.takeStream(allocator, off, len);
+    /// A stream run's buffer, handed to the image store (`Kitty.Donor`).
+    const Donated = struct {
+        batch: *Ring.Batch,
+        run: Ring.Run,
+
+        fn take(ctx: *anyopaque, allocator: std.mem.Allocator) ?[]u8 {
+            const self: *Donated = @ptrCast(@alignCast(ctx));
+            return self.batch.takeStream(allocator, self.run);
+        }
+    };
+
+    comptime {
+        // A transfer kitty accepts must fit the ring's string buffer.
+        std.debug.assert(Ring.default_max_stream >= Kitty.max_bytes);
     }
 
     fn sinkView(ctx: *anyopaque) Ring.View {
         const self: *const VtState = @ptrCast(@alignCast(ctx));
         var full: [2]bool = undefined;
-        for (&self.grids, 0..) |*g, i| full[i] = g.scroll_top == 0 and g.scroll_bottom + 1 == self.rows;
+        for (&self.grids, 0..) |*g, i| full[i] = g.fullRegion();
         return .{
             .rows = self.rows,
             .alt = self.which == 1,
@@ -967,7 +879,7 @@ pub const VtState = struct {
     }
 
     pub fn rowCells(self: *const VtState, row: u16) []const Cell {
-        return self.gridConst().viewRowSliceConst(row, self.cols);
+        return self.gridConst().viewRowSliceConst(row);
     }
 
     pub fn cell(self: *const VtState, row: u16, col: u16) Cell {
@@ -998,6 +910,13 @@ pub const VtState = struct {
         return self.gridConst().cursor;
     }
 
+    /// The cell the cursor is drawn in: a pending wrap leaves the cursor one
+    /// past the last column.
+    pub fn cursorCell(self: *const VtState) Cursor {
+        const c = self.cursor();
+        return .{ .row = @min(c.row, self.rows -| 1), .col = @min(c.col, self.cols -| 1) };
+    }
+
     pub fn cursorVisible(self: *const VtState) bool {
         return self.flags.cursor_visible;
     }
@@ -1014,10 +933,20 @@ pub const VtState = struct {
         return self.gridConst().scroll;
     }
 
+    /// Decode images on worker threads from now on; `collectImages` then
+    /// installs the finished ones.
+    pub fn decodeImagesInBackground(self: *VtState) void {
+        self.kitty.async_decode = true;
+    }
+
+    /// True when a background decode finished and the screen needs drawing.
+    pub fn collectImages(self: *VtState) bool {
+        return self.kitty.collectDecoded();
+    }
+
     /// Decode the images about to be drawn; they stay encoded until then.
     pub fn prepareImages(self: *VtState) void {
-        self.kitty.setCellSize(self.cell_px_w, self.cell_px_h);
-        self.kitty.decodeVisible(self.which, self.imageBase(), self.rows, self.cell_px_h);
+        self.kitty.decodeVisible(self.which, self.imageBase(), self.rows);
     }
 
     /// Absolute line shown on view row 0 (image placements use these lines).
@@ -1034,7 +963,7 @@ pub const VtState = struct {
 
     fn imageCursor(self: *VtState) Kitty.Cursor {
         const g = self.grid();
-        return .{ .row = g.cursor.row, .col = g.cursor.col, .base = @intCast(g.base), .cell_w = self.cell_px_w, .cell_h = self.cell_px_h };
+        return .{ .row = g.cursor.row, .col = g.cursor.col, .base = @intCast(g.base) };
     }
 
     pub fn resize(self: *VtState, cols: u16, rows: u16) !void {
@@ -1042,29 +971,18 @@ pub const VtState = struct {
         if (cols == self.cols and rows == self.rows) return;
         self.join.ok = false;
         const old_cols = self.cols;
-        const old_rows = self.rows;
+        // Primary-screen images move with the text they were placed on.
         var anchors: [Kitty.max_placements + 1]Grid.Anchor = undefined;
-        var indices: [Kitty.max_placements]usize = undefined;
-        var n: usize = 0;
-        for (self.kitty.placements.items, 0..) |p, placement_index| {
-            if (p.screen != 0) continue;
-            anchors[n] = .{ .row = p.row, .col = p.col };
-            indices[n] = placement_index;
-            n += 1;
-        }
+        const n = self.kitty.anchors(0, anchors[0..Kitty.max_placements]).len;
         const keep_view = self.grids[0].scroll != 0;
         if (keep_view) anchors[n] = .{ .row = @as(i64, @intCast(self.grids[0].base)) - self.grids[0].scroll, .col = 0 };
-        try (&self.grids[0]).resizeAnchored(self.allocator, old_cols, old_rows, cols, rows, self.grids[0].cap, true, anchors[0 .. n + @intFromBool(keep_view)]);
+        try self.grids[0].resize(self.allocator, cols, rows, self.grids[0].cap, true, anchors[0 .. n + @intFromBool(keep_view)]);
         if (keep_view) {
             const offset = @as(i64, @intCast(self.grids[0].base)) - anchors[n].row;
             self.grids[0].scroll = @intCast(@min(@as(i64, self.grids[0].used -| @as(u32, rows)), @max(0, offset)));
         }
-        for (anchors[0..n], indices[0..n]) |anchor, placement_index| {
-            self.kitty.placements.items[placement_index].row = anchor.row;
-            self.kitty.placements.items[placement_index].col = anchor.col;
-        }
-        self.kitty.placementsChanged(self.cell_px_w, self.cell_px_h);
-        try (&self.grids[1]).resize(self.allocator, old_cols, old_rows, cols, rows, rows, false);
+        self.kitty.moveTo(0, anchors[0..n]);
+        try self.grids[1].resize(self.allocator, cols, rows, rows, false, &.{});
 
         const dirty_len = (rows + 63) / 64;
         if (dirty_len != self.line_dirty.len) {
@@ -1081,6 +999,23 @@ pub const VtState = struct {
         self.cols = cols;
         self.rows = rows;
         self.markDirtyAll();
+        if (self.flags.size_notifications) self.reportSize();
+    }
+
+    /// In-band size report (mode 2048): CSI 48 ; rows ; cols ; height ; width t.
+    pub fn reportSize(self: *VtState) void {
+        self.respondFmt("\x1b[48;{d};{d};{d};{d}t", .{ self.rows, self.cols, self.pixelHeight(true), self.pixelWidth(true) });
+    }
+
+    /// The cell size the text is drawn at and the window's size, in pixels
+    /// (for size reports, sixel and image geometry).
+    pub fn setPixelSize(self: *VtState, cell_w: u32, cell_h: u32, win_w: u32, win_h: u32) void {
+        const max = std.math.maxInt(u16);
+        self.cell_px_w = @intCast(@min(cell_w, max));
+        self.cell_px_h = @intCast(@min(cell_h, max));
+        self.win_px_w = @intCast(@min(win_w, max));
+        self.win_px_h = @intCast(@min(win_h, max));
+        self.kitty.setCellSize(self.cell_px_w, self.cell_px_h);
     }
 
     pub inline fn markDirty(self: *VtState, row: u16) void {
@@ -1126,7 +1061,7 @@ pub const VtState = struct {
     /// joins when UAX #29 has no break before it (`joinShaped`); a
     /// zero-width one that breaks is dropped (as Ghostty does).
     pub fn printCodepoint(self: *VtState, cp: u21) void {
-        const mapped = self.mapCp(cp);
+        const mapped = self.charsets.map(cp);
         const p = Grapheme.props(mapped);
         if (self.flags.grapheme_shaping) {
             if (self.joinable() and !Grapheme.breaks(self.join.breakState(), self.join.lastProps().class, p.class)) {
@@ -1202,13 +1137,7 @@ pub const VtState = struct {
     /// combining). Fills the rest of the row at once; wrap, insert mode and
     /// charset mapping take the per-codepoint path.
     pub fn printPlain(self: *VtState, bytes: []const u8) void {
-        const set = switch (self.gl) {
-            0 => self.g0,
-            1 => self.g1,
-            2 => self.g2,
-            3 => self.g3,
-        };
-        if (self.flags.insert_mode or self.ss_active or set == .dec_special) {
+        if (!self.printsPlain()) {
             for (bytes) |b| self.printCodepoint(b);
             return;
         }
@@ -1247,55 +1176,34 @@ pub const VtState = struct {
         }
     }
 
-    fn mapCp(self: *VtState, cp: u21) u21 {
-        if (cp < 0x20 or cp > 0x7e) return cp;
-        const idx: u2 = if (self.ss_active) blk: {
-            self.ss_active = false;
-            break :blk self.ss;
-        } else self.gl;
-        const set = switch (idx) {
-            0 => self.g0,
-            1 => self.g1,
-            2 => self.g2,
-            3 => self.g3,
-        };
-        if (set != .dec_special) return cp;
-        return Esc.mapDecSpecial(cp);
+    /// Printable ASCII prints as itself into consecutive cells: no charset
+    /// mapping and no insert mode.
+    fn printsPlain(self: *const VtState) bool {
+        return !self.flags.insert_mode and self.charsets.plain();
     }
 
     fn paintAttrs(self: *const VtState) Attrs {
-        var a = self.gridConst().attrs;
+        var a = self.gridConst().pen.attrs;
         a.link = self.flags.osc8;
-        a.ul_color = self.ul_set;
         return a;
     }
 
-    /// The pen's `Style.image`: the open hyperlink's id (see `Link.Table`).
+    /// The pen's `Style.image`: the open hyperlink's id (see `Hyperlinks.Table`).
     fn penLink(self: *const VtState) u24 {
         return if (self.flags.osc8) self.link_id else 0;
-    }
-
-    fn penUl(self: *const VtState) GridMod.Rgb {
-        if (!self.ul_set) return .{};
-        return .{ .r = self.ul_color.r, .g = self.ul_color.g, .b = self.ul_color.b };
     }
 
     /// The style printed characters get: the pen with the hyperlink and
     /// underline-color state.
     pub fn penStyle(self: *const VtState) Style {
         const g = self.gridConst();
-        return .{ .fg = g.fg, .bg = g.bg, .ul = self.penUl(), .attrs = self.paintAttrs(), .image = self.penLink() };
+        return .{ .fg = g.pen.fg, .bg = g.pen.bg, .ul = g.pen.ul, .attrs = self.paintAttrs(), .image = self.penLink() };
     }
 
     /// `penStyle`'s id: a lookup in the table's memo of recent interns unless
     /// the pen changed. May intern (see `Styles`).
     pub inline fn penId(self: *const VtState) StyleId {
         return self.styles.intern(self.penStyle());
-    }
-
-    /// A blank in the erase style (BCE). May intern (see `Styles`).
-    pub fn eraseCell(self: *const VtState) Cell {
-        return .{ .style = self.styles.intern(self.gridConst().blankStyle()) };
     }
 
     /// The style a cell refers to.
@@ -1361,10 +1269,6 @@ pub const VtState = struct {
 
     pub fn tab(self: *VtState) void {
         self.tabForward(1);
-    }
-
-    pub fn tabBack(self: *VtState) void {
-        self.tabBackN(1);
     }
 
     pub fn tabForward(self: *VtState, count: u16) void {
@@ -1446,7 +1350,7 @@ pub const VtState = struct {
         // A dead LF at the bottom of the screen: the drain guarantees that
         // live LFs scroll everything on screen away, so skip the scroll.
         // Placements are anchored to lines, so a scroll must still move them.
-        if (self.ghost and g.cursor.row == g.scroll_bottom and g.scroll_top == 0 and g.scroll_bottom + 1 == self.rows and self.kitty.placements.items.len == 0) return;
+        if (self.ghost and g.cursor.row == g.scroll_bottom and g.fullRegion() and !self.kitty.hasPlacements()) return;
         if (g.cursor.row == g.scroll_bottom) {
             self.regionScrollUp(1);
         } else if (g.cursor.row + 1 < self.rows) {
@@ -1466,11 +1370,11 @@ pub const VtState = struct {
 
     pub fn ed(self: *VtState, mode: u16) void {
         const g = self.grid();
-        const blank = self.eraseCell();
+        const blank = self.gridConst().blankCell();
         switch (mode) {
             0 => {
                 if (g.cursor.row == 0 and g.cursor.col == 0) self.dropScreenImages();
-                GridMod.fillCells(g.rowSlice(g.cursor.row, self.cols)[g.cursor.col..], blank);
+                GridMod.fillCells(g.rowSlice(g.cursor.row)[g.cursor.col..], blank);
                 // An erased line end does not continue on the next row.
                 g.setRowWrap(g.cursor.row, false);
                 self.markDirty(g.cursor.row);
@@ -1489,14 +1393,14 @@ pub const VtState = struct {
                     self.markDirty(r);
                 }
                 const end = @min(@as(usize, g.cursor.col) + 1, self.cols);
-                GridMod.fillCells(g.rowSlice(g.cursor.row, self.cols)[0..end], blank);
+                GridMod.fillCells(g.rowSlice(g.cursor.row)[0..end], blank);
                 self.markDirty(g.cursor.row);
             },
             3 => {
                 if (self.which == 0) {
                     g.used = self.rows;
                     g.scroll = 0;
-                    self.kitty.dropHistory(0, @intCast(g.base));
+                    self.kitty.expire(0, @intCast(g.base));
                 }
             },
             else => {
@@ -1513,8 +1417,7 @@ pub const VtState = struct {
 
     /// A full clear removes the images on screen with the text.
     fn dropScreenImages(self: *VtState) void {
-        self.kitty.setCellSize(self.cell_px_w, self.cell_px_h);
-        self.kitty.dropVisible(self.which, @intCast(self.grid().base), self.rows, self.cell_px_h);
+        self.kitty.dropVisible(self.which, @intCast(self.grid().base), self.rows);
     }
 
     pub fn el(self: *VtState, mode: u16) void {
@@ -1524,8 +1427,8 @@ pub const VtState = struct {
             self.markDirty(g.cursor.row);
             return;
         }
-        const line = g.rowSlice(g.cursor.row, self.cols);
-        const blank = self.eraseCell();
+        const line = g.rowSlice(g.cursor.row);
+        const blank = self.gridConst().blankCell();
         switch (mode) {
             0 => GridMod.fillCells(line[g.cursor.col..], blank),
             1 => GridMod.fillCells(line[0..@min(@as(usize, g.cursor.col) + 1, line.len)], blank),
@@ -1536,13 +1439,13 @@ pub const VtState = struct {
 
     pub fn ich(self: *VtState, n: u16) void {
         const g = self.grid();
-        g.insertCells(g.cursor.row, g.cursor.col, n, self.cols);
+        g.insertCells(g.cursor.row, g.cursor.col, n);
         self.markDirty(g.cursor.row);
     }
 
     pub fn dch(self: *VtState, n: u16) void {
         const g = self.grid();
-        g.deleteCells(g.cursor.row, g.cursor.col, n, self.cols);
+        g.deleteCells(g.cursor.row, g.cursor.col, n);
         self.markDirty(g.cursor.row);
     }
 
@@ -1550,7 +1453,7 @@ pub const VtState = struct {
         const g = self.grid();
         const end = @min(self.cols, g.cursor.col +| n);
         if (end > g.cursor.col) {
-            GridMod.fillCells(g.rowSlice(g.cursor.row, self.cols)[g.cursor.col..end], self.eraseCell());
+            GridMod.fillCells(g.rowSlice(g.cursor.row)[g.cursor.col..end], self.gridConst().blankCell());
             self.markDirty(g.cursor.row);
         }
     }
@@ -1558,27 +1461,20 @@ pub const VtState = struct {
     pub fn il(self: *VtState, n: u16) void {
         const g = self.grid();
         if (g.cursor.row < g.scroll_top or g.cursor.row > g.scroll_bottom) return;
-        g.scrollDown(g.cursor.row, g.scroll_bottom, n, self.cols);
+        g.scrollDown(g.cursor.row, g.scroll_bottom, n);
         self.markDirtyAll();
     }
 
     pub fn dl(self: *VtState, n: u16) void {
         const g = self.grid();
         if (g.cursor.row < g.scroll_top or g.cursor.row > g.scroll_bottom) return;
-        g.scrollUp(g.cursor.row, g.scroll_bottom, n, self.cols);
+        g.scrollUp(g.cursor.row, g.scroll_bottom, n);
         self.markDirtyAll();
     }
 
     pub fn rep(self: *VtState, n: u16) void {
         const cp = self.last_cp;
-        const set = switch (self.gl) {
-            0 => self.g0,
-            1 => self.g1,
-            2 => self.g2,
-            3 => self.g3,
-        };
-        // Plain ASCII on the bulk path: fill cells a row at a time.
-        if (cp >= 0x20 and cp <= 0x7E and !self.flags.insert_mode and !self.ss_active and set != .dec_special) {
+        if (cp >= 0x20 and cp <= 0x7E and self.printsPlain()) {
             var buf: [256]u8 = undefined;
             @memset(&buf, @intCast(cp));
             var left: usize = n;
@@ -1595,13 +1491,12 @@ pub const VtState = struct {
 
     pub fn regionScrollUp(self: *VtState, n: u16) void {
         self.join.ok = false;
-        self.kitty.setCellSize(self.cell_px_w, self.cell_px_h);
         const g = self.grid();
-        if (self.which == 0 and g.scroll_top == 0 and g.scroll_bottom + 1 == self.rows) {
-            g.historyScrollUp(n, self.cols, self.rows);
+        if (self.which == 0 and g.fullRegion()) {
+            g.historyScrollUp(n);
             self.kitty.expire(0, self.oldestLine());
         } else {
-            g.scrollUp(g.scroll_top, g.scroll_bottom, n, self.cols);
+            g.scrollUp(g.scroll_top, g.scroll_bottom, n);
             self.kitty.scrollRegion(self.which, @intCast(g.base), g.scroll_top, g.scroll_bottom, n);
         }
         self.markDirtyAll();
@@ -1610,17 +1505,15 @@ pub const VtState = struct {
     pub fn regionScrollDown(self: *VtState, n: u16) void {
         self.join.ok = false;
         const g = self.grid();
-        g.scrollDown(g.scroll_top, g.scroll_bottom, n, self.cols);
+        g.scrollDown(g.scroll_top, g.scroll_bottom, n);
         self.markDirtyAll();
     }
 
-    pub fn decstbm(self: *VtState, top1: u16, bot1: u16) void {
-        const top: u16 = if (top1 == 0) 1 else top1;
-        const bot: u16 = if (bot1 == 0) self.rows else bot1;
-        if (top > bot or bot > self.rows) return;
+    pub fn decstbm(self: *VtState, top: u16, bottom: u16) void {
+        const region = CsiParse.Region.of(top, bottom, self.rows) orelse return;
         const g = self.grid();
-        g.scroll_top = top - 1;
-        g.scroll_bottom = bot - 1;
+        g.scroll_top = region.top - 1;
+        g.scroll_bottom = region.bottom - 1;
         self.goHome();
     }
 
@@ -1638,54 +1531,36 @@ pub const VtState = struct {
         }
     }
 
+    /// Color theme report (CSI ? 997 ; 1 n dark, 2 light).
+    pub fn reportTheme(self: *VtState) void {
+        self.respond(if (self.scheme.dark()) "\x1b[?997;1n" else "\x1b[?997;2n");
+    }
+
+    /// Visibility report (CSI ? 999 ; 1 n visible, 2 hidden).
+    pub fn reportVisibility(self: *VtState) void {
+        self.respond(if (self.visible) "\x1b[?999;1n" else "\x1b[?999;2n");
+    }
+
+    /// Set the pen's foreground or background: an explicit color, or null
+    /// for the default (which follows later theme changes).
+    pub fn setPenColor(self: *VtState, which: enum { fg, bg }, color: ?Color) void {
+        const g = self.grid();
+        switch (which) {
+            .fg => {
+                g.pen.fg = color orelse self.scheme.fg;
+                g.pen.attrs.fg_explicit = color != null;
+                g.pen.fg_index = null;
+            },
+            .bg => {
+                g.pen.bg = color orelse self.scheme.bg;
+                g.pen.attrs.bg_explicit = color != null;
+            },
+        }
+    }
+
     pub fn resetPen(self: *VtState) void {
         const g = self.grid();
-        g.fg = self.scheme.fg;
-        g.bg = self.scheme.bg;
-        g.attrs = .{};
-        self.ul_set = false;
-        self.ul_color = .{ .r = 0, .g = 0, .b = 0 };
-    }
-
-    pub fn takeColor(self: *VtState, rest: []const u16, fg: bool) usize {
-        if (rest.len == 0) return 0;
-        if (rest[0] == 5) {
-            if (rest.len < 2) return rest.len;
-            if (fg) {
-                self.setFgIndex(rest[1]);
-            } else {
-                self.grid().bg = self.colorIndex(rest[1]);
-                self.grid().attrs.bg_explicit = true;
-            }
-            return 2;
-        }
-        if (rest[0] == 2) {
-            if (rest.len >= 5) {
-                self.setRgb(rest[2], rest[3], rest[4], fg);
-                return 5;
-            }
-            if (rest.len >= 4) {
-                self.setRgb(rest[1], rest[2], rest[3], fg);
-                return 4;
-            }
-            return rest.len;
-        }
-        return 1;
-    }
-
-    fn setRgb(self: *VtState, r: u16, g: u16, b: u16, fg: bool) void {
-        const c = Color{
-            .r = clip(r),
-            .g = clip(g),
-            .b = clip(b),
-        };
-        if (fg) {
-            self.grid().fg = c;
-            self.grid().attrs.fg_explicit = true;
-        } else {
-            self.grid().bg = c;
-            self.grid().attrs.bg_explicit = true;
-        }
+        g.pen = .of(self.scheme);
     }
 
     pub fn setMode(self: *VtState, params: []const u32, enable: bool) void {
@@ -1697,10 +1572,39 @@ pub const VtState = struct {
         }
     }
 
+    /// DEC private modes that only set a flag (DECSET/DECRST, DECRQM, XTSAVE).
+    const flag_modes = [_]struct { u32, []const u8 }{
+        .{ 1, "app_cursor" },
+        .{ 7, "auto_wrap" },
+        .{ 12, "cursor_blink" },
+        .{ 45, "reverse_wrap" },
+        .{ 66, "app_keypad" },
+        .{ 80, "sixel_display" },
+        .{ 1004, "focus_event" },
+        .{ 1006, "mouse_sgr" },
+        .{ 1007, "alt_scroll" },
+        .{ 1015, "mouse_urxvt" },
+        .{ 1016, "mouse_pixels" },
+        .{ 1034, "meta_eight_bit" },
+        .{ 1035, "num_lock_modifier" },
+        .{ 1036, "meta_esc_prefix" },
+        .{ 1070, "sixel_private_palette" },
+        .{ 2004, "bracket_paste" },
+        .{ 2026, "sync_output" },
+        .{ 2027, "grapheme_shaping" },
+        .{ 8452, "sixel_cursor_right" },
+        .{ 737769, "ime" },
+    };
+
     pub fn setPrivate(self: *VtState, params: []const u32, enable: bool) void {
-        for (params) |p| {
+        params: for (params) |p| {
+            inline for (flag_modes) |mode| {
+                if (p == mode[0]) {
+                    @field(self.flags, mode[1]) = enable;
+                    continue :params;
+                }
+            }
             switch (p) {
-                1 => self.flags.app_cursor = enable,
                 5 => {
                     if (self.flags.reverse != enable) {
                         self.flags.reverse = enable;
@@ -1711,56 +1615,30 @@ pub const VtState = struct {
                     self.flags.origin_mode = enable;
                     self.goHome();
                 },
-                7 => self.flags.auto_wrap = enable,
-                12 => self.flags.cursor_blink = enable,
                 25 => {
                     if (self.flags.cursor_visible != enable) self.markDirty(self.grid().cursor.row);
                     self.flags.cursor_visible = enable;
                 },
-                45 => self.flags.reverse_wrap = enable,
                 47, 1047 => self.setAlt(enable, false, false),
-                66 => self.flags.app_keypad = enable,
-                80 => self.flags.sixel_display = enable,
                 1000 => self.mouse = if (enable) .btn else if (self.mouse == .btn) .off else self.mouse,
                 1002 => self.mouse = if (enable) .drag else if (self.mouse == .drag) .off else self.mouse,
                 1003 => self.mouse = if (enable) .any else if (self.mouse == .any) .off else self.mouse,
-                1004 => self.flags.focus_event = enable,
-                1006 => self.flags.mouse_sgr = enable,
-                1007 => self.flags.alt_scroll = enable,
-                1015 => self.flags.mouse_urxvt = enable,
-                1016 => self.flags.mouse_pixels = enable,
-                1034 => self.flags.meta_eight_bit = enable,
-                1035 => self.flags.num_lock_modifier = enable,
-                1036 => self.flags.meta_esc_prefix = enable,
                 1048 => if (enable) self.saveCursor() else self.restoreCursor(),
                 1049 => self.setAlt(enable, true, true),
-                1070 => self.flags.sixel_private_palette = enable,
-                2004 => self.flags.bracket_paste = enable,
-                2026 => self.flags.sync_output = enable,
-                2027 => self.flags.grapheme_shaping = enable,
                 2031 => {
                     self.flags.report_theme = enable;
-                    if (enable) self.respond(if (self.dark_theme) "\x1b[?997;1n" else "\x1b[?997;2n");
+                    if (enable) self.reportTheme();
                 },
                 2033 => {
                     self.flags.visibility_reports = enable;
-                    if (enable) self.respond(if (self.visible) "\x1b[?999;1n" else "\x1b[?999;2n");
+                    if (enable) self.reportVisibility();
                 },
                 2048 => {
                     self.flags.size_notifications = enable;
-                    if (enable) {
-                        self.respondFmt("\x1b[48;{d};{d};{d};{d}t", .{
-                            self.rows,
-                            self.cols,
-                            self.pixelHeight(true),
-                            self.pixelWidth(true),
-                        });
-                    }
+                    if (enable) self.reportSize();
                 },
-                8452 => self.flags.sixel_cursor_right = enable,
-                737769 => self.flags.ime = enable,
                 556 => {
-                    Debug.applyDec(&self.debug_overlay, enable);
+                    Debug.applyDec(&self.debug.overlay, enable);
                     self.markDirtyAll();
                 },
                 else => {},
@@ -1789,6 +1667,16 @@ pub const VtState = struct {
         self.markDirty(self.grid().cursor.row);
     }
 
+    /// The DECSCUSR parameter selecting the current cursor style.
+    pub fn cursorStyleParam(self: *const VtState) u16 {
+        const steady: u16 = switch (self.cursor_style) {
+            .block => 2,
+            .underline => 4,
+            .bar => 6,
+        };
+        return if (self.flags.cursor_blink) steady - 1 else steady;
+    }
+
     pub fn softReset(self: *VtState) void {
         self.flags.origin_mode = false;
         self.flags.auto_wrap = true;
@@ -1798,23 +1686,16 @@ pub const VtState = struct {
         self.flags.cursor_blink = false;
         self.flags.app_cursor = false;
         self.flags.app_keypad = false;
-        self.g0 = .ascii;
-        self.g1 = .ascii;
-        self.g2 = .ascii;
-        self.g3 = .ascii;
-        self.gl = 0;
-        self.ss_active = false;
+        self.charsets = .{};
         self.flags.reverse_wrap = true;
         self.last_cp = ' ';
         self.join.ok = false;
         self.resetPen();
         const g = self.grid();
         g.wrap_pending = false;
-        g.saved_cursor = .{};
-        g.saved_wrap_pending = false;
-        g.saved_fg = self.scheme.fg;
-        g.saved_bg = self.scheme.bg;
-        g.saved_attrs = .{};
+        g.saved.cursor = .{};
+        g.saved.wrap_pending = false;
+        g.saved.pen = .of(self.scheme);
         g.scroll_top = 0;
         g.scroll_bottom = self.rows - 1;
         self.markDirty(g.cursor.row);
@@ -1861,39 +1742,22 @@ pub const VtState = struct {
     }
 
     pub fn privateMode(self: *const VtState, n: u32) u16 {
+        inline for (flag_modes) |mode| {
+            if (n == mode[0]) return if (@field(self.flags, mode[1])) 1 else 2;
+        }
         const on: bool = switch (n) {
-            1 => self.flags.app_cursor,
             5 => self.flags.reverse,
             6 => self.flags.origin_mode,
-            7 => self.flags.auto_wrap,
             9, 67, 1001, 1005 => return 4,
-            12 => self.flags.cursor_blink,
             25 => self.flags.cursor_visible,
-            45 => self.flags.reverse_wrap,
             47, 1047, 1049 => self.which == 1,
-            66 => self.flags.app_keypad,
-            80 => self.flags.sixel_display,
             1000 => self.mouse == .btn,
             1002 => self.mouse == .drag,
             1003 => self.mouse == .any,
-            1004 => self.flags.focus_event,
-            1006 => self.flags.mouse_sgr,
-            1007 => self.flags.alt_scroll,
-            1015 => self.flags.mouse_urxvt,
-            1016 => self.flags.mouse_pixels,
-            1034 => self.flags.meta_eight_bit,
-            1035 => self.flags.num_lock_modifier,
-            1036 => self.flags.meta_esc_prefix,
-            1070 => self.flags.sixel_private_palette,
-            2004 => self.flags.bracket_paste,
-            2026 => self.flags.sync_output,
-            2027 => self.flags.grapheme_shaping,
             2031 => self.flags.report_theme,
             2033 => self.flags.visibility_reports,
             2048 => self.flags.size_notifications,
-            8452 => self.flags.sixel_cursor_right,
-            737769 => self.flags.ime,
-            556 => if (comptime builtin.mode == .debug) self.debug_overlay.any() else return 0,
+            556 => if (Debug.live) self.debug.overlay.any() else return 0,
             else => return 0,
         };
         return if (on) 1 else 2;
@@ -1917,16 +1781,39 @@ pub const VtState = struct {
     }
 
     pub fn setUnderlineColor(self: *VtState, c: Color) void {
-        self.ul_color = c;
-        self.ul_set = true;
+        const pen = &self.grid().pen;
+        pen.ul = .{ .r = c.r, .g = c.g, .b = c.b };
+        pen.attrs.ul_color = true;
     }
 
     pub fn clearUnderlineColor(self: *VtState) void {
-        self.ul_set = false;
+        const pen = &self.grid().pen;
+        pen.ul = .{};
+        pen.attrs.ul_color = false;
     }
 
     pub fn initTable(self: *VtState) void {
         self.table = makeTable(self.scheme);
+    }
+
+    /// Set indexed color `idx` (OSC 4); the first 16 are the scheme's
+    /// palette, which theme changes remap from.
+    pub fn setIndexColor(self: *VtState, idx: u8, c: Color) void {
+        self.table[idx] = c;
+        if (idx < 16) self.scheme.palette[idx] = c;
+        self.markDirtyAll();
+    }
+
+    /// Reset indexed color `idx` (OSC 104 i).
+    pub fn resetIndexColor(self: *VtState, idx: u8) void {
+        self.setIndexColor(idx, self.orig.color(idx));
+    }
+
+    /// Reset every indexed color (OSC 104).
+    pub fn resetPalette(self: *VtState) void {
+        self.scheme.palette = self.orig.palette;
+        self.initTable();
+        self.markDirtyAll();
     }
 
     pub fn pixelWidth(self: *const VtState, window: bool) u16 {
@@ -1943,45 +1830,60 @@ pub const VtState = struct {
         if (self.visible == on) return;
         self.visible = on;
         if (self.flags.visibility_reports) {
-            self.respond(if (on) "\x1b[?999;1n" else "\x1b[?999;2n");
+            self.reportVisibility();
         }
+    }
+
+    /// The largest sixel image: XTSMGRAPHICS's geometry, or the grid's area.
+    /// A geometry the application set is held to the grid's area or
+    /// `Sixel.max_dim`, whichever is larger.
+    fn sixelMax(self: *const VtState) struct { w: u32, h: u32 } {
+        const area = self.sixelArea();
+        return .{
+            .w = @max(1, if (self.sixel.geo_w != 0) @min(self.sixel.geo_w, @max(area.w, Sixel.max_dim)) else area.w),
+            .h = @max(1, if (self.sixel.geo_h != 0) @min(self.sixel.geo_h, @max(area.h, Sixel.max_dim)) else area.h),
+        };
+    }
+
+    /// The largest sixel image without a geometry set: the grid's area.
+    fn sixelArea(self: *const VtState) struct { w: u32, h: u32 } {
+        return .{ .w = self.pixelWidth(false), .h = self.pixelHeight(false) };
     }
 
     pub fn xtsmgraphics(self: *VtState, pi: u32, pa: u32, pv: u32, pv2: u32) void {
         switch (pi) {
             1 => switch (pa) {
-                1 => self.respondFmt("\x1b[?1;0;{d}S", .{self.sixel_reg}),
+                1 => self.respondFmt("\x1b[?1;0;{d}S", .{self.sixel.registers}),
                 2 => {
-                    self.sixel_reg = 256;
+                    self.sixel.registers = 256;
                     self.respondFmt("\x1b[?1;0;256S", .{});
                 },
                 3 => {
-                    self.sixel_reg = @intCast(std.math.clamp(pv, 2, 256));
-                    self.respondFmt("\x1b[?1;0;{d}S", .{self.sixel_reg});
+                    self.sixel.registers = @intCast(std.math.clamp(pv, 2, 256));
+                    self.respondFmt("\x1b[?1;0;{d}S", .{self.sixel.registers});
                 },
                 4 => self.respondFmt("\x1b[?1;0;256S", .{}),
                 else => self.respondFmt("\x1b[?1;2;0S", .{}),
             },
             2 => {
-                const max_w = self.pixelWidth(true);
-                const max_h = self.pixelHeight(true);
+                const area = self.sixelArea();
                 switch (pa) {
                     1 => {
-                        const w = if (self.sixel_geo_w != 0) self.sixel_geo_w else max_w;
-                        const h = if (self.sixel_geo_h != 0) self.sixel_geo_h else max_h;
-                        self.respondFmt("\x1b[?2;0;{d};{d}S", .{ w, h });
+                        const max = self.sixelMax();
+                        self.respondFmt("\x1b[?2;0;{d};{d}S", .{ max.w, max.h });
                     },
                     2 => {
-                        self.sixel_geo_w = 0;
-                        self.sixel_geo_h = 0;
-                        self.respondFmt("\x1b[?2;0;{d};{d}S", .{ max_w, max_h });
+                        self.sixel.geo_w = 0;
+                        self.sixel.geo_h = 0;
+                        self.respondFmt("\x1b[?2;0;{d};{d}S", .{ area.w, area.h });
                     },
                     3 => {
-                        self.sixel_geo_w = sat16vt(pv);
-                        self.sixel_geo_h = sat16vt(pv2);
-                        self.respondFmt("\x1b[?2;0;{d};{d}S", .{ self.sixel_geo_w, self.sixel_geo_h });
+                        self.sixel.geo_w = CsiParse.sat16(pv);
+                        self.sixel.geo_h = CsiParse.sat16(pv2);
+                        const max = self.sixelMax();
+                        self.respondFmt("\x1b[?2;0;{d};{d}S", .{ max.w, max.h });
                     },
-                    4 => self.respondFmt("\x1b[?2;0;{d};{d}S", .{ max_w, max_h }),
+                    4 => self.respondFmt("\x1b[?2;0;{d};{d}S", .{ area.w, area.h }),
                     else => self.respondFmt("\x1b[?2;2;0S", .{}),
                 }
             },
@@ -1989,82 +1891,27 @@ pub const VtState = struct {
         }
     }
 
-    pub fn feedSixel(self: *VtState, bytes: []const u8) void {
-        var i: usize = 0;
-        if (bytes.len >= 2 and bytes[0] == 0x1b and bytes[1] == 'P') i = 2;
-        var p2: u32 = 0;
-        var nparam: u8 = 0;
-        var val: u32 = 0;
-        var have = false;
-        while (i < bytes.len) {
-            const c = bytes[i];
-            if (c >= '0' and c <= '9') {
-                have = true;
-                val = val *% 10 +% (c - '0');
-                i += 1;
-                continue;
-            }
-            if (c == ';' or c == 'q') {
-                if (nparam == 1) p2 = if (have) val else 0;
-                // Only the first three parameters have meaning. Keep the
-                // counter past them without wrapping back onto P2.
-                nparam +|= 1;
-                val = 0;
-                have = false;
-                i += 1;
-                if (c == 'q') break;
-                continue;
-            }
-            if (c == 'q') {
-                i += 1;
-                break;
-            }
-            if (c < 0x20) {
-                i += 1;
-                continue;
-            }
-            break;
-        }
-        const body = payloadTrim(bytes[i..]);
+    /// Place the sixel image of DCS string `bytes` with its `header`.
+    pub fn feedSixel(self: *VtState, header: Sixel.Header, bytes: []const u8) void {
+        const body = CtlString.payload(bytes, header.body);
         if (body.len == 0) return;
-        if (!self.sixel_palette_ok or self.flags.sixel_private_palette) {
-            self.sixel_palette = Sixel.defaultPalette();
-            self.sixel_palette_ok = true;
-        }
-        const max_w = if (self.sixel_geo_w != 0) @as(u32, self.sixel_geo_w) else @as(u32, self.pixelWidth(false));
-        const max_h = if (self.sixel_geo_h != 0) @as(u32, self.sixel_geo_h) else @as(u32, self.pixelHeight(false));
-        const params: Sixel.Params = .{
-            .transparent = p2 == 1,
-            .max_w = @max(1, max_w),
-            .max_h = @max(1, max_h),
-            .palette = &self.sixel_palette,
-            .registers = self.sixel_reg,
-        };
-        // A private palette starts from the default for every image, so the
-        // pixels can wait until the image is drawn; only its size is needed
-        // now. A shared palette is updated by decoding, in order.
-        var img: Kitty.Image = undefined;
-        if (self.flags.sixel_private_palette) {
-            const size = Sixel.measure(body, params);
-            const data = self.allocator.dupe(u8, body) catch return;
-            img = .{ .id = 0, .width = size.width, .height = size.height, .rgba = &.{}, .pending = .{
-                .data = data,
-                .sixel = .{ .transparent = params.transparent, .max_w = params.max_w, .max_h = params.max_h, .registers = params.registers },
-            } };
-        } else {
-            const b = Sixel.decode(self.allocator, body, params) catch return;
-            img = .{ .id = 0, .width = b.width, .height = b.height, .rgba = b.rgba };
-        }
-        const bmp = img;
-        const cell_w = @max(@as(u32, 1), self.cell_px_w);
-        const cell_h = @max(@as(u32, 1), self.cell_px_h);
-        const cols_used: u32 = (bmp.width + cell_w - 1) / cell_w;
-        const rows_used: u32 = (bmp.height + cell_h - 1) / cell_h;
+        const max = self.sixelMax();
+        if (self.sixel.palette == null or self.flags.sixel_private_palette) self.sixel.palette = Sixel.defaultPalette();
+        const img = Kitty.sixelImage(self.allocator, body, .{
+            .transparent = header.transparent,
+            .max_w = max.w,
+            .max_h = max.h,
+            .palette = if (self.flags.sixel_private_palette) null else &self.sixel.palette.?,
+            .registers = self.sixel.registers,
+        }) orelse return;
+        const span = self.kitty.spanOf(img.width, img.height);
+        const cols_used = span.cols;
+        const rows_used = span.rows;
         var cur = self.grid().cursor;
         // The normal cursor advance below performs the required scrolling.
         // Right-of-image mode instead makes room before placing the bitmap.
         if (self.flags.sixel_cursor_right and !self.flags.sixel_display) {
-            const need: u16 = sat16vt(rows_used);
+            const need: u16 = CsiParse.sat16(rows_used);
             const room = self.rows -| cur.row;
             if (need > room) {
                 self.regionScrollUp(need - room);
@@ -2072,14 +1919,14 @@ pub const VtState = struct {
                 cur = self.grid().cursor;
             }
         }
-        self.kitty.placeImage(img, self.imageCursor(), self.which, cols_used, rows_used);
+        if (!self.kitty.placeImage(img, self.imageCursor(), self.which)) return;
         const g = self.grid();
         if (self.flags.sixel_cursor_right) {
             g.wrap_pending = false;
-            g.cursor.col = @min(self.cols - 1, cur.col +| sat16vt(cols_used));
+            g.cursor.col = @min(self.cols - 1, cur.col +| CsiParse.sat16(cols_used));
         } else {
             g.wrap_pending = false;
-            const down = sat16vt(rows_used);
+            const down = CsiParse.sat16(rows_used);
             var r = cur.row;
             var k: u16 = 0;
             while (k < down) : (k += 1) {
@@ -2095,35 +1942,39 @@ pub const VtState = struct {
         self.markDirtyAll();
     }
 
-    pub fn pushTitle(self: *VtState) void {
-        if (self.title_stack.items.len >= 128) return;
-        const copy = self.allocator.dupe(u8, self.title.items) catch return;
-        self.title_stack.append(self.allocator, copy) catch {
-            self.allocator.free(copy);
-        };
+    /// The bytes owed to the application (reports, answers) since the last
+    /// call; valid until the terminal is fed again.
+    pub fn takeReply(self: *VtState) []const u8 {
+        const reply = self.reply.items;
+        // Not `clearRetainingCapacity`, which may poison the bytes returned.
+        self.reply.items.len = 0;
+        return reply;
     }
 
-    pub fn popTitle(self: *VtState) void {
-        const copy = self.title_stack.pop() orelse return;
-        self.title.clearRetainingCapacity();
-        self.title.appendSlice(self.allocator, copy) catch {};
-        self.allocator.free(copy);
+    /// The pointer shape the application last asked for (OSC 22).
+    pub fn pointer(self: *const VtState) Host.Pointer {
+        return self.host.pointer;
     }
 
-    pub fn setTitle(self: *VtState, s: []const u8) void {
-        self.title.clearRetainingCapacity();
-        self.title.appendSlice(self.allocator, s) catch {};
-        self.title_dirty = true;
+    /// The window and desktop requests made since the last call (see
+    /// `Host.Requests`).
+    pub fn takeHostRequests(self: *VtState) Host.Requests {
+        return self.host.take();
+    }
+
+    /// The active kitty keyboard protocol flags.
+    pub fn kittyKeyboard(self: *const VtState) u16 {
+        return self.kitty_kbd[self.kitty_kbd_idx];
     }
 
     pub fn kittyKbdQuery(self: *VtState) void {
-        self.respondFmt("\x1b[?{d}u", .{self.kitty_kbd[self.kitty_kbd_idx]});
+        self.respondFmt("\x1b[?{d}u", .{self.kittyKeyboard()});
     }
 
     pub fn kittyKbdPush(self: *VtState, flags: u32) void {
         var idx = self.kitty_kbd_idx;
         if (idx + 1 >= self.kitty_kbd.len) idx = 0 else idx += 1;
-        self.kitty_kbd[idx] = @intCast(flags & KITTY_KBD_SUPPORTED);
+        self.kitty_kbd[idx] = @intCast(flags & KittyKeys.supported);
         self.kitty_kbd_idx = idx;
     }
 
@@ -2139,7 +1990,7 @@ pub const VtState = struct {
     }
 
     pub fn kittyKbdSet(self: *VtState, flags: u32, mode: u32) void {
-        const bits: u16 = @intCast(flags & KITTY_KBD_SUPPORTED);
+        const bits: u16 = @intCast(flags & KittyKeys.supported);
         const idx = self.kitty_kbd_idx;
         switch (mode) {
             1 => self.kitty_kbd[idx] = bits,
@@ -2173,6 +2024,7 @@ pub const VtState = struct {
         self.setDefaultColor(false, snap.bg);
         self.scheme.cursor = snap.cursor;
         self.table = snap.table;
+        self.scheme.palette = snap.table[0..16].*;
         self.color_stack_idx = @intCast(slot - 1);
         self.markDirtyAll();
     }
@@ -2185,11 +2037,10 @@ pub const VtState = struct {
         const g = self.grid();
         g.scroll_top = 0;
         g.scroll_bottom = self.rows - 1;
-        // The pen without its underline color (only the flag).
-        const id = self.styles.intern(.{ .attrs = self.paintAttrs(), .fg = g.fg, .bg = g.bg, .image = self.penLink() });
+        const id = self.penId();
         var r: u16 = 0;
         while (r < self.rows) : (r += 1) {
-            GridMod.fillCells(g.rowSlice(r, self.cols), .{ .codepoint = 'E', .style = id });
+            GridMod.fillCells(g.rowSlice(r), .{ .codepoint = 'E', .style = id });
             self.markDirty(r);
         }
         self.goHome();
@@ -2204,22 +2055,24 @@ pub const VtState = struct {
         return @min(self.rows - 1, r);
     }
 
-    fn rectArea(self: *const VtState, params: []const CsiSeq.Param, first: usize) ?struct { top: u16, left: u16, bottom: u16, right: u16 } {
-        const rel_top = paramVal(params, first + 0, 1) -| 1;
-        const left: u16 = @intCast(@min(paramVal(params, first + 1, 1) -| 1, @as(u32, self.cols - 1)));
-        const rel_bot = paramVal(params, first + 2, self.rows) -| 1;
-        const right: u16 = @intCast(@min(paramVal(params, first + 3, self.cols) -| 1, @as(u32, self.cols - 1)));
-        if (rel_top > rel_bot or left > right) return null;
+    /// A DEC rectangle, 0-based, rows relative to the origin (DECOM).
+    pub const Rect = struct { top: u32, left: u32, bottom: u32, right: u32 };
+
+    fn rectArea(self: *const VtState, rect: Rect) ?struct { top: u16, left: u16, bottom: u16, right: u16 } {
+        const left: u16 = @intCast(@min(rect.left, @as(u32, self.cols - 1)));
+        const right: u16 = @intCast(@min(rect.right, @as(u32, self.cols - 1)));
+        if (rect.top > rect.bottom or left > right) return null;
         return .{
-            .top = self.rowRelToAbs(rel_top),
+            .top = self.rowRelToAbs(rect.top),
             .left = left,
-            .bottom = self.rowRelToAbs(rel_bot),
+            .bottom = self.rowRelToAbs(rect.bottom),
             .right = right,
         };
     }
 
-    pub fn deccara(self: *VtState, params: []const CsiSeq.Param) void {
-        const area = self.rectArea(params, 0) orelse return;
+    /// DECCARA: set or clear SGR attributes `attrs` in `rect`.
+    pub fn deccara(self: *VtState, rect: Rect, attrs: []const u32) void {
+        const area = self.rectArea(rect) orelse return;
         var r = area.top;
         while (r <= area.bottom) : (r += 1) {
             var c = area.left;
@@ -2227,25 +2080,23 @@ pub const VtState = struct {
                 const slot = self.grid().getCell(r, c);
                 var st = self.styles.of(slot.*);
                 var a = st.attrs;
-                var i: usize = 4;
-                while (i < params.len) : (i += 1) {
-                    switch (params[i].value) {
+                for (attrs) |attr| {
+                    switch (attr) {
                         0 => {
                             a.bold = false;
-                            a.underline = false;
-                            a.underline_style = 0;
+                            a.underline = .none;
                             a.blink = false;
                             a.inverse = false;
                         },
                         1 => a.bold = true,
-                        4 => a.underline = true,
+                        // A shape already set stays.
+                        4 => if (a.underline == .none) {
+                            a.underline = .single;
+                        },
                         5 => a.blink = true,
                         7 => a.inverse = true,
                         22 => a.bold = false,
-                        24 => {
-                            a.underline = false;
-                            a.underline_style = 0;
-                        },
+                        24 => a.underline = .none,
                         25 => a.blink = false,
                         27 => a.inverse = false,
                         else => {},
@@ -2260,8 +2111,9 @@ pub const VtState = struct {
         }
     }
 
-    pub fn decrara(self: *VtState, params: []const CsiSeq.Param) void {
-        const area = self.rectArea(params, 0) orelse return;
+    /// DECRARA: toggle SGR attributes `attrs` in `rect`.
+    pub fn decrara(self: *VtState, rect: Rect, attrs: []const u32) void {
+        const area = self.rectArea(rect) orelse return;
         var r = area.top;
         while (r <= area.bottom) : (r += 1) {
             var c = area.left;
@@ -2269,17 +2121,16 @@ pub const VtState = struct {
                 const slot = self.grid().getCell(r, c);
                 var st = self.styles.of(slot.*);
                 var a = st.attrs;
-                var i: usize = 4;
-                while (i < params.len) : (i += 1) {
-                    switch (params[i].value) {
+                for (attrs) |attr| {
+                    switch (attr) {
                         0 => {
                             a.bold = !a.bold;
-                            a.underline = !a.underline;
+                            a.underline = toggledUnderline(a.underline);
                             a.blink = !a.blink;
                             a.inverse = !a.inverse;
                         },
                         1 => a.bold = !a.bold,
-                        4 => a.underline = !a.underline,
+                        4 => a.underline = toggledUnderline(a.underline),
                         5 => a.blink = !a.blink,
                         7 => a.inverse = !a.inverse,
                         else => {},
@@ -2294,13 +2145,11 @@ pub const VtState = struct {
         }
     }
 
-    pub fn deccra(self: *VtState, params: []const CsiSeq.Param) void {
-        const src = self.rectArea(params, 0) orelse return;
-        const src_page = paramVal(params, 4, 1);
-        const dst_page = paramVal(params, 7, 1);
-        if (src_page != 1 or dst_page != 1) return;
-        const dst_rel_top = paramVal(params, 5, 1) -| 1;
-        const dst_left: u16 = @intCast(@min(paramVal(params, 6, 1) -| 1, @as(u32, self.cols - 1)));
+    /// DECCRA: copy `rect` to (`dst_top`, `dst_left`) (0-based, relative).
+    pub fn deccra(self: *VtState, rect: Rect, dst_top_rel: u32, dst_left_col: u32) void {
+        const src = self.rectArea(rect) orelse return;
+        const dst_rel_top = dst_top_rel;
+        const dst_left: u16 = @intCast(@min(dst_left_col, @as(u32, self.cols - 1)));
         const height = src.bottom - src.top + 1;
         const width = src.right - src.left + 1;
         const dst_top = self.rowRelToAbs(dst_rel_top);
@@ -2314,39 +2163,40 @@ pub const VtState = struct {
         defer self.allocator.free(copy);
         var r: u16 = 0;
         while (r < row_count) : (r += 1) {
-            const line = self.grid().rowSlice(src.top + r, self.cols);
+            const line = self.grid().rowSlice(src.top + r);
             @memcpy(copy[@as(usize, r) * cell_count ..][0..cell_count], line[src.left .. src.left + cell_count]);
         }
         r = 0;
         while (r < row_count) : (r += 1) {
-            const line = self.grid().rowSlice(dst_top + r, self.cols);
+            const line = self.grid().rowSlice(dst_top + r);
             @memcpy(line[dst_left .. dst_left + cell_count], copy[@as(usize, r) * cell_count ..][0..cell_count]);
             self.markDirty(dst_top + r);
         }
     }
 
-    pub fn decfra(self: *VtState, params: []const CsiSeq.Param) void {
-        const ch: u8 = @truncate(paramVal(params, 0, 0));
-        if (!((ch >= 32 and ch < 126) or ch >= 160)) return;
-        const area = self.rectArea(params, 1) orelse return;
+    /// DECFRA: fill `rect` with `ch` in the pen's style.
+    pub fn decfra(self: *VtState, ch: u32, rect: Rect) void {
+        // A printable 8-bit character, as a VT420 takes.
+        if (!((ch >= 32 and ch <= 126) or (ch >= 160 and ch <= 255))) return;
+        const area = self.rectArea(rect) orelse return;
         const g = self.grid();
-        const id = self.styles.intern(.{ .attrs = self.paintAttrs(), .fg = g.fg, .bg = g.bg, .image = self.penLink() });
+        const id = self.penId();
         var r = area.top;
         while (r <= area.bottom) : (r += 1) {
             var c = area.left;
             while (c <= area.right) : (c += 1) {
-                g.getCell(r, c).* = .{ .codepoint = ch, .style = id };
+                g.getCell(r, c).* = .{ .codepoint = @intCast(ch), .style = id };
             }
             self.markDirty(r);
         }
     }
 
-    pub fn decera(self: *VtState, params: []const CsiSeq.Param) void {
-        const area = self.rectArea(params, 0) orelse return;
-        const blank = self.eraseCell();
+    pub fn decera(self: *VtState, rect: Rect) void {
+        const area = self.rectArea(rect) orelse return;
+        const blank = self.gridConst().blankCell();
         var r = area.top;
         while (r <= area.bottom) : (r += 1) {
-            GridMod.fillCells(self.grid().rowSlice(r, self.cols)[area.left .. area.right + 1], blank);
+            GridMod.fillCells(self.grid().rowSlice(r)[area.left .. area.right + 1], blank);
             self.markDirty(r);
         }
     }
@@ -2358,7 +2208,7 @@ pub const VtState = struct {
             if (save) self.saveCursor();
             self.which = 1;
             if (wipe) {
-                self.grids[1].reset(self.cols, self.rows, self.scheme);
+                self.grids[1].reset(self.scheme);
                 self.kitty.dropScreen(1);
             }
         } else {
@@ -2369,142 +2219,45 @@ pub const VtState = struct {
         self.markDirtyAll();
     }
 
-    fn feedKitty(self: *VtState, bytes: []const u8, place: bool, donor: ?Kitty.Donor) void {
-        const next = self.kitty.feedDonor(bytes, self.imageCursor(), self.cols, self.rows, self.which, place, donor);
-        if (self.kitty.reply_len != 0) {
-            self.respond(self.kitty.reply[0..self.kitty.reply_len]);
-        }
-        if (next) |c| {
+    fn feedKitty(self: *VtState, bytes: []const u8, donor: ?Kitty.Donor) void {
+        const fed = self.kitty.feed(bytes, self.imageCursor(), self.cols, self.rows, self.which, .{ .donor = donor });
+        if (fed.reply.len != 0) self.respond(fed.reply);
+        if (fed.cursor) |c| {
             const g = self.grid();
             g.cursor.row = c.row;
             g.cursor.col = c.col;
             g.wrap_pending = false;
         }
-        // Consume the change: later commands that leave images alone (queries,
-        // chunks of a transfer) must not mark every line dirty again.
-        if (self.kitty.dirty) {
-            self.kitty.dirty = false;
-            self.markDirtyAll();
-        }
+        if (fed.changed) self.markDirtyAll();
     }
 
-    pub fn dumpAlloc(self: *const VtState, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        var y: u16 = 0;
-        while (y < self.rows) : (y += 1) {
-            if (y != 0) try out.append(allocator, '\n');
-            for (self.rowCells(y)) |c| {
-                var one: u32 = undefined;
-                // A cluster is all its code points, in one cell.
-                for (self.styles.text(c, &one)) |v| {
-                    const cp: u21 = if (v == 0) ' ' else @intCast(v);
-                    var buf: [4]u8 = undefined;
-                    const n = std.unicode.utf8Encode(cp, &buf) catch {
-                        try out.append(allocator, '?');
-                        continue;
-                    };
-                    try out.appendSlice(allocator, buf[0..n]);
-                }
-            }
-        }
-        return out.toOwnedSlice(allocator);
-    }
-
-    /// `U+XXXX` for a cell; a cluster as `U+XXXX+YYYY+...`.
-    fn cellName(self: *const VtState, c: Cell, buf: []u8) []const u8 {
-        var one: u32 = undefined;
-        var w: std.Io.Writer = .fixed(buf);
-        for (self.styles.text(c, &one), 0..) |v, i| {
-            w.print("{s}{X:0>4}", .{ if (i == 0) "U+" else "+", v }) catch break;
-        }
-        return w.buffered();
-    }
-
-    pub fn dumpCellsAlloc(self: *const VtState, allocator: std.mem.Allocator) std.mem.Allocator.Error![]u8 {
-        var out: std.ArrayList(u8) = .empty;
-        errdefer out.deinit(allocator);
-        var y: u16 = 0;
-        while (y < self.rows) : (y += 1) {
-            const line = self.rowCells(y);
-            var x: u16 = 0;
-            while (x < self.cols) : (x += 1) {
-                const c = line[x];
-                const st = self.styleOf(c);
-                if (cellIsBlank(self.scheme, c, st)) continue;
-                var attr_buf: [9]u8 = undefined;
-                const attrs = attrLetters(st.attrs, &attr_buf);
-                var name_buf: [8 * Clusters.max_len]u8 = undefined;
-                var buf: [96 + name_buf.len]u8 = undefined;
-                const n = std.fmt.bufPrint(&buf, "{d} {d} {s} #{x:0>2}{x:0>2}{x:0>2} #{x:0>2}{x:0>2}{x:0>2} {s}\n", .{
-                    y,
-                    x,
-                    self.cellName(c, &name_buf),
-                    st.fg.r,
-                    st.fg.g,
-                    st.fg.b,
-                    st.bg.r,
-                    st.bg.g,
-                    st.bg.b,
-                    attrs,
-                }) catch unreachable;
-                try out.appendSlice(allocator, n);
-            }
-        }
-        return out.toOwnedSlice(allocator);
-    }
 };
 
-fn sat16vt(v: u32) u16 {
-    return @intCast(@min(v, 65535));
-}
-
-fn payloadTrim(s: []const u8) []const u8 {
-    if (s.len > 0 and s[s.len - 1] == 0x07) return s[0 .. s.len - 1];
-    if (s.len >= 2 and s[s.len - 2] == 0x1b and s[s.len - 1] == '\\') return s[0 .. s.len - 2];
-    return s;
-}
-
-fn paramVal(params: []const CsiSeq.Param, idx: usize, default: u32) u32 {
-    if (idx >= params.len) return default;
-    const v = params[idx].value;
-    return if (v != 0) v else default;
-}
-
-fn colorEq(a: Color, b: Color) bool {
-    return a.r == b.r and a.g == b.g and a.b == b.b and a.a == b.a;
+/// DECRARA's toggle: an underline of any shape goes; none becomes single.
+fn toggledUnderline(u: GridMod.Underline) GridMod.Underline {
+    return if (u == .none) .single else .none;
 }
 
 fn remapColor(c: Color, prev: Scheme, next: Scheme) Color {
-    if (colorEq(c, prev.fg)) return next.fg;
-    if (colorEq(c, prev.bg)) return next.bg;
-    if (colorEq(c, prev.cursor)) return next.cursor;
+    if (std.meta.eql(c, prev.fg)) return next.fg;
+    if (std.meta.eql(c, prev.bg)) return next.bg;
+    if (std.meta.eql(c, prev.cursor)) return next.cursor;
     for (prev.palette, 0..) |p, i| {
-        if (colorEq(c, p)) return next.palette[i];
+        if (std.meta.eql(c, p)) return next.palette[i];
     }
     return c;
 }
 
 fn remapPen(g: *Grid, prev: Scheme, next: Scheme) void {
-    g.fg = remapColor(g.fg, prev, next);
-    g.bg = remapColor(g.bg, prev, next);
-    g.saved_fg = remapColor(g.saved_fg, prev, next);
-    g.saved_bg = remapColor(g.saved_bg, prev, next);
+    g.pen.fg = remapColor(g.pen.fg, prev, next);
+    g.pen.bg = remapColor(g.pen.bg, prev, next);
+    g.saved.pen.fg = remapColor(g.saved.pen.fg, prev, next);
+    g.saved.pen.bg = remapColor(g.saved.pen.bg, prev, next);
 }
 
 fn makeTable(scheme: Scheme) [256]Color {
     var t: [256]Color = undefined;
-    for (0..16) |i| t[i] = scheme.palette[i];
-    const levels = [_]u8{ 0, 95, 135, 175, 215, 255 };
-    var n: u16 = 16;
-    while (n < 232) : (n += 1) {
-        const x = n - 16;
-        t[n] = .{ .r = levels[x / 36], .g = levels[(x % 36) / 6], .b = levels[x % 6] };
-    }
-    while (n < 256) : (n += 1) {
-        const v: u8 = 8 + 10 * @as(u8, @intCast(n - 232));
-        t[n] = .{ .r = v, .g = v, .b = v };
-    }
+    for (&t, 0..) |*c, i| c.* = scheme.color(@intCast(i));
     return t;
 }
 
@@ -2532,80 +2285,14 @@ fn tabUnset(tabs: []u64, col: u16) void {
     tabs[i] &= ~(@as(u64, 1) << @intCast(col % 64));
 }
 
-fn clip(v: u16) u8 {
-    return @truncate(@min(v, 255));
-}
-
-fn cellIsBlank(scheme: Scheme, c: Cell, st: Style) bool {
-    if (c.codepoint != ' ' and c.codepoint != 0) return false;
-    if (st.fg.r != scheme.fg.r or st.fg.g != scheme.fg.g or st.fg.b != scheme.fg.b) return false;
-    if (st.bg.r != scheme.bg.r or st.bg.g != scheme.bg.g or st.bg.b != scheme.bg.b) return false;
-    const z: Attrs = .{};
-    return std.meta.eql(st.attrs, z);
-}
-
-fn attrLetters(a: Attrs, buf: *[9]u8) []const u8 {
-    var n: usize = 0;
-    if (a.bold) {
-        buf[n] = 'B';
-        n += 1;
-    }
-    if (a.dim) {
-        buf[n] = 'D';
-        n += 1;
-    }
-    if (a.italic) {
-        buf[n] = 'I';
-        n += 1;
-    }
-    if (a.underline) {
-        buf[n] = 'U';
-        n += 1;
-    }
-    if (a.inverse) {
-        buf[n] = 'R';
-        n += 1;
-    }
-    if (a.hidden) {
-        buf[n] = 'H';
-        n += 1;
-    }
-    if (a.strikethrough) {
-        buf[n] = 'S';
-        n += 1;
-    }
-    if (a.blink) {
-        buf[n] = 'K';
-        n += 1;
-    }
-    if (a.link) {
-        buf[n] = 'L';
-        n += 1;
-    }
-    if (n == 0) {
-        buf[0] = '-';
-        return buf[0..1];
-    }
-    return buf[0..n];
-}
 
 fn applyCsi(vt: *VtState, seq: []const u8) void {
-    var bufs: CsiSeq.Bufs = undefined;
-    CsiSeq.parse(seq, &bufs).apply(vt);
-}
-
-test "unscanned text runs retain their leading ASCII" {
-    var bytes = "abc日本語".*;
-    var vt = try VtState.init(std.testing.allocator, 16, 2, 2, &bytes);
-    defer vt.deinit();
-    vt.feedRuns(&.{.{ .kind = .text, .off = 0, .len = bytes.len }});
-    try std.testing.expectEqual(@as(u21, 'a'), vt.grid().getCell(0, 0).codepoint);
-    try std.testing.expectEqual(@as(u21, '日'), vt.grid().getCell(0, 3).codepoint);
+    var bufs: CsiParse.Bufs = undefined;
+    Csi.apply(Csi.parse(seq, &bufs), vt);
 }
 
 test "sgr truecolor bg" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     applyCsi(&vt, "\x1b[48;2;30;60;90m");
     vt.printCodepoint('X');
@@ -2618,8 +2305,7 @@ test "sgr truecolor bg" {
 }
 
 test "sgr bold italic underline" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     applyCsi(&vt, "\x1b[1;31m");
     vt.printCodepoint('A');
@@ -2630,12 +2316,11 @@ test "sgr bold italic underline" {
     try std.testing.expect(vt.styleOf(vt.grid().cellAt(0, 0)).attrs.bold);
     try std.testing.expectEqual(vt.scheme.palette[1], vt.styleOf(vt.grid().cellAt(0, 0)).fg);
     try std.testing.expect(vt.styleOf(vt.grid().cellAt(0, 1)).attrs.italic);
-    try std.testing.expect(vt.styleOf(vt.grid().cellAt(0, 2)).attrs.underline);
+    try std.testing.expect(vt.styleOf(vt.grid().cellAt(0, 2)).attrs.underline != .none);
 }
 
 test "cup el keeps pen on blanks" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     vt.printCodepoint('A');
     vt.printCodepoint('B');
@@ -2650,8 +2335,7 @@ test "cup el keeps pen on blanks" {
 }
 
 test "alt 1049 wipes" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     vt.printCodepoint('A');
     vt.printCodepoint('B');
@@ -2663,9 +2347,8 @@ test "alt 1049 wipes" {
     try std.testing.expectEqual(@as(u21, 'A'), vt.grids[0].cellAt(0, 0).codepoint);
 }
 
-test "dump cells match fixtures" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+test "a cell dump names each cell's colors and attributes" {
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     applyCsi(&vt, "\x1b[1;31m");
     vt.printCodepoint('A');
@@ -2673,7 +2356,7 @@ test "dump cells match fixtures" {
     vt.printCodepoint('B');
     applyCsi(&vt, "\x1b[0;4m");
     vt.printCodepoint('C');
-    const cells = try vt.dumpCellsAlloc(std.testing.allocator);
+    const cells = try Dump.cells(&vt, std.testing.allocator);
     defer std.testing.allocator.free(cells);
     try std.testing.expectEqualStrings(
         "0 0 U+0041 #aa0000 #000000 B\n0 1 U+0042 #aaaaaa #000000 I\n0 2 U+0043 #aaaaaa #000000 U\n",
@@ -2682,14 +2365,13 @@ test "dump cells match fixtures" {
 }
 
 test "wrap and cjk width" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 2);
     defer vt.deinit();
     for ("ABCD") |b| vt.printCodepoint(b);
     try std.testing.expectEqual(@as(u21, 'A'), vt.grid().cellAt(0, 0).codepoint);
     try std.testing.expectEqual(@as(u21, 'D'), vt.grid().cellAt(0, 3).codepoint);
 
-    var vt2 = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt2 = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt2.deinit();
     vt2.printCodepoint('日');
     vt2.printCodepoint('本');
@@ -2702,8 +2384,7 @@ test "wrap and cjk width" {
 }
 
 test "sgr colon truecolor" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     applyCsi(&vt, "\x1b[38:2:30:60:90m");
     vt.printCodepoint('X');
@@ -2714,16 +2395,14 @@ test "sgr colon truecolor" {
 }
 
 test "decrqm cursor visible" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     applyCsi(&vt, "\x1b[?25$p");
     try std.testing.expectEqualStrings("\x1b[?25;1$y", vt.reply.items);
 }
 
 test "decera fill" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     applyCsi(&vt, "\x1b[65;1;1;1;4$x"); // DECFRA 'A' row1 col1-4
     try std.testing.expectEqual(@as(u21, 'A'), vt.grid().cellAt(0, 0).codepoint);
@@ -2734,8 +2413,7 @@ test "decera fill" {
 }
 
 test "decaln" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 2);
     defer vt.deinit();
     Esc.dispatch(&vt, "\x1b#8");
     try std.testing.expectEqual(@as(u21, 'E'), vt.grid().cellAt(0, 0).codepoint);
@@ -2743,8 +2421,7 @@ test "decaln" {
 }
 
 test "resize keeps cells" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 8);
     defer vt.deinit();
     vt.printCodepoint('A');
     vt.printCodepoint('B');
@@ -2760,8 +2437,7 @@ test "resize keeps cells" {
 }
 
 test "print wraps to next line" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 8);
     defer vt.deinit();
     for ("ABCDEFGH") |b| vt.printCodepoint(b);
     try std.testing.expectEqual(@as(u21, 'A'), vt.grid().cellAt(0, 0).codepoint);
@@ -2772,8 +2448,7 @@ test "print wraps to next line" {
 }
 
 test "lcf stays on last column until next char" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 3, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 3, 8);
     defer vt.deinit();
     for ("ABCD") |b| vt.printCodepoint(b);
     try std.testing.expectEqual(@as(u16, 0), vt.grid().cursor.row);
@@ -2791,8 +2466,7 @@ test "lcf stays on last column until next char" {
 }
 
 test "lf indexes without carriage return" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 3, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 3, 8);
     defer vt.deinit();
     vt.printCodepoint('A');
     vt.printCodepoint('B');
@@ -2805,8 +2479,7 @@ test "lf indexes without carriage return" {
 }
 
 test "lcf newline does not wrap twice" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 4, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 4, 8);
     defer vt.deinit();
     for ("ABCD") |b| vt.printCodepoint(b);
     C0.dispatch(&vt, 0x0D);
@@ -2821,8 +2494,7 @@ test "lcf newline does not wrap twice" {
 }
 
 test "lcf cpr reports last column" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 8);
     defer vt.deinit();
     for ("ABCD") |b| vt.printCodepoint(b);
     applyCsi(&vt, "\x1b[6n");
@@ -2830,8 +2502,7 @@ test "lcf cpr reports last column" {
 }
 
 test "wrap at bottom does not duplicate line" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 8);
     defer vt.deinit();
     for ("AABBCCDDEE") |b| vt.printCodepoint(b);
     try std.testing.expectEqual(@as(u21, 'C'), vt.grid().cellAt(0, 0).codepoint);
@@ -2842,8 +2513,7 @@ test "wrap at bottom does not duplicate line" {
 }
 
 test "full line crlf at bottom does not duplicate" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 8);
     defer vt.deinit();
     for ("AABB") |b| vt.printCodepoint(b);
     C0.dispatch(&vt, 0x0D);
@@ -2856,8 +2526,7 @@ test "full line crlf at bottom does not duplicate" {
 }
 
 test "lcf backspace does not leave last column" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 8);
     defer vt.deinit();
     for ("ABCD") |b| vt.printCodepoint(b);
     vt.backspace();
@@ -2866,8 +2535,7 @@ test "lcf backspace does not leave last column" {
 }
 
 test "key returns scrollback to the bottom" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 8);
     defer vt.deinit();
     for ("AABBCCDDEEFF") |b| vt.printCodepoint(b);
     vt.viewScroll(4);
@@ -2877,8 +2545,7 @@ test "key returns scrollback to the bottom" {
 }
 
 test "ed 3 drops scrollback" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 8);
     defer vt.deinit();
     for ("AABBCCDDEEFF") |b| vt.printCodepoint(b);
     try std.testing.expect(vt.grid().used > 2);
@@ -2888,8 +2555,7 @@ test "ed 3 drops scrollback" {
 }
 
 test "HT and CHT preserve cells and styles while moving to tab stops" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 24, 1, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 24, 1, 2);
     defer vt.deinit();
     applyCsi(&vt, "\x1b[41m");
     vt.feedText("ABCDEFGHIJKLMNOPQRSTUVWX");
@@ -2907,13 +2573,12 @@ test "HT and CHT preserve cells and styles while moving to tab stops" {
 }
 
 test "sgr underline color on cell" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 1, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 1, 2);
     defer vt.deinit();
     applyCsi(&vt, "\x1b[4;58:2:1:2:3m");
     vt.printCodepoint('X');
     const c = vt.grid().cellAt(0, 0);
-    try std.testing.expect(vt.styleOf(c).attrs.underline);
+    try std.testing.expect(vt.styleOf(c).attrs.underline != .none);
     try std.testing.expect(vt.styleOf(c).attrs.ul_color);
     try std.testing.expectEqual(@as(u8, 1), vt.styleOf(c).ul.r);
     try std.testing.expectEqual(@as(u8, 2), vt.styleOf(c).ul.g);
@@ -2922,13 +2587,12 @@ test "sgr underline color on cell" {
 
 test "sgr with more than 16 parameters keeps its trailing underline color" {
     // kitty's long-escape benchmark SGR: 18 parameters, underline color last.
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 1, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 1, 2);
     defer vt.deinit();
     applyCsi(&vt, "\x1b[38;2;10;20;30;48;2;40;50;60;1;3;4:3;58;2;7;8;9m");
     vt.printCodepoint('X');
     const s = vt.styleOf(vt.grid().cellAt(0, 0));
-    try std.testing.expect(s.attrs.bold and s.attrs.italic and s.attrs.underline);
+    try std.testing.expect(s.attrs.bold and s.attrs.italic and s.attrs.underline != .none);
     try std.testing.expectEqual(@as(u8, 10), s.fg.r);
     try std.testing.expectEqual(@as(u8, 60), s.bg.b);
     try std.testing.expect(s.attrs.ul_color);
@@ -2938,77 +2602,147 @@ test "sgr with more than 16 parameters keeps its trailing underline color" {
 }
 
 test "xtsmgraphics color registers" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     applyCsi(&vt, "\x1b[?1;1;0S");
     try std.testing.expectEqualStrings("\x1b[?1;0;256S", vt.reply.items);
 }
 
-test "osc 7 cwd" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
-    defer vt.deinit();
-    Osc.dispatch(&vt, "\x1b]7;file://host/tmp/work\x07");
-    try std.testing.expectEqualStrings("/tmp/work", vt.cwd.items);
+fn expectNotification(vt: *VtState, want: ?[2][]const u8) !void {
+    const got = vt.takeHostRequests().notification;
+    if (want) |w| {
+        try std.testing.expectEqualStrings(w[0], got.?.title);
+        try std.testing.expectEqualStrings(w[1], got.?.body);
+    } else try std.testing.expect(got == null);
 }
 
-test "osc 9 conemu progress is not a notification" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+test "osc 9 conemu progress and cwd are not notifications" {
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     Osc.dispatch(&vt, "\x1b]9;4;1;0\x1b\\");
-    try std.testing.expect(!vt.notify_pending);
+    try expectNotification(&vt, null);
     Osc.dispatch(&vt, "\x1b]9;4;0;0\x1b\\");
-    try std.testing.expect(!vt.notify_pending);
-    Osc.dispatch(&vt, "\x1b]9;hello\x07");
-    try std.testing.expect(vt.notify_pending);
-    try std.testing.expectEqualStrings("hello", vt.notify_body.items);
-}
-
-test "osc 9;9 sets cwd" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
-    defer vt.deinit();
+    try expectNotification(&vt, null);
     Osc.dispatch(&vt, "\x1b]9;9;/tmp/work\x07");
-    try std.testing.expect(!vt.notify_pending);
-    try std.testing.expectEqualStrings("/tmp/work", vt.cwd.items);
+    try expectNotification(&vt, null);
+    Osc.dispatch(&vt, "\x1b]9;hello\x07");
+    try expectNotification(&vt, .{ "", "hello" });
 }
 
 test "osc 777 notify prefix only" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     Osc.dispatch(&vt, "\x1b]777;preedit;foo\x07");
-    try std.testing.expect(!vt.notify_pending);
+    try expectNotification(&vt, null);
     Osc.dispatch(&vt, "\x1b]777;notify;Title;Body\x07");
-    try std.testing.expect(vt.notify_pending);
-    try std.testing.expectEqualStrings("Title", vt.notify_title.items);
-    try std.testing.expectEqualStrings("Body", vt.notify_body.items);
+    try expectNotification(&vt, .{ "Title", "Body" });
 }
 
 test "osc 99 kitty close is not a notification" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     Osc.dispatch(&vt, "\x1b]99;i=id:d=2;\x07");
-    try std.testing.expect(!vt.notify_pending);
+    try expectNotification(&vt, null);
     Osc.dispatch(&vt, "\x1b]99;i=id:d=0:p=body;saved\x07");
-    try std.testing.expect(vt.notify_pending);
-    try std.testing.expectEqualStrings("saved", vt.notify_body.items);
+    try expectNotification(&vt, .{ "", "saved" });
+}
+
+test "a popped title reaches the window" {
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
+    defer vt.deinit();
+    Osc.dispatch(&vt, "\x1b]2;one\x07");
+    var bufs: CsiParse.Bufs = undefined;
+    Csi.apply(Csi.parse("\x1b[22t", &bufs), &vt);
+    Osc.dispatch(&vt, "\x1b]2;two\x07");
+    try std.testing.expectEqualStrings("two", vt.takeHostRequests().title.?);
+    Csi.apply(Csi.parse("\x1b[23t", &bufs), &vt);
+    try std.testing.expectEqualStrings("one", vt.takeHostRequests().title.?);
+}
+
+test "a reset keeps what was owed before it" {
+    const t = try TestTerm.create(8, 2);
+    defer t.destroy();
+    t.feed("\x1b]2;title\x07\x1b[c\x1bc");
+    try std.testing.expect(t.vt.takeReply().len != 0);
+    try std.testing.expectEqualStrings("title", t.vt.takeHostRequests().title.?);
+}
+
+test "resetting the cursor color repaints" {
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
+    defer vt.deinit();
+    Osc.dispatch(&vt, "\x1b]12;#ff0000\x07");
+    vt.clearDirty();
+    Osc.dispatch(&vt, "\x1b]112\x07");
+    try std.testing.expectEqual(vt.orig.cursor, vt.scheme.cursor);
+    try std.testing.expect(vt.line_dirty[0] != 0);
+}
+
+test "a sixel image is drawn at its own pixel size" {
+    var vt = try VtState.init(std.testing.allocator, 10, 4, 0);
+    defer vt.deinit();
+    vt.setPixelSize(8, 16, 80, 64);
+    Dcs.dispatch(&vt, "\x1bPq#1;2;100;0;0~~\x1b\\");
+    const p = vt.kitty.placements.items[0];
+    const size = p.pixelSize(vt.kitty.find(p.image_id).?.*, 8, 16);
+    try std.testing.expectEqual(@as(u64, 2), size.width);
+    try std.testing.expectEqual(@as(u64, 6), size.height);
+    try std.testing.expectEqual(@as(u16, 1), vt.grid().cursor.row);
+}
+
+test "DECRQSS reports the pen's colors" {
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
+    defer vt.deinit();
+    applyCsi(&vt, "\x1b[1;38;5;100;48;2;1;2;3;58:2::4:5:6m");
+    Dcs.dispatch(&vt, "\x1bP$qm\x1b\\");
+    try std.testing.expectEqualStrings("\x1bP1$r0;1;38:5:100;48:2::1:2:3;58:2::4:5:6m\x1b\\", vt.takeReply());
+}
+
+test "DECRC restores the underline color and the indexed foreground" {
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
+    defer vt.deinit();
+    applyCsi(&vt, "\x1b[31;58:2::4:5:6m");
+    Esc.dispatch(&vt, "\x1b7");
+    applyCsi(&vt, "\x1b[38:2::9:9:9;59m");
+    Esc.dispatch(&vt, "\x1b8");
+    const st = vt.penStyle();
+    try std.testing.expect(st.attrs.ul_color);
+    try std.testing.expectEqual(@as(u8, 4), st.ul.r);
+    try std.testing.expectEqual(@as(?u8, 1), vt.grid().pen.fg_index);
+}
+
+test "an application's sixel geometry is held to the larger of the grid and the decoder's limit" {
+    var vt = try VtState.init(std.testing.allocator, 10, 4, 0);
+    defer vt.deinit();
+    applyCsi(&vt, "\x1b[?2;3;65535;65535S");
+    try std.testing.expectEqualStrings("\x1b[?2;0;2048;2048S", vt.takeReply());
+    // A grid wider than that keeps its full area.
+    try vt.resize(400, 4);
+    applyCsi(&vt, "\x1b[?2;1S");
+    try std.testing.expectEqualStrings("\x1b[?2;0;3200;2048S", vt.takeReply());
+    applyCsi(&vt, "\x1b[?2;2S");
+    try std.testing.expectEqualStrings("\x1b[?2;0;3200;64S", vt.takeReply());
+}
+
+test "DECRARA toggles a curly underline off and back on as single" {
+    var vt = try VtState.init(std.testing.allocator, 4, 1, 0);
+    defer vt.deinit();
+    applyCsi(&vt, "\x1b[4:3m");
+    vt.printCodepoint('x');
+    applyCsi(&vt, "\x1b[1;1;1;1;4$t");
+    try std.testing.expectEqual(GridMod.Underline.none, vt.styleOf(vt.grid().cellAt(0, 0)).attrs.underline);
+    applyCsi(&vt, "\x1b[1;1;1;1;4$t");
+    try std.testing.expectEqual(GridMod.Underline.single, vt.styleOf(vt.grid().cellAt(0, 0)).attrs.underline);
 }
 
 test "xtgettcap name" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     Dcs.dispatch(&vt, "\x1bP+q544e\x1b\\");
     try std.testing.expect(std.mem.indexOf(u8, vt.reply.items, "544e=") != null);
 }
 
 test "resize reflows wrapped lines" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 16, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 16);
     defer vt.deinit();
     for ("ABCDEFGH") |b| vt.printCodepoint(b);
     try vt.resize(4, 4);
@@ -3023,31 +2757,29 @@ test "resize reflows wrapped lines" {
 }
 
 test "osc 556 debug overlay" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     Osc.dispatch(&vt, "\x1b]556;wrap,lcf\x07");
     if (comptime builtin.mode == .debug) {
-        try std.testing.expect(vt.debug_overlay.wrap);
-        try std.testing.expect(vt.debug_overlay.lcf);
-        try std.testing.expect(!vt.debug_overlay.grid);
+        try std.testing.expect(vt.debug.overlay.wrap);
+        try std.testing.expect(vt.debug.overlay.lcf);
+        try std.testing.expect(!vt.debug.overlay.grid);
     } else {
-        try std.testing.expect(!vt.debug_overlay.any());
+        try std.testing.expect(!vt.debug.overlay.any());
     }
     applyCsi(&vt, "\x1b[?556h");
     if (comptime builtin.mode == .debug) {
-        try std.testing.expect(vt.debug_overlay.any());
+        try std.testing.expect(vt.debug.overlay.any());
         try std.testing.expectEqual(@as(u16, 1), vt.privateMode(556));
     }
     applyCsi(&vt, "\x1b[?556l");
-    try std.testing.expect(!vt.debug_overlay.any());
+    try std.testing.expect(!vt.debug.overlay.any());
     Osc.dispatch(&vt, "\x1b]556;off\x07");
-    try std.testing.expect(!vt.debug_overlay.any());
+    try std.testing.expect(!vt.debug.overlay.any());
 }
 
 test "full region delete lines clears without underflow" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 2);
     defer vt.deinit();
     vt.printCodepoint('A');
     applyCsi(&vt, "\x1b[H");
@@ -3057,8 +2789,7 @@ test "full region delete lines clears without underflow" {
 }
 
 test "reflow retains trailing wide continuation" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 2);
     defer vt.deinit();
     vt.printCodepoint('a');
     vt.printCodepoint('b');
@@ -3070,7 +2801,7 @@ test "reflow retains trailing wide continuation" {
 }
 
 test "OSC palette updates and resets are used by every indexed SGR target" {
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &.{});
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     const original = vt.colorIndex(200);
     const changed = Color{ .r = 0x12, .g = 0x34, .b = 0x56 };
@@ -3083,8 +2814,6 @@ test "OSC palette updates and resets are used by every indexed SGR target" {
     try std.testing.expectEqual(changed.r, st.ul.r);
     try std.testing.expectEqual(changed.g, st.ul.g);
     try std.testing.expectEqual(changed.b, st.ul.b);
-    try std.testing.expectEqual(@as(usize, 2), vt.takeColor(&.{ 5, 200 }, true));
-    try std.testing.expectEqual(changed, vt.grid().fg);
     @import("osc.zig").dispatch(&vt, "\x1b]104;200\x07");
     applyCsi(&vt, "\x1b[38:5:200m");
     vt.printCodepoint('Y');
@@ -3092,8 +2821,7 @@ test "OSC palette updates and resets are used by every indexed SGR target" {
 }
 
 test "osc default and palette resets preserve explicit colors" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
     defer vt.deinit();
     const original = vt.orig;
     @import("osc.zig").dispatch(&vt, "\x1b]4;1;#123456\x07");
@@ -3123,8 +2851,7 @@ test "osc default and palette resets preserve explicit colors" {
 
 
 test "color stack restores default cells and pens" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 4, 2, 2, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 4, 2, 2);
     defer vt.deinit();
     const original = vt.scheme.bg;
     vt.printCodepoint('a');
@@ -3145,7 +2872,6 @@ test "color stack restores default cells and pens" {
 
 test "printPlain matches per-codepoint printing" {
     const gpa = std.testing.allocator;
-    var dummy: [1]u8 = .{0};
     const text = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ!#$%";
     // Start column, DECAWM, insert mode, DEC special graphics.
     const cases = [_]struct { col: u16, wrap: bool, insert: bool, dec: bool, pending: bool }{
@@ -3158,15 +2884,15 @@ test "printPlain matches per-codepoint printing" {
     };
     for (cases) |case| {
         for ([_]usize{ 1, 7, 10, 23, text.len }) |len| {
-            var a = try VtState.init(gpa, 10, 4, 4, &dummy);
+            var a = try VtState.init(gpa, 10, 4, 4);
             defer a.deinit();
-            var b = try VtState.init(gpa, 10, 4, 4, &dummy);
+            var b = try VtState.init(gpa, 10, 4, 4);
             defer b.deinit();
             for ([_]*VtState{ &a, &b }) |vt| {
                 applyCsi(vt, "\x1b[1;31m");
                 vt.flags.auto_wrap = case.wrap;
                 vt.flags.insert_mode = case.insert;
-                if (case.dec) vt.g0 = .dec_special;
+                if (case.dec) vt.charsets.g[0] = .dec_special;
                 vt.grid().cursor = .{ .row = 1, .col = case.col };
                 vt.grid().wrap_pending = case.pending;
                 vt.clearDirty();
@@ -3186,7 +2912,7 @@ test "printPlain matches per-codepoint printing" {
 }
 
 test "sixel extra header parameters never wrap back onto P2" {
-    var vt = try VtState.init(std.testing.allocator, 8, 8, 8, &.{});
+    var vt = try VtState.init(std.testing.allocator, 8, 8, 8);
     defer vt.deinit();
     vt.flags.sixel_private_palette = false;
     const prefix = "\x1bP0;1;";
@@ -3197,7 +2923,7 @@ test "sixel extra header parameters never wrap back onto P2" {
     @memcpy(bytes[0..prefix.len], prefix);
     @memcpy(bytes[prefix.len..][0..extra.len], &extra);
     @memcpy(bytes[prefix.len + extra.len ..], suffix);
-    vt.feedSixel(&bytes);
+    Dcs.dispatch(&vt, &bytes);
     try std.testing.expectEqual(@as(usize, 1), vt.kitty.images.items.len);
     const rgba = vt.kitty.images.items[0].rgba;
     try std.testing.expect(rgba.len != 0);
@@ -3206,13 +2932,11 @@ test "sixel extra header parameters never wrap back onto P2" {
 }
 
 test "sixel follows its scrollback line until history drops it" {
-    var dummy: [1]u8 = .{0};
-    var vt = try VtState.init(std.testing.allocator, 8, 4, 8, &dummy);
+    var vt = try VtState.init(std.testing.allocator, 8, 4, 8);
     defer vt.deinit();
-    vt.cell_px_w = 1;
-    vt.cell_px_h = 6;
+    vt.setPixelSize(1, 6, 0, 0);
     vt.index();
-    vt.feedSixel("\x1bPq#0;2;100;0;0#0~~\x1b\\");
+    Dcs.dispatch(&vt, "\x1bPq#0;2;100;0;0#0~~\x1b\\");
     try std.testing.expectEqual(@as(usize, 1), vt.kitty.placements.items.len);
     try std.testing.expectEqual(@as(i64, 1), vt.kitty.placements.items[0].row);
     try std.testing.expectEqual(@as(i64, 1), vt.kitty.placements.items[0].row - vt.imageBase());
@@ -3230,14 +2954,12 @@ test "sixel follows its scrollback line until history drops it" {
 
 test "kitty placement advances the cursor and clears pending text wrap" {
     const gpa = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try VtState.init(gpa, 8, 8, 20, &storage);
+    var vt = try VtState.init(gpa, 8, 8, 20);
     defer vt.deinit();
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
+    vt.setPixelSize(4, 4, 0, 0);
     vt.grid().cursor = .{ .row = 1, .col = 7 };
     vt.grid().wrap_pending = true;
-    vt.feedKitty("\x1b_Ga=T,f=32,s=1,v=1,i=8,q=2;/wAA/w==\x1b\\", true, null);
+    vt.feedKitty("\x1b_Ga=T,f=32,s=1,v=1,i=8,q=2;/wAA/w==\x1b\\", null);
     try std.testing.expectEqual(@as(u16, 2), vt.cursor().row);
     try std.testing.expectEqual(@as(u16, 7), vt.cursor().col);
     try std.testing.expect(!vt.grid().wrap_pending);
@@ -3247,26 +2969,24 @@ test "kitty placement advances the cursor and clears pending text wrap" {
 
 test "only kitty commands that change images mark every line dirty" {
     const gpa = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try VtState.init(gpa, 8, 8, 20, &storage);
+    var vt = try VtState.init(gpa, 8, 8, 20);
     defer vt.deinit();
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
+    vt.setPixelSize(4, 4, 0, 0);
     const any = struct {
         fn go(t: *const VtState) bool {
             for (0..t.rows) |r| if (t.lineDirty(@intCast(r))) return true;
             return false;
         }
     }.go;
-    vt.feedKitty("\x1b_Ga=T,f=32,s=1,v=1,i=8,q=2;/wAA/w==\x1b\\", true, null);
+    vt.feedKitty("\x1b_Ga=T,f=32,s=1,v=1,i=8,q=2;/wAA/w==\x1b\\", null);
     try std.testing.expect(vt.lineDirty(0) and vt.lineDirty(7));
     vt.clearDirty();
     // A query and a no-op delete after the change leave lines clean.
-    vt.feedKitty("\x1b_Ga=q,t=d,i=31,q=2;AAAA\x1b\\", true, null);
-    vt.feedKitty("\x1b_Ga=d,d=i,i=99,q=2;\x1b\\", true, null);
+    vt.feedKitty("\x1b_Ga=q,t=d,i=31,q=2;AAAA\x1b\\", null);
+    vt.feedKitty("\x1b_Ga=d,d=i,i=99,q=2;\x1b\\", null);
     try std.testing.expect(!any(&vt));
     // Deleting the image is a change again.
-    vt.feedKitty("\x1b_Ga=d,d=I,i=8,q=2;\x1b\\", true, null);
+    vt.feedKitty("\x1b_Ga=d,d=I,i=8,q=2;\x1b\\", null);
     try std.testing.expect(vt.lineDirty(0) and vt.lineDirty(7));
 }
 
@@ -3286,8 +3006,7 @@ test "claude code image probe sees a kitty-graphics terminal" {
 test "kitty unicode placeholders keep the image id their fg names" {
     const t = try TestTerm.create(10, 6);
     defer t.destroy();
-    t.vt.cell_px_w = 4;
-    t.vt.cell_px_h = 4;
+    t.vt.setPixelSize(4, 4, 0, 0);
     // A virtual placement (U=1) is not on the grid and leaves the cursor.
     t.feed("\x1b_Ga=T,U=1,q=2,f=32,s=2,v=1,i=42,c=2,r=1;/wAA/wAA//8=\x1b\\");
     try t.expectCursor(0, 0, false);
@@ -3317,12 +3036,10 @@ test "kitty unicode placeholders keep the image id their fg names" {
 
 test "image cursor insertion point survives reflow through blank cells" {
     const gpa = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try VtState.init(gpa, 8, 4, 20, &storage);
+    var vt = try VtState.init(gpa, 8, 4, 20);
     defer vt.deinit();
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
-    vt.feedKitty("\x1b_Ga=T,f=32,s=1,v=1,i=8,q=2;/wAA/w==\x1b\\", true, null);
+    vt.setPixelSize(4, 4, 0, 0);
+    vt.feedKitty("\x1b_Ga=T,f=32,s=1,v=1,i=8,q=2;/wAA/w==\x1b\\", null);
     try std.testing.expectEqual(@as(u16, 1), vt.cursor().row);
     try std.testing.expectEqual(@as(u16, 1), vt.cursor().col);
     try vt.resize(4, 4);
@@ -3332,13 +3049,11 @@ test "image cursor insertion point survives reflow through blank cells" {
 
 test "scrolling sixel anchors before cursor advance without double scrolling" {
     const gpa = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try VtState.init(gpa, 4, 4, 8, &storage);
+    var vt = try VtState.init(gpa, 4, 4, 8);
     defer vt.deinit();
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
+    vt.setPixelSize(4, 4, 0, 0);
     vt.grid().cursor = .{ .row = 3, .col = 0 };
-    vt.feedSixel("\x1bPq#1;2;100;0;0#1~\x1b\\");
+    Dcs.dispatch(&vt, "\x1bPq#1;2;100;0;0#1~\x1b\\");
     try std.testing.expectEqual(@as(u64, 2), vt.grid().base);
     try std.testing.expectEqual(@as(u16, 3), vt.cursor().row);
     try std.testing.expectEqual(@as(u16, 0), vt.cursor().col);
@@ -3379,17 +3094,9 @@ test "large kitty images arrive through the ring, chunked or as one string" {
         }
         var ring = try Ring.CircBuffer.create(gpa, 64 * 1024);
         defer ring.destroy();
-        var vt = try VtState.init(gpa, 80, 24, 100, ring.storage);
+        var vt = try VtState.init(gpa, 80, 24, 100);
         defer vt.deinit();
-        var off: usize = 0;
-        while (off < stream.items.len) {
-            const free: usize = @intCast(ring.capacity - (ring.head - ring.tail));
-            const n = @min(free, stream.items.len - off);
-            Ring.append(&ring, stream.items[off..][0..n]);
-            off += n;
-            if (ring.capacity - (ring.head - ring.tail) < ring.capacity / 4) ring.drain(vt.sink(), true);
-        }
-        ring.drain(vt.sink(), false);
+        ring.feedAll(vt.sink(), stream.items);
         const img = vt.kitty.find(7) orelse return error.ImageDropped;
         try std.testing.expectEqual(@as(u32, w), img.width);
         try std.testing.expectEqual(@as(usize, 1), vt.kitty.placements.items.len);
@@ -3403,39 +3110,29 @@ test "large kitty images arrive through the ring, chunked or as one string" {
 }
 
 test "REP of plain ASCII matches printing it" {
-    var dummy: [1]u8 = .{0};
-    var a = try VtState.init(std.testing.allocator, 7, 3, 8, &dummy);
+    var a = try VtState.init(std.testing.allocator, 7, 3, 8);
     defer a.deinit();
-    var b = try VtState.init(std.testing.allocator, 7, 3, 8, &dummy);
+    var b = try VtState.init(std.testing.allocator, 7, 3, 8);
     defer b.deinit();
     a.printCodepoint('z');
     a.rep(12);
     for (0..13) |_| b.printCodepoint('z');
-    const da = try a.dumpAlloc(std.testing.allocator);
+    const da = try Dump.text(&a, std.testing.allocator);
     defer std.testing.allocator.free(da);
-    const db = try b.dumpAlloc(std.testing.allocator);
+    const db = try Dump.text(&b, std.testing.allocator);
     defer std.testing.allocator.free(db);
     try std.testing.expectEqualStrings(db, da);
     try std.testing.expectEqual(b.cursor(), a.cursor());
     try std.testing.expectEqual(b.grid().wrap_pending, a.grid().wrap_pending);
 }
 
-test "inline UTF-8 decode matches std" {
-    const cases = [_][]const u8{ "\xc3\xa9", "\xe6\x97\xa6", "\xf0\x9f\x98\x80", "\xc0\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xe6\x97\x41" };
-    for (cases) |c| {
-        const want: ?u21 = std.unicode.utf8Decode(c) catch null;
-        try std.testing.expectEqual(want, VtState.decodeUtf8(c));
-    }
-}
-
 test "bulk UTF-8 printing matches printCodepoint" {
     const gpa = std.testing.allocator;
     const sample = "旦海司有幼雞‘’“”😀😛 —–§¶ ÀÁÂ ū̀n̂o᷵H̨ a\u{301}\u{302}\u{303}x\xff\xc3\n\té最後";
-    var dummy: [1]u8 = .{0};
     for ([_]u16{ 5, 7, 13 }) |cols| for ([_]bool{ true, false }) |shaping| {
-        var a = try VtState.init(gpa, cols, 4, 8, &dummy);
+        var a = try VtState.init(gpa, cols, 4, 8);
         defer a.deinit();
-        var b = try VtState.init(gpa, cols, 4, 8, &dummy);
+        var b = try VtState.init(gpa, cols, 4, 8);
         defer b.deinit();
         a.flags.grapheme_shaping = shaping;
         b.flags.grapheme_shaping = shaping;
@@ -3445,7 +3142,7 @@ test "bulk UTF-8 printing matches printCodepoint" {
             while (k < sample.len) {
                 const c = sample[k];
                 if (c < 0x80) {
-                    if (c >= 0x21 and c <= 0x7E) b.printCodepoint(c) else C0.dispatch(&b, c);
+                    if (c >= 0x20 and c <= 0x7E) b.printCodepoint(c) else C0.dispatch(&b, c);
                     k += 1;
                     continue;
                 }
@@ -3460,9 +3157,9 @@ test "bulk UTF-8 printing matches printCodepoint" {
                 if (cp) |v| b.printCodepoint(v);
             }
         }
-        const da = try a.dumpCellsAlloc(gpa);
+        const da = try Dump.cells(&a, gpa);
         defer gpa.free(da);
-        const db = try b.dumpCellsAlloc(gpa);
+        const db = try Dump.cells(&b, gpa);
         defer gpa.free(db);
         try std.testing.expectEqualStrings(db, da);
         try std.testing.expectEqual(b.cursor(), a.cursor());
@@ -3514,7 +3211,6 @@ test "chunked UTF-8 printing matches printCodepoint on random text" {
         "\n", "\r", "\t", "\x08", "\x0e", "\x0f", "\x7f", "\xff", "\x80", "\xc3", "\xe6\x97", "\xed\xa0\x80", "\xe6\x41\x42",
         "0123456789012345678901234567890123456789",
     };
-    var dummy: [1]u8 = .{0};
     var text: [700]u8 = undefined;
     for (0..400) |_| {
         var len: usize = 0;
@@ -3526,9 +3222,9 @@ test "chunked UTF-8 printing matches printCodepoint on random text" {
             len += piece.len;
         }
         const cols: u16 = 2 + rnd.uintLessThan(u16, 30);
-        var a = try VtState.init(gpa, cols, 5, 12, &dummy);
+        var a = try VtState.init(gpa, cols, 5, 12);
         defer a.deinit();
-        var b = try VtState.init(gpa, cols, 5, 12, &dummy);
+        var b = try VtState.init(gpa, cols, 5, 12);
         defer b.deinit();
         const shaping = rnd.boolean();
         const wrap = rnd.uintLessThan(u8, 4) != 0;
@@ -3539,23 +3235,23 @@ test "chunked UTF-8 printing matches printCodepoint on random text" {
             vt.flags.grapheme_shaping = shaping;
             vt.flags.auto_wrap = wrap;
             vt.flags.insert_mode = insert;
-            if (g1_special) vt.g1 = .dec_special;
+            if (g1_special) vt.charsets.g[1] = .dec_special;
             applyCsi(vt, "\x1b[1;31m");
             vt.ghost = ghost;
         }
         a.feedText(text[0..len]);
         feedTextReference(&b, text[0..len]);
         if (!ghost) {
-            const da = try a.dumpCellsAlloc(gpa);
+            const da = try Dump.cells(&a, gpa);
             defer gpa.free(da);
-            const db = try b.dumpCellsAlloc(gpa);
+            const db = try Dump.cells(&b, gpa);
             defer gpa.free(db);
             try std.testing.expectEqualStrings(db, da);
         }
         try std.testing.expectEqual(b.cursor(), a.cursor());
         try std.testing.expectEqual(b.grid().wrap_pending, a.grid().wrap_pending);
         try std.testing.expectEqual(b.last_cp, a.last_cp);
-        try std.testing.expectEqual(b.gl, a.gl);
+        try std.testing.expectEqual(b.charsets, a.charsets);
     }
 }
 
@@ -3577,9 +3273,9 @@ test "a tiny style table compacts often and every cell keeps its style" {
         defer ring_b.destroy();
         ring_a.exact = true;
         ring_b.exact = true;
-        var a = try VtState.init(gpa, 13, 6, 30, ring_a.storage);
+        var a = try VtState.init(gpa, 13, 6, 30);
         defer a.deinit();
-        var b = try VtState.init(gpa, 13, 6, 30, ring_b.storage);
+        var b = try VtState.init(gpa, 13, 6, 30);
         defer b.deinit();
         a.styles.limit = 16;
         var gens: u32 = 0;
@@ -3591,8 +3287,8 @@ test "a tiny style table compacts often and every cell keeps its style" {
                 pieces[rand.uintLessThan(usize, pieces.len)];
             const gen = a.styles.gen;
             for ([_]*Ring.CircBuffer{ &ring_a, &ring_b }, [_]*VtState{ &a, &b }) |ring, vt| {
-                Ring.append(ring, piece);
-                ring.drain(vt.sink(), true);
+                ring.append(piece);
+                ring.drain(vt.sink(), .pressure);
             }
             if (a.styles.gen != gen) gens += 1;
             if (step % 211 == 210) {
@@ -3632,16 +3328,16 @@ test "row extents never change what the grid holds" {
         defer ring_b.destroy();
         ring_a.exact = true;
         ring_b.exact = true;
-        var a = try VtState.init(gpa, 13, 6, 20, ring_a.storage);
+        var a = try VtState.init(gpa, 13, 6, 20);
         defer a.deinit();
-        var b = try VtState.init(gpa, 13, 6, 20, ring_b.storage);
+        var b = try VtState.init(gpa, 13, 6, 20);
         defer b.deinit();
         for (&b.grids) |*g| g.lazy_clear = false;
         for (0..400) |step| {
             const piece = pieces[rand.uintLessThan(usize, pieces.len)];
             for ([_]*Ring.CircBuffer{ &ring_a, &ring_b }, [_]*VtState{ &a, &b }) |ring, vt| {
-                Ring.append(ring, piece);
-                ring.drain(vt.sink(), true);
+                ring.append(piece);
+                ring.drain(vt.sink(), .pressure);
             }
             if (step % 97 == 96) {
                 const cols: u16 = @intCast(8 + rand.uintLessThan(u16, 10));
@@ -3672,9 +3368,9 @@ test "pressure text pruning preserves the pen and screen of an exact parse" {
         var ring_b = try Ring.CircBuffer.create(gpa, 4096);
         defer ring_b.destroy();
         ring_b.exact = true;
-        var a = try VtState.init(gpa, 13, 4, 20, ring_a.storage);
+        var a = try VtState.init(gpa, 13, 4, 20);
         defer a.deinit();
-        var b = try VtState.init(gpa, 13, 4, 20, ring_b.storage);
+        var b = try VtState.init(gpa, 13, 4, 20);
         defer b.deinit();
         for (0..40) |step| {
             for ([_]*Ring.CircBuffer{ &ring_a, &ring_b }, [_]*VtState{ &a, &b }) |ring, vt| {
@@ -3682,25 +3378,23 @@ test "pressure text pruning preserves the pen and screen of an exact parse" {
                 const lr = local.random();
                 for (0..30) |_| {
                     const piece = pieces[lr.uintLessThan(usize, pieces.len)];
-                    Ring.append(ring, piece);
+                    ring.append(piece);
                 }
-                ring.drain(vt.sink(), true);
+                ring.drain(vt.sink(), .pressure);
             }
             for (0..2) |k| {
                 const ga = &a.grids[k];
                 const gb = &b.grids[k];
-                try std.testing.expectEqual(gb.attrs, ga.attrs);
-                try std.testing.expectEqual(gb.fg, ga.fg);
-                try std.testing.expectEqual(gb.bg, ga.bg);
+                try std.testing.expectEqual(gb.pen.attrs, ga.pen.attrs);
+                try std.testing.expectEqual(gb.pen.fg, ga.pen.fg);
+                try std.testing.expectEqual(gb.pen.bg, ga.pen.bg);
             }
-            try std.testing.expectEqual(b.ul_set, a.ul_set);
         }
     }
 }
 
 test "skipDeadLine ends where feeding the dead line would" {
     const gpa = std.testing.allocator;
-    var dummy: [1]u8 = .{0};
     const pool = [_][]const u8{ "a", "Z", " ", "~", "\x7f", "é", "旦", "😀", "\xc2", "\xe6\x97", "\xf0\x9f", "\x80", "\xff", "\xc2A", "\xe6A\x97", "\xcc\x81" };
     var prng = std.Random.DefaultPrng.init(11);
     const rand = prng.random();
@@ -3712,9 +3406,9 @@ test "skipDeadLine ends where feeding the dead line would" {
         for (0..n) |_| try line.appendSlice(gpa, pool[rand.uintLessThan(usize, pool.len)]);
         try line.append(gpa, '\r');
         for ([_]bool{ true, false }) |wrap| {
-            var a = try VtState.init(gpa, 9, 4, 8, &dummy);
+            var a = try VtState.init(gpa, 9, 4, 8);
             defer a.deinit();
-            var b = try VtState.init(gpa, 9, 4, 8, &dummy);
+            var b = try VtState.init(gpa, 9, 4, 8);
             defer b.deinit();
             for ([_]*VtState{ &a, &b }) |vt| {
                 vt.flags.auto_wrap = wrap;
@@ -3746,7 +3440,7 @@ const TestTerm = struct {
         t.ring = try Ring.CircBuffer.create(gpa, 4096);
         errdefer t.ring.destroy();
         t.ring.exact = true;
-        t.vt = try VtState.init(gpa, cols, rows, 20, t.ring.storage);
+        t.vt = try VtState.init(gpa, cols, rows, 20);
         return t;
     }
 
@@ -3757,13 +3451,7 @@ const TestTerm = struct {
     }
 
     fn feed(t: *TestTerm, bytes: []const u8) void {
-        var rest = bytes;
-        while (rest.len != 0) {
-            const n = @min(rest.len, 1024);
-            Ring.append(&t.ring, rest[0..n]);
-            t.ring.drain(t.vt.sink(), true);
-            rest = rest[n..];
-        }
+        t.ring.feedAll(t.vt.sink(), bytes);
     }
 
     /// The text of the cell at row/col (UTF-8; a spacer is "").
@@ -3957,7 +3645,7 @@ test "insert, delete, erase and reflow keep clusters in their cells" {
     try t.expectCell(1, 4, "e\u{301}");
     try t.expectCell(1, 7, "h");
     try t.vt.resize(3, 6);
-    const dump = try t.vt.dumpAlloc(std.testing.allocator);
+    const dump = try Dump.text(&t.vt, std.testing.allocator);
     defer std.testing.allocator.free(dump);
     try std.testing.expect(std.mem.indexOf(u8, dump, "abc\nde\u{301}f\ngh") != null);
     // Scrolled into history and back: same cell.
@@ -3974,9 +3662,8 @@ test "insert, delete, erase and reflow keep clusters in their cells" {
 }
 
 test "GraphemeBreakTest.txt clusters print as one cell each (mode 2027)" {
-    const Table = @import("type/grapheme_table.zig");
+    const Table = @import("unicode/grapheme_table.zig");
     const gpa = std.testing.allocator;
-    var dummy: [1]u8 = .{0};
     var checked: usize = 0;
     cases: for (Table.break_tests) |case| {
         // Controls are not printed, and a cluster that starts with a
@@ -3986,7 +3673,7 @@ test "GraphemeBreakTest.txt clusters print as one cell each (mode 2027)" {
             if (p.class == .control or p.class == .cr or p.class == .lf) continue :cases;
             if (v & 0x8000_0000 != 0 and p.width == 0) continue :cases;
         }
-        var vt = try VtState.init(gpa, 200, 1, 1, &dummy);
+        var vt = try VtState.init(gpa, 200, 1, 1);
         defer vt.deinit();
         vt.flags.grapheme_shaping = true;
         for (case) |v| vt.printCodepoint(@intCast(v & 0x1FFFFF));
@@ -4060,35 +3747,69 @@ test "a tiny cluster table compacts often and every cell keeps its cluster" {
     }
 }
 
-test "vt fixtures stay byte-identical" {
-    const gpa = std.testing.allocator;
-    const io = std.testing.io;
-    var dir = std.Io.Dir.cwd().openDir(io, "tests/vt", .{ .iterate = true }) catch return error.SkipZigTest;
-    defer dir.close(io);
-    var it = dir.iterate();
-    var n: usize = 0;
-    while (try it.next(io)) |entry| {
-        if (!std.mem.endsWith(u8, entry.name, ".in")) continue;
-        const raw = try dir.readFileAlloc(io, entry.name, gpa, .unlimited);
-        defer gpa.free(raw);
-        const nl = std.mem.indexOfScalar(u8, raw, '\n') orelse return error.InvalidFixture;
-        var dims = std.mem.tokenizeScalar(u8, raw[0..nl], ' ');
-        const cols = try std.fmt.parseInt(u16, dims.next().?, 10);
-        const rows = try std.fmt.parseInt(u16, dims.next().?, 10);
-        const t = try TestTerm.create(cols, rows);
-        defer t.destroy();
-        t.feed(raw[nl + 1 ..]);
-        const stem = entry.name[0 .. entry.name.len - 3];
-        for ([_][]const u8{ ".dump", ".cells" }) |ext| {
-            var name_buf: [128]u8 = undefined;
-            const name = try std.fmt.bufPrint(&name_buf, "{s}{s}", .{ stem, ext });
-            const want = try dir.readFileAlloc(io, name, gpa, .unlimited);
-            defer gpa.free(want);
-            const got = if (ext[1] == 'd') try t.vt.dumpAlloc(gpa) else try t.vt.dumpCellsAlloc(gpa);
-            defer gpa.free(got);
-            try std.testing.expectEqualStrings(std.mem.trimEnd(u8, want, "\n"), std.mem.trimEnd(u8, got, "\n"));
-        }
-        n += 1;
-    }
-    try std.testing.expect(n >= 5);
+test "XTPOPCOLORS restores the palette that theme changes remap from" {
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
+    defer vt.deinit();
+    var bufs: CsiParse.Bufs = undefined;
+    Csi.apply(Csi.parse("\x1b[#P", &bufs), &vt);
+    Osc.dispatch(&vt, "\x1b]4;1;rgb:12/34/56\x07");
+    Csi.apply(Csi.parse("\x1b[#Q", &bufs), &vt);
+    try std.testing.expectEqual(vt.colorIndex(1), vt.scheme.palette[1]);
+    // A red cell follows the theme's red after a theme change.
+    Csi.apply(Csi.parse("\x1b[31m", &bufs), &vt);
+    vt.printCodepoint('x');
+    var next = vt.scheme;
+    next.palette[1] = .{ .r = 200, .g = 10, .b = 10 };
+    vt.applyScheme(next);
+    try std.testing.expectEqual(next.palette[1], vt.styleOf(vt.cell(0, 0)).fg);
 }
+
+test "the theme report follows an OSC 11 background" {
+    var vt = try VtState.init(std.testing.allocator, 8, 2, 2);
+    defer vt.deinit();
+    Osc.dispatch(&vt, "\x1b]11;rgb:ff/ff/ff\x07");
+    vt.reportTheme();
+    try std.testing.expectEqualStrings("\x1b[?997;2n", vt.reply.items);
+}
+
+test "cursor follows padded wide glyph during reflow" {
+    const a = std.testing.allocator;
+    var vt = try VtState.init(a, 4, 4, 16);
+    defer vt.deinit();
+    vt.feedText("ab\u{754c}");
+    try vt.resize(3, 4);
+    vt.feedText("Z");
+    try std.testing.expectEqual(@as(u21, 0), vt.grid().cellAt(1, 1).codepoint);
+    try std.testing.expectEqual(@as(u21, 'Z'), vt.grid().cellAt(1, 2).codepoint);
+}
+
+test "reflow retains styled spaces" {
+    const a = std.testing.allocator;
+    var vt = try VtState.init(a, 4, 4, 16);
+    defer vt.deinit();
+    vt.grid().pen.bg = .{ .r = 200, .g = 0, .b = 0 };
+    vt.feedText(" ");
+    vt.grid().pen.bg = vt.scheme.bg;
+    try vt.resize(5, 4);
+    try std.testing.expectEqual(@as(u8, 200), vt.styleOf(vt.grid().cellAt(0, 0)).bg.r);
+}
+
+test "shrinking height keeps cursor content" {
+    const a = std.testing.allocator;
+    var vt = try VtState.init(a, 4, 4, 16);
+    defer vt.deinit();
+    vt.feedText("AAAABBBBCCCCDDDD");
+    try vt.resize(4, 2);
+    try std.testing.expectEqual(@as(u21, 'D'), vt.grid().cellAt(vt.cursor().row, 0).codepoint);
+    try std.testing.expect(vt.grid().wrap_pending);
+}
+
+test "kitty keyboard reports only the flags the encoder supports" {
+    var vt = try VtState.init(std.testing.allocator, 10, 2, 0);
+    defer vt.deinit();
+    applyCsi(&vt, "\x1b[>31u");
+    applyCsi(&vt, "\x1b[?u");
+    try std.testing.expectEqualStrings("\x1b[?9u", vt.reply.items);
+}
+
+const Dump = @import("vtdump.zig");

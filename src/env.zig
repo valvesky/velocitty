@@ -21,3 +21,10 @@ pub fn get(key: [:0]const u8) ?[]const u8 {
 }
 
 extern "kernel32" fn GetEnvironmentVariableW(name: [*:0]const u16, value: [*]u16, size: u32) callconv(.winapi) u32;
+
+/// `$xdg/rel`, else `$HOME/home_rel/rel` (XDG base directories), in `buf`.
+pub fn userPath(buf: []u8, xdg: [:0]const u8, home_rel: []const u8, rel: []const u8) ?[]u8 {
+    if (get(xdg)) |base| return std.fmt.bufPrint(buf, "{s}/{s}", .{ base, rel }) catch null;
+    const home = get("HOME") orelse return null;
+    return std.fmt.bufPrint(buf, "{s}/{s}/{s}", .{ home, home_rel, rel }) catch null;
+}

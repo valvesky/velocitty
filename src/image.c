@@ -18,14 +18,29 @@
 
 #define ZT_IMAGE_MAX_DIMENSION 4096
 
+enum zt_format { ZT_NONE, ZT_PNG, ZT_JPEG, ZT_GIF };
+
+static enum zt_format zt_image_format(const unsigned char *d, size_t n) {
+    if (n >= 8 && memcmp(d, "\x89PNG\r\n\x1a\n", 8) == 0) return ZT_PNG;
+    if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) return ZT_JPEG;
+    if (n >= 6 && (memcmp(d, "GIF87a", 6) == 0 || memcmp(d, "GIF89a", 6) == 0)) return ZT_GIF;
+    return ZT_NONE;
+}
+
+/* Whether `d` starts like a format the decoders take. */
+int zt_image_is_encoded(const unsigned char *d, size_t n) {
+    return zt_image_format(d, n) != ZT_NONE;
+}
+
 static wuffs_base__image_decoder *zt_image_decoder(const unsigned char *d, size_t n, int *gif) {
     *gif = 0;
     wuffs_base__image_decoder *dec = NULL;
-    if (n >= 8 && memcmp(d, "\x89PNG\r\n\x1a\n", 8) == 0) {
+    const enum zt_format format = zt_image_format(d, n);
+    if (format == ZT_PNG) {
         dec = wuffs_png__decoder__alloc_as__wuffs_base__image_decoder();
-    } else if (n >= 3 && d[0] == 0xFF && d[1] == 0xD8 && d[2] == 0xFF) {
+    } else if (format == ZT_JPEG) {
         dec = wuffs_jpeg__decoder__alloc_as__wuffs_base__image_decoder();
-    } else if (n >= 6 && (memcmp(d, "GIF87a", 6) == 0 || memcmp(d, "GIF89a", 6) == 0)) {
+    } else if (format == ZT_GIF) {
         dec = wuffs_gif__decoder__alloc_as__wuffs_base__image_decoder();
         *gif = 1;
         // Report the logical-screen background so uncovered canvas pixels
@@ -222,6 +237,8 @@ done:
     free(dec);
     return ok;
 }
+
+unsigned zt_image_max_dimension(void) { return ZT_IMAGE_MAX_DIMENSION; }
 
 // Decodes the first frame as non-premultiplied RGBA8. Returns 1 on success;
 // `*out` is malloc'd and released with zt_image_free.

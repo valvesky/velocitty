@@ -12,8 +12,8 @@ test "Wayland special keys and repeat follow caps:swapescape" {
 
 test "queued text and modified keys reach the platform wrapper once" {
     for (0..7) |scenario| {
-        var win: platform.Window = .{ .impl = .{} };
-        test_keyboard_setup(&win.impl.win, @intCast(scenario));
+        var win: platform.Window = .{};
+        test_keyboard_setup(&win.win, @intCast(scenario));
         var ev: platform.Event = undefined;
         if (scenario == 0) {
             try std.testing.expect(win.pollEvent(&ev));

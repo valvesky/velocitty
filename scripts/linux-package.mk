@@ -1,13 +1,12 @@
+# Installs every file staged under bin/ and share/ by scripts/package.py.
 PREFIX ?= /usr/local
 DESTDIR ?=
+FILES := $(shell find bin share -type f | sort)
 
 .PHONY: install uninstall
 
 install:
-	install -Dm755 bin/velocitty "$(DESTDIR)$(PREFIX)/bin/velocitty"
-	install -Dm644 share/applications/velocitty.desktop "$(DESTDIR)$(PREFIX)/share/applications/velocitty.desktop"
-	install -Dm644 share/icons/hicolor/512x512/apps/velocitty.png "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps/velocitty.png"
-	install -Dm644 share/man/man1/velocitty.1 "$(DESTDIR)$(PREFIX)/share/man/man1/velocitty.1"
+	for f in $(FILES); do case $$f in bin/*) m=755;; *) m=644;; esac; install -Dm$$m "$$f" "$(DESTDIR)$(PREFIX)/$$f" || exit 1; done
 
 uninstall:
-	rm -f "$(DESTDIR)$(PREFIX)/bin/velocitty" "$(DESTDIR)$(PREFIX)/share/applications/velocitty.desktop" "$(DESTDIR)$(PREFIX)/share/icons/hicolor/512x512/apps/velocitty.png" "$(DESTDIR)$(PREFIX)/share/man/man1/velocitty.1"
+	for f in $(FILES); do rm -f "$(DESTDIR)$(PREFIX)/$$f"; done

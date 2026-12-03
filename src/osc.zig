@@ -1,8 +1,11 @@
-//! OSC (ESC ]) — titles, colors, OSC 8 hyperlinks. Other OSCs are ignored.
+//! OSC (ESC ]): what the application asks of the window, the desktop and
+//! the palette. Unknown OSCs are ignored.
 
 const std = @import("std");
 const Debug = @import("debug.zig");
 const Vt = @import("vt.zig").VtState;
+const Host = @import("host.zig");
+const CtlString = @import("ctlstring.zig");
 const Color = @import("vt.zig").Color;
 
 pub fn dispatch(vt: *Vt, bytes: []const u8) void {
@@ -20,64 +23,29 @@ pub fn dispatch(vt: *Vt, bytes: []const u8) void {
     }
     if (!have) return;
     if (i < bytes.len and bytes[i] == ';') i += 1;
-    const payload = stripSt(bytes[i..]);
-    vt.debug_osc_id = id;
+    const payload = CtlString.payload(bytes, i);
+    if (Debug.live) vt.debug.last_osc = id;
 
     switch (id) {
-        0, 2 => vt.setTitle(payload),
-        1, 30 => {},
+        0, 2 => vt.host.setTitle(vt.allocator, payload),
         4 => osc4(vt, payload, bytes),
-        7 => osc7(vt, payload),
         8 => osc8(vt, payload),
         9 => osc9(vt, payload),
         99 => osc99(vt, payload),
         777 => osc777(vt, payload),
         556 => {
-            Debug.applyOsc(&vt.debug_overlay, payload);
+            Debug.applyOsc(&vt.debug.overlay, payload);
             vt.markDirtyAll();
         },
-        176 => osc176(vt, payload),
-        133 => {
-            if (payload.len > 0) vt.shell_mark = payload[0];
-        },
-        10 => oscColor(vt, payload, bytes, .fg, 10),
-        11 => oscColor(vt, payload, bytes, .bg, 11),
-        12 => oscColor(vt, payload, bytes, .cursor, 12),
-        17 => oscSel(vt, payload, bytes, .bg, 17),
-        19 => oscSel(vt, payload, bytes, .fg, 19),
+        176 => vt.host.setAppId(vt.allocator, payload),
+        10, 11, 12, 17, 19 => oscColor(vt, payload, bytes, @fromBackingInt(@intCast(id))),
         22 => osc22(vt, payload),
         52 => osc52(vt, payload),
         66 => osc66(vt, payload),
         104 => osc104(vt, payload),
-        110 => {
-            vt.setDefaultColor(true, vt.orig.fg);
-        },
-        111 => {
-            vt.setDefaultColor(false, vt.orig.bg);
-        },
-        112 => vt.scheme.cursor = vt.orig.cursor,
-        117 => {
-            vt.have_sel_bg = false;
-            vt.markDirtyAll();
-        },
-        119 => {
-            vt.have_sel_fg = false;
-            vt.markDirtyAll();
-        },
-        105 => {},
+        110, 111, 112, 117, 119 => setDynamic(vt, @fromBackingInt(@intCast(id - 100)), null),
         else => {},
     }
-}
-
-fn stripSt(s: []const u8) []const u8 {
-    if (s.len > 0 and s[s.len - 1] == 0x07) return s[0 .. s.len - 1];
-    if (s.len >= 2 and s[s.len - 2] == 0x1b and s[s.len - 1] == '\\') return s[0 .. s.len - 2];
-    return s;
-}
-
-fn terminator(bytes: []const u8) []const u8 {
-    if (bytes.len > 0 and bytes[bytes.len - 1] == 0x07) return "\x07";
-    return "\x1b\\";
 }
 
 fn osc8(vt: *Vt, payload: []const u8) void {
@@ -94,41 +62,19 @@ fn osc8(vt: *Vt, payload: []const u8) void {
     vt.link_id = if (uri.len > 0) vt.hyperlinks.intern(vt.allocator, uri, vt.styles, vt.link_id) else 0;
 }
 
-fn osc7(vt: *Vt, payload: []const u8) void {
-    var path = payload;
-    if (std.mem.startsWith(u8, path, "file://")) {
-        path = path["file://".len..];
-        if (std.mem.indexOfScalar(u8, path, '/')) |slash| path = path[slash..];
-    }
-    vt.cwd.clearRetainingCapacity();
-    vt.cwd.appendSlice(vt.allocator, path) catch {};
-}
-
-fn osc176(vt: *Vt, payload: []const u8) void {
-    vt.app_id.clearRetainingCapacity();
-    vt.app_id.appendSlice(vt.allocator, payload) catch {};
-    vt.app_id_dirty = true;
-}
-
 fn oscNotify(vt: *Vt, title: []const u8, body: []const u8) void {
-    Debug.log("notify title={s} body={s}", .{ title, body });
-    vt.notify_title.clearRetainingCapacity();
-    vt.notify_body.clearRetainingCapacity();
-    vt.notify_title.appendSlice(vt.allocator, title) catch {};
-    vt.notify_body.appendSlice(vt.allocator, body) catch {};
-    vt.notify_pending = true;
+    std.log.debug("notify title={s} body={s}", .{ title, body });
+    vt.host.notify(vt.allocator, title, body);
 }
 
 /// iTerm2 Growl: OSC 9 ; message. ConEmu/WT progress is OSC 9;4;... and cwd is OSC 9;9;path.
 fn osc9(vt: *Vt, payload: []const u8) void {
     if (payload.len >= 2 and payload[0] == '4' and payload[1] == ';') {
-        Debug.log("osc 9 progress {s}", .{payload});
+        std.log.debug("osc 9 progress {s}", .{payload});
         return;
     }
-    if (payload.len >= 2 and payload[0] == '9' and payload[1] == ';') {
-        osc7(vt, payload[2..]);
-        return;
-    }
+    // OSC 9;9: the working directory (ConEmu), not a message.
+    if (payload.len >= 2 and payload[0] == '9' and payload[1] == ';') return;
     if (payload.len == 0) return;
     oscNotify(vt, "", payload);
 }
@@ -177,26 +123,7 @@ fn osc777(vt: *Vt, payload: []const u8) void {
 }
 
 fn osc22(vt: *Vt, payload: []const u8) void {
-    const name = std.mem.trim(u8, payload, " \t");
-    vt.pointer = pointerId(name);
-    vt.pointer_dirty = true;
-}
-
-fn pointerId(name: []const u8) u8 {
-    if (name.len == 0) return 0;
-    if (eqlAny(name, &.{ "default", "arrow", "left_ptr" })) return 0;
-    if (eqlAny(name, &.{ "text", "xterm", "ibeam", "IBeam" })) return 1;
-    if (eqlAny(name, &.{ "pointer", "hand", "hand2", "pointing_hand" })) return 2;
-    if (eqlAny(name, &.{ "wait", "watch", "progress" })) return 3;
-    if (eqlAny(name, &.{ "crosshair", "cross" })) return 4;
-    if (eqlAny(name, &.{ "not-allowed", "pirate", "X_cursor" })) return 5;
-    if (eqlAny(name, &.{ "help", "question_arrow" })) return 6;
-    return 0;
-}
-
-fn eqlAny(name: []const u8, opts: []const []const u8) bool {
-    for (opts) |o| if (std.mem.eql(u8, name, o)) return true;
-    return false;
+    vt.host.setPointer(.named(std.mem.trim(u8, payload, " \t")));
 }
 
 fn osc52(vt: *Vt, payload: []const u8) void {
@@ -204,40 +131,14 @@ fn osc52(vt: *Vt, payload: []const u8) void {
     const which = payload[0..semi];
     const data = payload[semi + 1 ..];
     if (data.len == 1 and data[0] == '?') return; // query: ignored
-    var kind: u8 = 0;
-    if (which.len == 0 or std.mem.indexOfScalar(u8, which, 'c') != null) kind |= 1;
-    if (std.mem.indexOfScalar(u8, which, 'p') != null or std.mem.indexOfScalar(u8, which, 's') != null) kind |= 2;
-    if (kind == 0) kind = 1;
-    const dec = decodeB64(vt.allocator, data) orelse return;
-    vt.clip.clearRetainingCapacity();
-    vt.clip.appendSlice(vt.allocator, dec) catch {};
-    vt.allocator.free(dec);
-    vt.clip_kind = kind;
-}
-
-fn decodeB64(allocator: std.mem.Allocator, src: []const u8) ?[]u8 {
-    var n: usize = 0;
-    for (src) |ch| {
-        if (ch != ' ' and ch != '\n' and ch != '\r' and ch != '\t') n += 1;
-    }
-    if (n == 0) return null;
-    const clean = allocator.alloc(u8, n + 3) catch return null;
-    defer allocator.free(clean);
-    var i: usize = 0;
-    for (src) |ch| {
-        if (ch == ' ' or ch == '\n' or ch == '\r' or ch == '\t') continue;
-        clean[i] = ch;
-        i += 1;
-    }
-    while (i % 4 != 0) : (i += 1) clean[i] = '=';
-    const dec = std.base64.standard.Decoder;
-    const out_n = dec.calcSizeForSlice(clean[0..i]) catch return null;
-    const out = allocator.alloc(u8, out_n) catch return null;
-    dec.decode(out, clean[0..i]) catch {
-        allocator.free(out);
-        return null;
+    var into: Host.Clipboards = .{
+        .clipboard = which.len == 0 or std.mem.indexOfScalar(u8, which, 'c') != null,
+        .primary = std.mem.indexOfScalar(u8, which, 'p') != null or std.mem.indexOfScalar(u8, which, 's') != null,
     };
-    return out;
+    if (!into.any()) into.clipboard = true;
+    const dec = CtlString.decodeBase64(vt.allocator, data) orelse return;
+    defer vt.allocator.free(dec);
+    vt.host.setClipboard(vt.allocator, dec, into);
 }
 
 fn osc66(vt: *Vt, payload: []const u8) void {
@@ -252,33 +153,6 @@ fn osc66(vt: *Vt, payload: []const u8) void {
     }
 }
 
-fn oscSel(vt: *Vt, payload: []const u8, raw: []const u8, which: Which, id: u16) void {
-    if (payload.len == 1 and payload[0] == '?') {
-        const c = switch (which) {
-            .fg => if (vt.have_sel_fg) vt.sel_fg else vt.scheme.fg,
-            .bg => if (vt.have_sel_bg) vt.sel_bg else vt.scheme.bg,
-            .cursor => vt.scheme.cursor,
-        };
-        vt.respondFmt("\x1b]{d};rgb:{x:0>2}{x:0>2}/{x:0>2}{x:0>2}/{x:0>2}{x:0>2}{s}", .{
-            id, c.r, c.r, c.g, c.g, c.b, c.b, terminator(raw),
-        });
-        return;
-    }
-    const c = parseColorSpec(payload) orelse return;
-    switch (which) {
-        .fg => {
-            vt.sel_fg = c;
-            vt.have_sel_fg = true;
-        },
-        .bg => {
-            vt.sel_bg = c;
-            vt.have_sel_bg = true;
-        },
-        .cursor => {},
-    }
-    vt.markDirtyAll();
-}
-
 fn osc4(vt: *Vt, payload: []const u8, raw: []const u8) void {
     var rest = payload;
     while (rest.len > 0) {
@@ -289,14 +163,10 @@ fn osc4(vt: *Vt, payload: []const u8, raw: []const u8) void {
         const spec = rest[0..spec_end];
         if (idx > 255) break;
         if (spec.len == 1 and spec[0] == '?') {
-            const c = vt.table[idx];
-            vt.respondFmt("\x1b]4;{d};rgb:{x:0>2}{x:0>2}/{x:0>2}{x:0>2}/{x:0>2}{x:0>2}{s}", .{
-                idx, c.r, c.r, c.g, c.g, c.b, c.b, terminator(raw),
-            });
+            var prefix: [8]u8 = undefined;
+            replyColor(vt, std.fmt.bufPrint(&prefix, "4;{d}", .{idx}) catch unreachable, vt.table[idx], raw);
         } else if (parseColorSpec(spec)) |c| {
-            vt.table[idx] = c;
-            if (idx < 16) vt.scheme.palette[idx] = c;
-            vt.markDirtyAll();
+            vt.setIndexColor(@intCast(idx), c);
         }
         if (spec_end == rest.len) break;
         rest = rest[spec_end + 1 ..];
@@ -304,56 +174,52 @@ fn osc4(vt: *Vt, payload: []const u8, raw: []const u8) void {
 }
 
 fn osc104(vt: *Vt, payload: []const u8) void {
-    if (payload.len == 0) {
-        vt.scheme.palette = vt.orig.palette;
-        vt.initTable();
-        vt.markDirtyAll();
-        return;
-    }
+    if (payload.len == 0) return vt.resetPalette();
     var it = std.mem.splitScalar(u8, payload, ';');
     while (it.next()) |part| {
         if (part.len == 0) continue;
-        const idx = std.fmt.parseInt(u16, part, 10) catch continue;
-        if (idx > 255) continue;
-        const orig = makeOrigIndex(vt.orig, idx);
-        vt.table[idx] = orig;
-        if (idx < 16) vt.scheme.palette[idx] = orig;
+        const idx = std.fmt.parseInt(u8, part, 10) catch continue;
+        vt.resetIndexColor(idx);
     }
     vt.markDirtyAll();
 }
 
-fn makeOrigIndex(scheme: @import("vt.zig").Scheme, i: u16) Color {
-    if (i < 16) return scheme.palette[i];
-    if (i < 232) {
-        const x = i - 16;
-        const levels = [_]u8{ 0, 95, 135, 175, 215, 255 };
-        return .{ .r = levels[x / 36], .g = levels[(x % 36) / 6], .b = levels[x % 6] };
-    }
-    const v: u8 = 8 + 10 * @as(u8, @intCast(i - 232));
-    return .{ .r = v, .g = v, .b = v };
-}
+/// A dynamic color OSC sets or queries: 10 fg, 11 bg, 12 cursor, 17
+/// selection bg, 19 selection fg.
+const Dynamic = enum(u16) { fg = 10, bg = 11, cursor = 12, sel_bg = 17, sel_fg = 19 };
 
-const Which = enum { fg, bg, cursor };
-
-fn oscColor(vt: *Vt, payload: []const u8, raw: []const u8, which: Which, id: u16) void {
+fn oscColor(vt: *Vt, payload: []const u8, raw: []const u8, which: Dynamic) void {
     if (payload.len == 1 and payload[0] == '?') {
         const c = switch (which) {
             .fg => vt.scheme.fg,
             .bg => vt.scheme.bg,
             .cursor => vt.scheme.cursor,
+            .sel_fg => vt.sel_fg orelse vt.scheme.fg,
+            .sel_bg => vt.sel_bg orelse vt.scheme.bg,
         };
-        vt.respondFmt("\x1b]{d};rgb:{x:0>2}{x:0>2}/{x:0>2}{x:0>2}/{x:0>2}{x:0>2}{s}", .{
-            id, c.r, c.r, c.g, c.g, c.b, c.b, terminator(raw),
-        });
-        return;
+        var prefix: [8]u8 = undefined;
+        return replyColor(vt, std.fmt.bufPrint(&prefix, "{d}", .{@backingInt(which)}) catch unreachable, c, raw);
     }
-    const c = parseColorSpec(payload) orelse return;
+    setDynamic(vt, which, parseColorSpec(payload) orelse return);
+}
+
+/// Set a dynamic color, or reset it (OSC 110+) when `color` is null.
+fn setDynamic(vt: *Vt, which: Dynamic, color: ?Color) void {
     switch (which) {
-        .fg => vt.setDefaultColor(true, c),
-        .bg => vt.setDefaultColor(false, c),
-        .cursor => vt.scheme.cursor = c,
+        .fg => vt.setDefaultColor(true, color orelse vt.orig.fg),
+        .bg => vt.setDefaultColor(false, color orelse vt.orig.bg),
+        .cursor => vt.scheme.cursor = color orelse vt.orig.cursor,
+        .sel_fg => vt.sel_fg = color,
+        .sel_bg => vt.sel_bg = color,
     }
     vt.markDirtyAll();
+}
+
+/// OSC `prefix` ; rgb:rrrr/gggg/bbbb, terminated like the query.
+fn replyColor(vt: *Vt, prefix: []const u8, c: Color, raw: []const u8) void {
+    vt.respondFmt("\x1b]{s};rgb:{x:0>2}{x:0>2}/{x:0>2}{x:0>2}/{x:0>2}{x:0>2}{s}", .{
+        prefix, c.r, c.r, c.g, c.g, c.b, c.b, CtlString.terminator(raw),
+    });
 }
 
 fn parseColorSpec(s: []const u8) ?Color {
@@ -423,12 +289,7 @@ fn hexComp(s: []const u8) ?u8 {
 }
 
 fn hexNibble(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
+    return std.fmt.charToDigit(c, 16) catch null;
 }
 
 fn hexByte(s: []const u8) ?u8 {

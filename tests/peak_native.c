@@ -3,6 +3,8 @@
 #define PEAK_NO_GAMEPAD
 #endif
 #include "../vendor/godstack/Peak/peak.c"
+/* Checks call the code under test inside assert(): keep them in every build mode. */
+#undef NDEBUG
 #include <assert.h>
 
 #if defined(PEAK_LINUX) || defined(PEAK_MACOS)

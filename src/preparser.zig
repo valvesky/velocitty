@@ -23,16 +23,13 @@ pub const Run = struct {
     pub const Flags = packed struct(u16) {
         /// Bytes live in the stream buffer instead of the ring.
         stream: bool = false,
-        /// Dead text or LF: the cursor moves as if it printed, no cell is
-        /// written and an LF at the bottom does not scroll.
-        ghost: bool = false,
-        // Shared scanner/VT bookkeeping for consumption-time visibility checks.
+        _: u1 = 0,
         screen: u1 = 0,
         /// LF inside a full-screen scroll region.
         scrolls: bool = false,
         /// Moves the cursor up or to an absolute position.
         moves: bool = false,
-        _: u1 = 0,
+        __: u1 = 0,
         /// A screen switch or cursor restore: the LF count restarts on
         /// both screens.
         resets: bool = false,
@@ -45,38 +42,26 @@ pub const Run = struct {
     pub const max_plain: u9 = std.math.maxInt(u9);
 
     kind: Kind,
-    role: Role = .text,
+    role: Role = .other,
     flags: Flags = .{},
     off: u32,
     len: u32,
 };
 
 pub const Role = enum(u8) {
-    /// Text: paints or moves within a line.
-    text,
+    /// Applied in order like everything else, but no effect on what the
+    /// scrolling proof can cut.
+    other,
     /// LF/VT/FF/IND/NEL: counts toward scrolling content off.
     lf,
     /// Upward or absolute cursor motion: earlier lines may be revisited.
     motion,
-    /// Paints or moves without revisiting earlier lines.
-    content,
-    /// Terminal state (modes, title, colors, scroll region).
-    state,
-    /// Anything else.
-    ordered,
-    /// SGR: always applied; never counted toward text-run pruning.
-    sgr,
-    /// Always parsed: the application waits for the reply.
-    query,
     /// Clears its whole screen (ED 2, ED 0 from home).
     barrier,
     /// Clears the alt screen (1049 entered from the primary screen).
     barrier_alt,
     /// Clears both screens (RIS).
     barrier_all,
-    /// Sixel or kitty graphics: always fed (a dead placement still moves
-    /// the cursor, replaces ids and is freed with its line).
-    image,
 };
 
 /// Terminal state the drain needs to decide what is visible.
@@ -134,7 +119,8 @@ pub const Preparser = struct {
     csi_subs: std.ArrayListUnmanaged(u32) = .empty,
     csi_ok: bool = true,
     csi_spare: Csi.Bufs = .{},
-    exact: bool = false,
+    /// May prove runs obsolete (pressure drains); off, every run is fed.
+    prune: bool = false,
     rows: u16 = 0,
     visibility_ready: bool = false,
     test_overwrite_proofs: if (@import("builtin").is_test) usize else void = if (@import("builtin").is_test) 0 else {},
@@ -162,8 +148,8 @@ pub const Preparser = struct {
 
     /// Frame input and cache its initial view. Obsolescence is evaluated only
     /// when a consumer asks about a span; framing never skips or drops it.
-    pub fn prepare(self: *Preparser, slice: []const u8, start: u32, view: View, exact: bool, initial: ?Initial) Result {
-        self.exact = exact;
+    pub fn prepare(self: *Preparser, slice: []const u8, start: u32, view: View, prune: bool, initial: ?Initial) Result {
+        self.prune = prune;
         self.rows = view.rows;
         self.visibility_ready = false;
         self.cut = .{ 0, 0 };
@@ -174,19 +160,37 @@ pub const Preparser = struct {
     /// points to the CR before the retained replacement. The VT guards modes.
     pub const Overwrite = struct { bytes: []const u8, cut: *usize, col: u16, cols: u16 };
 
+    /// Shortest update (printable ASCII before a CR) an overwrite proof
+    /// accepts; a text run shorter than two of them cannot prove anything.
+    pub const min_update = 64;
+    pub const min_overwrite_run = 2 * min_update + 1;
+
     /// One consumption-time predicate. A null query uses the lazy, cached
     /// whole-span proof; an overwrite query proves only its returned prefix.
+    /// A root module declaring `obsolescence_profiler` (the profiling
+    /// benchmark) sees every call: its `sample(parser, index, overwrite)`
+    /// answers through `prove`.
     pub inline fn isSpanObsolete(self: *Preparser, index: usize, overwrite: ?Overwrite) bool {
-        if (overwrite) |o| {
-            if (comptime @hasDecl(@import("root"), "obsolescencePrefixSample")) return @import("root").obsolescencePrefixSample(self, index, o);
-            return self.isOverwriteObsoleteImpl(index, o);
-        }
-        if (comptime @hasDecl(@import("root"), "obsolescenceSpanSample")) return @import("root").obsolescenceSpanSample(self, index);
+        const root = @import("root");
+        if (comptime @hasDecl(root, "obsolescence_profiler")) return root.obsolescence_profiler.sample(self, index, overwrite);
+        return self.prove(index, overwrite);
+    }
+
+    pub inline fn prove(self: *Preparser, index: usize, overwrite: ?Overwrite) bool {
+        if (overwrite) |o| return self.isOverwriteObsoleteImpl(index, o);
         return self.isSpanObsoleteImpl(index);
     }
 
-    pub fn isOverwriteObsoleteImpl(self: *Preparser, index: usize, o: Overwrite) bool {
-        if (self.exact or self.runs.items[index].kind != .text or o.col != 0) return false;
+    /// Whether the whole-span proof for `index` would build the batch's
+    /// visibility cutoff first (its one non-constant step).
+    pub fn proofIsCold(self: *const Preparser, index: usize) bool {
+        const run = self.runs.items[index];
+        return self.prune and !self.blind and !self.visibility_ready and
+            (run.kind == .text or run.role == .lf);
+    }
+
+    fn isOverwriteObsoleteImpl(self: *Preparser, index: usize, o: Overwrite) bool {
+        if (!self.prune or self.runs.items[index].kind != .text or o.col != 0) return false;
         // Each update must cover the previous one, fit without wrapping,
         // and contain only printable ASCII. A final CR is retained until
         // the next update is present in this same bounded run.
@@ -196,7 +200,7 @@ pub const Preparser = struct {
         while (pos < o.bytes.len) {
             const n: usize = SIMD.skipOutRange(o.bytes[pos..], 0x20, 0x7e);
             const available = @as(usize, o.cols) -| (if (pos == 0) o.col else 0);
-            if (n < 64 or n >= available or n < previous) break;
+            if (n < min_update or n >= available or n < previous) break;
             if (pos != 0) cut = pos - 1;
             previous = n;
             pos += n;
@@ -209,11 +213,10 @@ pub const Preparser = struct {
         return true;
     }
 
-    pub inline fn isSpanObsoleteImpl(self: *Preparser, index: usize) bool {
+    inline fn isSpanObsoleteImpl(self: *Preparser, index: usize) bool {
         const span = self.runs.items[index];
         if (span.kind != .text and span.role != .lf) return false;
-        if (self.exact) return false;
-        if (span.flags.ghost) return true;
+        if (!self.prune) return false;
         if (self.blind) return false;
         if (!self.visibility_ready) self.prepareVisibility();
         return index < self.cut[span.flags.screen];
@@ -282,7 +285,7 @@ pub const Preparser = struct {
             .full = view.full_region,
             .origin_off = !view.origin,
             .rwrap = view.reverse_wrap,
-            .track_visibility = !self.exact,
+            .track_visibility = self.prune,
         };
         const to_read: u32 = @intCast(slice.len);
         var i: u32 = 0;
@@ -322,7 +325,7 @@ pub const Preparser = struct {
                 const lf = c >= 0x0A and c <= 0x0C;
                 st.push(.{
                     .kind = .c0,
-                    .role = if (lf) .lf else if (c == 0x08) .motion else .ordered,
+                    .role = if (lf) .lf else if (c == 0x08) .motion else .other,
                     .flags = .{ .scrolls = lf and st.full[st.screen] },
                     .off = start + i,
                     .len = 1,
@@ -480,22 +483,16 @@ const Scan = struct {
 
     /// Classify only when this batch requested visibility analysis.
     fn classify(self: *Scan, base: Run, bytes: []const u8) void {
+        assert(base.kind != .csi);
         var run = base;
-        run.role = .ordered;
+        run.role = .other;
         run.flags.screen = self.screen;
-        if (self.track_visibility) {
-            switch (run.kind) {
-                .csi => unreachable,
-                .esc => self.esc(&run, bytes),
-                .osc => osc(&run, bytes),
-                else => str(&run, bytes),
-            }
-        }
+        if (self.track_visibility and run.kind == .esc) self.esc(&run, bytes);
         self.pushAt(run);
     }
 
     inline fn csiRun(self: *Scan, off: u32, len: u32, seq: Csi.Seq) void {
-        var run: Run = .{ .kind = .csi, .role = .ordered, .off = off, .len = len };
+        var run: Run = .{ .kind = .csi, .off = off, .len = len };
         run.flags.screen = self.screen;
         const home = if (self.track_visibility) self.csi(&run, seq) else false;
         self.pushAt(run);
@@ -505,14 +502,13 @@ const Scan = struct {
     /// Returns whether this is CUP to home. Classifies from the one parse
     /// the VT also applies (`Csi.scan` in `scan`), switching on the same packed
     /// privates and final as `csi.zig`'s `apply`, so the role always
-    /// matches what the VT will do (a sequence it rejects is `ordered`).
+    /// matches what the VT will do (a sequence it rejects is `other`).
     inline fn csi(self: *Scan, ev: *Run, q: Csi.Seq) bool {
-        ev.role = .ordered;
+        ev.role = .other;
         if (q.final == 0) return false;
         const p0 = q.value(0);
         switch (q.private) {
             0 => switch (q.final) {
-                'm' => ev.role = .sgr,
                 'H', 'f' => {
                     // Absolute: nothing earlier affects the cursor.
                     ev.role = .motion;
@@ -520,44 +516,27 @@ const Scan = struct {
                     return p0 <= 1 and q.value(1) <= 1;
                 },
                 'A', 'F', 'd', 'L', 'M', 'S', 'T' => ev.role = .motion,
-                'B', 'C', 'D', 'E', 'G', '`', 'a', 'e', 'K', 'X', 'P', '@', 'b', 'I', 'Z' => ev.role = .content,
-                'J' => ev.role = if (p0 == 2 or (p0 == 0 and self.home and self.origin_off)) .barrier else .content,
-                'r' => {
-                    ev.role = .state;
-                    // As `VtState.decstbm`: an invalid region is ignored
-                    // (the cursor does not move either).
-                    const top: u32 = if (sat16(p0) == 0) 1 else sat16(p0);
-                    const bot: u32 = if (sat16(q.value(1)) == 0) self.rows else sat16(q.value(1));
-                    if (top <= bot and bot <= self.rows) {
-                        ev.flags.moves = true;
-                        self.full[self.screen] = top == 1 and bot == self.rows;
-                    }
+                'J' => if (p0 == 2 or (p0 == 0 and self.home and self.origin_off)) {
+                    ev.role = .barrier;
+                },
+                // An invalid region is ignored (the cursor does not move either).
+                'r' => if (Csi.Region.of(Csi.sat16(p0), Csi.sat16(q.value(1)), self.rows)) |region| {
+                    ev.flags.moves = true;
+                    self.full[self.screen] = region.full(self.rows);
                 },
                 'u' => {
                     ev.flags.moves = true;
                     self.origin_off = false;
                 },
-                'h', 'l' => if (q.params.len <= 1) {
-                    ev.role = .state;
-                },
-                'c', 'n', 'x' => ev.role = .query,
-                't' => switch (p0) {
-                    14, 15, 16, 18, 19, 20, 21 => ev.role = .query,
-                    8 => ev.flags.moves = true,
-                    else => {},
+                't' => if (p0 == 8) {
+                    ev.flags.moves = true;
                 },
                 else => {},
             },
-            ' ' => if (q.final == 'q') {
-                ev.role = .state;
-            },
-            '$' => ev.role = switch (q.final) {
-                'p' => .query,
-                // DECCRA can copy old cells below the scrolling frontier.
-                // Restart the LF proof just as for vertical cursor motion.
-                'v' => .motion,
-                'x', 'z', 'r', 't', '{' => .content,
-                else => .ordered,
+            // DECCRA can copy old cells below the scrolling frontier.
+            // Restart the LF proof just as for vertical cursor motion.
+            '$' => if (q.final == 'v') {
+                ev.role = .motion;
             },
             '!' => {
                 ev.flags.moves = true;
@@ -568,26 +547,12 @@ const Scan = struct {
                     self.full[self.screen] = true;
                 }
             },
-            // `?` with `$`: DECRQM.
-            0x243F => if (q.final == 'p') {
-                ev.role = .query;
-            },
             '?' => switch (q.final) {
                 'h', 'l' => self.decset(ev, q),
-                'n', 'u', 'S', 'm' => ev.role = .query,
-                'J', 'K' => ev.role = .content,
                 // XTRESTORE can switch screens, home the cursor or change
                 // DECOM: this drain makes no cut.
                 'r' => self.parser.blind = true,
                 else => {},
-            },
-            '>' => switch (q.final) {
-                'c', 'q' => ev.role = .query,
-                'm' => ev.role = .state,
-                else => {},
-            },
-            '=' => if (q.final == 'c') {
-                ev.role = .query;
             },
             else => {},
         }
@@ -628,12 +593,8 @@ const Scan = struct {
             45 => self.rwrap = set,
             else => {},
         };
-        if (switched) {
-            ev.role = if (clears) .barrier_alt else .ordered;
-            self.screen = screen;
-        } else {
-            ev.role = .state;
-        }
+        if (clears) ev.role = .barrier_alt;
+        if (switched) self.screen = screen;
     }
 
     fn esc(self: *Scan, ev: *Run, bytes: []const u8) void {
@@ -641,11 +602,9 @@ const Scan = struct {
         if (bytes.len == 2) {
             switch (final) {
                 '8' => {
-                    ev.role = .ordered;
                     ev.flags.moves = true;
                     self.origin_off = false;
                 },
-                '7' => ev.role = .ordered,
                 'D', 'E' => {
                     ev.role = .lf;
                     ev.flags.scrolls = self.full[self.screen];
@@ -658,93 +617,14 @@ const Scan = struct {
                     self.origin_off = true;
                     self.rwrap = true;
                 },
-                '=', '>' => {
-                    ev.role = .state;
-                },
-                'N', 'O', '\\' => ev.role = .content,
-                else => ev.role = .ordered,
+                else => {},
             }
-            return;
-        }
-        ev.role = switch (bytes[1]) {
-            '(', ')', '*', '+' => .state,
-            '#' => if (final == '8') blk: {
-                // DECALN homes the cursor.
-                ev.flags.moves = true;
-                break :blk .content;
-            } else .ordered,
-            else => .ordered,
-        };
-    }
-
-    fn osc(ev: *Run, bytes: []const u8) void {
-        ev.role = .ordered;
-        const body = stringBody(bytes, 2);
-        var i: usize = 0;
-        var num: u32 = 0;
-        while (i < body.len and body[i] >= '0' and body[i] <= '9') : (i += 1) num = num *% 10 +% (body[i] - '0');
-        if (i == 0) return;
-        const arg = if (i < body.len and body[i] == ';') body[i + 1 ..] else body[i..];
-        switch (num) {
-            0, 1, 2 => ev.role = .state,
-            4 => ev.role = if (std.mem.endsWith(u8, arg, ";?")) .query else .state,
-            7, 10, 11, 12, 17, 19, 22, 176 => ev.role = if (std.mem.eql(u8, arg, "?")) .query else .state,
-            52 => if (std.mem.endsWith(u8, arg, ";?")) {
-                ev.role = .query;
-            },
-            133 => ev.role = .content,
-            else => {},
-        }
-    }
-
-    /// DCS, APC, PM, SOS.
-    fn str(ev: *Run, bytes: []const u8) void {
-        ev.role = .ordered;
-        if (bytes.len < 2) return;
-        switch (bytes[1]) {
-            '_' => if (bytes.len > 2 and bytes[2] == 'G') {
-                ev.role = .image;
-            } else {
-                ev.role = .content;
-            },
-            '^', 'X' => ev.role = .content,
-            'P' => {
-                const body = stringBody(bytes, 2);
-                var i: usize = 0;
-                if (i < body.len and body[i] >= '<' and body[i] <= '?') {
-                    // DCS = 1 s / = 2 s: synchronized update.
-                    if (std.mem.startsWith(u8, body, "=1s") or std.mem.startsWith(u8, body, "=2s")) {
-                        ev.role = .state;
-                    }
-                    return;
-                }
-                while (i < body.len and ((body[i] >= '0' and body[i] <= '9') or body[i] == ';' or body[i] == ':')) i += 1;
-                if (i >= body.len) return;
-                if (body[i] == 'q') {
-                    ev.role = .image;
-                } else if (i + 1 < body.len and body[i + 1] == 'q' and (body[i] == '$' or body[i] == '+')) {
-                    ev.role = .query;
-                }
-            },
-            else => {},
+        } else if (bytes[1] == '#' and final == '8') {
+            // DECALN homes the cursor.
+            ev.flags.moves = true;
         }
     }
 };
-
-fn sat16(v: u32) u32 {
-    return @min(v, 65535);
-}
-
-/// String body without the introducer and terminator.
-fn stringBody(bytes: []const u8, intro: usize) []const u8 {
-    var end = bytes.len;
-    if (end > intro and bytes[end - 1] == 0x07) {
-        end -= 1;
-    } else if (end >= intro + 2 and bytes[end - 2] == 0x1b and bytes[end - 1] == '\\') {
-        end -= 2;
-    }
-    return if (end > intro) bytes[intro..end] else &.{};
-}
 
 const Extent = struct {
     len: u32,
@@ -796,8 +676,7 @@ fn utf8Tail(bytes: []const u8) u32 {
         const b = bytes[n - back];
         if (b & 0xC0 == 0x80) continue;
         if (b < 0xC0) return 0;
-        const need = std.unicode.utf8ByteSequenceLength(b) catch return 0;
-        return if (back < need) @intCast(back) else 0;
+        return if (back < SIMD.utf8SeqLen(b)) @intCast(back) else 0;
     }
     return 0;
 }
@@ -806,14 +685,13 @@ test "isSpanObsolete is lazy cached and never prunes SGR" {
     var parser = try Preparser.init(std.testing.allocator);
     defer parser.deinit();
     const bytes = "a-long-ASCII-run\x1b[31mb\x1b[32mc\x1b[33md\x1b[34me\x1b[35mf\x1b[36mg\x1b[37mh\x1b[0mi\x1b[2JX";
-    _ = parser.prepare(bytes, 0, .{ .rows = 4, .alt = false }, false, null);
+    _ = parser.prepare(bytes, 0, .{ .rows = 4, .alt = false }, true, null);
     try std.testing.expect(!parser.visibility_ready);
     try std.testing.expect(!parser.isSpanObsolete(1, null)); // SGR needs no visibility proof.
     try std.testing.expect(!parser.visibility_ready);
     try std.testing.expectEqual(@as(usize, 9), parser.csis.items.len);
     var text: usize = 0;
     for (parser.runs.items, 0..) |run, i| {
-        try std.testing.expect(!run.flags.ghost); // Framing did not consume or mark text.
         if (run.kind == .text) {
             try std.testing.expectEqual(text < 9, parser.isSpanObsolete(i, null));
             text += 1;
@@ -828,18 +706,17 @@ test "isSpanObsolete is lazy cached and never prunes SGR" {
     try std.testing.expectEqual(@as(u8, 'J'), parser.csiAt(8).final);
 }
 
-test "exact mode bypasses obsolescence and a new batch resets its cache" {
+test "without pruning nothing is obsolete, and a new batch resets its cache" {
     var parser = try Preparser.init(std.testing.allocator);
     defer parser.deinit();
     const view: View = .{ .rows = 4, .alt = false };
-    _ = parser.prepare("old\x1b[2Jnew", 0, view, true, null);
-    parser.runs.items[0].flags.ghost = true; // Exact mode must override old tags too.
+    _ = parser.prepare("old\x1b[2Jnew", 0, view, false, null);
     for (parser.runs.items, 0..) |_, i| try std.testing.expect(!parser.isSpanObsolete(i, null));
     try std.testing.expect(!parser.visibility_ready);
-    _ = parser.prepare("old\x1b[2Jnew", 0, view, false, null);
+    _ = parser.prepare("old\x1b[2Jnew", 0, view, true, null);
     try std.testing.expect(parser.isSpanObsolete(0, null));
     try std.testing.expect(parser.visibility_ready);
-    _ = parser.prepare("fresh", 0, view, false, null);
+    _ = parser.prepare("fresh", 0, view, true, null);
     try std.testing.expect(!parser.visibility_ready);
     try std.testing.expectEqualSlices(u32, &.{ 0, 0 }, &parser.cut);
     try std.testing.expect(!parser.isSpanObsolete(0, null));
@@ -848,7 +725,7 @@ test "exact mode bypasses obsolescence and a new batch resets its cache" {
 test "size and SGR pressure never prove visible text obsolete" {
     var parser = try Preparser.init(std.testing.allocator);
     defer parser.deinit();
-    _ = parser.prepare("A\x1b[31mB\x1b[32mC", 0, .{ .rows = 4, .alt = false }, false, null);
+    _ = parser.prepare("A\x1b[31mB\x1b[32mC", 0, .{ .rows = 4, .alt = false }, true, null);
     for (parser.runs.items, 0..) |_, i| try std.testing.expect(!parser.isSpanObsolete(i, null));
 }
 
@@ -856,10 +733,10 @@ test "rectangle copies restart the scrolling visibility proof" {
     var parser = try Preparser.init(std.testing.allocator);
     defer parser.deinit();
     const bytes = "A\n\x1b[1;1;1;1;1;2;1;1$v\n\x1b[1;1;1;1;1;2;1;1$v\n";
-    _ = parser.prepare(bytes, 0, .{ .rows = 2, .alt = false }, false, null);
+    _ = parser.prepare(bytes, 0, .{ .rows = 2, .alt = false }, true, null);
     for (parser.runs.items, 0..) |_, i| try std.testing.expect(!parser.isSpanObsolete(i, null));
     // A later complete clear still proves all earlier cells dead.
-    _ = parser.prepare(bytes ++ "\x1b[2J", 0, .{ .rows = 2, .alt = false }, false, null);
+    _ = parser.prepare(bytes ++ "\x1b[2J", 0, .{ .rows = 2, .alt = false }, true, null);
     try std.testing.expect(parser.isSpanObsolete(0, null));
 }
 
@@ -867,15 +744,15 @@ test "obsolete spans distinguish screens and keep XTRESTORE conservative" {
     var parser = try Preparser.init(std.testing.allocator);
     defer parser.deinit();
     const view: View = .{ .rows = 4, .alt = false };
-    _ = parser.prepare("A\x1b[?1049hB", 0, view, false, null);
+    _ = parser.prepare("A\x1b[?1049hB", 0, view, true, null);
     try std.testing.expect(!parser.isSpanObsolete(0, null));
     try std.testing.expectEqual(@as(u32, 0), parser.cut[0]);
     try std.testing.expectEqual(@as(u32, 1), parser.cut[1]);
-    _ = parser.prepare("A\x1b[?1049hB\x1bcC", 0, view, false, null);
+    _ = parser.prepare("A\x1b[?1049hB\x1bcC", 0, view, true, null);
     try std.testing.expect(parser.isSpanObsolete(0, null));
     try std.testing.expect(parser.isSpanObsolete(2, null));
     try std.testing.expect(!parser.isSpanObsolete(4, null));
-    _ = parser.prepare("A\x1b[2JB\x1b[?1r", 0, view, false, null);
+    _ = parser.prepare("A\x1b[2JB\x1b[?1r", 0, view, true, null);
     try std.testing.expect(parser.blind);
     try std.testing.expect(!parser.isSpanObsolete(0, null));
     try std.testing.expectEqualSlices(u32, &.{ 0, 0 }, &parser.cut);
@@ -884,7 +761,7 @@ test "obsolete spans distinguish screens and keep XTRESTORE conservative" {
 test "framing preserves source offsets and incomplete tails" {
     var parser = try Preparser.init(std.testing.allocator);
     defer parser.deinit();
-    const result = parser.prepare("abc\x1b[31mX\xc3", 100, .{ .rows = 4, .alt = false }, true, null);
+    const result = parser.prepare("abc\x1b[31mX\xc3", 100, .{ .rows = 4, .alt = false }, false, null);
     try std.testing.expectEqual(@as(u32, 1), result.held);
     try std.testing.expect(result.stream == null);
     try std.testing.expectEqual(@as(usize, 3), parser.runs.items.len);
@@ -903,7 +780,7 @@ test "unterminated strings request owner stream storage" {
     var parser = try Preparser.init(std.testing.allocator);
     defer parser.deinit();
     const bytes = "text\x1b]0;unfinished";
-    const result = parser.prepare(bytes, 50, .{ .rows = 4, .alt = false }, false, null);
+    const result = parser.prepare(bytes, 50, .{ .rows = 4, .alt = false }, true, null);
     try std.testing.expectEqual(@as(u32, 0), result.held);
     try std.testing.expectEqual(Run.Kind.osc, result.stream.?.kind);
     try std.testing.expectEqual(@as(u32, 54), result.stream.?.off);
@@ -915,7 +792,7 @@ test "completed stream precedes ring spans without taking ownership" {
     var parser = try Preparser.init(std.testing.allocator);
     defer parser.deinit();
     const bytes = "\x1b_Ga=q,i=1;AAAA\x1b\\";
-    _ = parser.prepare("\x1b[32mX", 20, .{ .rows = 4, .alt = false }, true, .{
+    _ = parser.prepare("\x1b[32mX", 20, .{ .rows = 4, .alt = false }, false, .{
         .run = .{ .kind = .str, .flags = .{ .stream = true }, .off = 9, .len = bytes.len },
         .bytes = bytes,
     });
@@ -930,7 +807,7 @@ test "CSI cache allocation failure still frames all spans" {
     var parser = try Preparser.init(failing.allocator());
     defer parser.deinit();
     failing.fail_index = failing.alloc_index;
-    _ = parser.prepare("\x1b[2JX", 0, .{ .rows = 4, .alt = false }, false, null);
+    _ = parser.prepare("\x1b[2JX", 0, .{ .rows = 4, .alt = false }, true, null);
     try std.testing.expect(!parser.csi_ok);
     try std.testing.expectEqual(@as(usize, 2), parser.runs.items.len);
     try std.testing.expectEqual(Role.barrier, parser.runs.items[0].role);
@@ -953,7 +830,7 @@ test "metadata is bounded and reused without allocation after warmup" {
             var off: usize = 0;
             var batches: usize = 0;
             while (off < input.len) {
-                const result = parser.prepare(input[off..], @intCast(off), .{ .rows = 4, .alt = false }, true, null);
+                const result = parser.prepare(input[off..], @intCast(off), .{ .rows = 4, .alt = false }, false, null);
                 try std.testing.expect(parser.csi_ok);
                 try std.testing.expect(result.stream == null);
                 try std.testing.expect(parser.runs.capacity <= max_runs);
@@ -985,14 +862,14 @@ test "overwrite prefix proof checks position, coverage, exact and run boundary" 
     const shorter = "1234567890123456789012345678901234567890123456789012345678901234";
     const full = old ++ "\r" ++ old;
     var cut: usize = 0;
-    _ = p.prepare(full, 0, .{ .rows = 3, .alt = false }, false, null);
+    _ = p.prepare(full, 0, .{ .rows = 3, .alt = false }, true, null);
     try std.testing.expect(p.isSpanObsolete(0, .{ .bytes = full, .cut = &cut, .col = 0, .cols = 120 }));
     try std.testing.expectEqual(old.len, cut);
     try std.testing.expect(!p.isSpanObsolete(0, .{ .bytes = full, .cut = &cut, .col = 10, .cols = 120 }));
     try std.testing.expect(!p.isSpanObsolete(0, .{ .bytes = full, .cut = &cut, .col = 0, .cols = 80 }));
     const shrinking = old ++ "\r" ++ shorter;
-    _ = p.prepare(shrinking, 0, .{ .rows = 3, .alt = false }, false, null);
+    _ = p.prepare(shrinking, 0, .{ .rows = 3, .alt = false }, true, null);
     try std.testing.expect(!p.isSpanObsolete(0, .{ .bytes = shrinking, .cut = &cut, .col = 0, .cols = 120 }));
-    _ = p.prepare(full, 0, .{ .rows = 3, .alt = false }, true, null);
+    _ = p.prepare(full, 0, .{ .rows = 3, .alt = false }, false, null);
     try std.testing.expect(!p.isSpanObsolete(0, .{ .bytes = full, .cut = &cut, .col = 0, .cols = 120 }));
 }

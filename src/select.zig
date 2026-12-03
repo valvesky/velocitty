@@ -38,7 +38,7 @@ pub const State = struct {
         self.b = .{ .col = col, .row = row };
     }
 
-    pub fn grab(self: *State, screen: *const Term.Screen, col: u16, row: u16, kind: Kind) void {
+    pub fn grab(self: *State, screen: *const Term.VtState, col: u16, row: u16, kind: Kind) void {
         const span = spanAt(screen, col, row, kind);
         self.* = .{
             .on = true,
@@ -49,7 +49,7 @@ pub const State = struct {
         };
     }
 
-    pub fn drag(self: *State, screen: *const Term.Screen, col: u16, row: u16) void {
+    pub fn drag(self: *State, screen: *const Term.VtState, col: u16, row: u16) void {
         if (!self.on) {
             self.grab(screen, col, row, .cell);
             return;
@@ -65,10 +65,6 @@ pub const State = struct {
         hi = maxPt(hi, tail.b, cols);
         self.a = lo;
         self.b = hi;
-    }
-
-    pub fn sameCell(self: State) bool {
-        return self.a.col == self.b.col and self.a.row == self.b.row;
     }
 
     pub fn bounds(self: State, cols: u16) struct { lo: Point, hi: Point } {
@@ -96,7 +92,7 @@ pub const State = struct {
     }
 };
 
-pub fn spanAt(screen: *const Term.Screen, col: u16, row: u16, kind: Kind) State {
+pub fn spanAt(screen: *const Term.VtState, col: u16, row: u16, kind: Kind) State {
     const p = clampPoint(screen, col, row);
     return switch (kind) {
         .cell => cellAt(p.col, p.row),
@@ -105,7 +101,7 @@ pub fn spanAt(screen: *const Term.Screen, col: u16, row: u16, kind: Kind) State 
     };
 }
 
-fn clampPoint(screen: *const Term.Screen, col: u16, row: u16) Point {
+fn clampPoint(screen: *const Term.VtState, col: u16, row: u16) Point {
     return .{
         .col = @min(col, screen.cols -| 1),
         .row = @min(row, screen.rows -| 1),
@@ -120,7 +116,7 @@ fn maxPt(p: Point, q: Point, cols: u16) Point {
     return if (p.idx(cols) >= q.idx(cols)) p else q;
 }
 
-pub fn wordAt(screen: *const Term.Screen, col: u16, row: u16) State {
+pub fn wordAt(screen: *const Term.VtState, col: u16, row: u16) State {
     const line = screen.rowCells(row);
     const c = @min(col, screen.cols -| 1);
     if (line.len == 0) return .{ .on = true, .a = .{ .col = 0, .row = row }, .b = .{ .col = 0, .row = row } };
@@ -139,7 +135,7 @@ pub fn wordAt(screen: *const Term.Screen, col: u16, row: u16) State {
     };
 }
 
-pub fn lineAt(screen: *const Term.Screen, row: u16) State {
+pub fn lineAt(screen: *const Term.VtState, row: u16) State {
     const last = screen.cols -| 1;
     return .{
         .on = true,
@@ -153,7 +149,7 @@ pub fn cellAt(col: u16, row: u16) State {
     return .{ .on = true, .a = p, .b = p };
 }
 
-pub fn copyAlloc(allocator: std.mem.Allocator, screen: *const Term.Screen, sel: State) std.mem.Allocator.Error![]u8 {
+pub fn copyAlloc(allocator: std.mem.Allocator, screen: *const Term.VtState, sel: State) std.mem.Allocator.Error![]u8 {
     if (!sel.on or screen.cols == 0 or screen.rows == 0) return allocator.alloc(u8, 0);
     const b = sel.bounds(screen.cols);
     var out: std.ArrayList(u8) = .empty;
@@ -170,7 +166,7 @@ pub fn copyAlloc(allocator: std.mem.Allocator, screen: *const Term.Screen, sel: 
     return out.toOwnedSlice(allocator);
 }
 
-fn appendLine(allocator: std.mem.Allocator, out: *std.ArrayList(u8), screen: *const Term.Screen, line: []const Term.Cell, start: u16, stop: u16) std.mem.Allocator.Error!void {
+fn appendLine(allocator: std.mem.Allocator, out: *std.ArrayList(u8), screen: *const Term.VtState, line: []const Term.Cell, start: u16, stop: u16) std.mem.Allocator.Error!void {
     if (line.len == 0 or start > stop) return;
     const last: u16 = @intCast(@min(@as(usize, stop), line.len - 1));
     const first: u16 = @min(start, last);
@@ -206,15 +202,6 @@ fn isWord(cp: u21) bool {
     return true;
 }
 
-fn putLine(screen: *Term.Screen, row: u16, text: []const u8) void {
-    const line = screen.grid().rowSlice(row, screen.cols);
-    const n = @min(text.len, line.len);
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        line[i].codepoint = text[i];
-    }
-}
-
 test "bounds and contains" {
     var sel: State = .{};
     sel.begin(2, 1);
@@ -230,10 +217,9 @@ test "bounds and contains" {
 }
 
 test "copyAlloc trims trailing spaces and joins rows" {
-    var vt = try Term.VtState.init(std.testing.allocator, 8, 2, 4, &.{});
+    var vt = try Term.VtState.init(std.testing.allocator, 8, 2, 4);
     defer vt.deinit();
-    putLine(&vt, 0, "hello   ");
-    putLine(&vt, 1, "wo rld  ");
+    vt.feedText("hello   \r\nwo rld  ");
     var sel: State = .{};
     sel.begin(0, 0);
     sel.extend(7, 1);
@@ -243,9 +229,9 @@ test "copyAlloc trims trailing spaces and joins rows" {
 }
 
 test "word and line grab" {
-    var vt = try Term.VtState.init(std.testing.allocator, 12, 1, 2, &.{});
+    var vt = try Term.VtState.init(std.testing.allocator, 12, 1, 2);
     defer vt.deinit();
-    putLine(&vt, 0, "ab_cd ef!");
+    vt.feedText("ab_cd ef!");
     var sel: State = .{};
     sel.grab(&vt, 3, 0, .word);
     try std.testing.expectEqual(@as(u16, 0), sel.a.col);
@@ -260,7 +246,7 @@ test "word and line grab" {
 }
 
 test "copy and word selection take whole grapheme clusters" {
-    var vt = try Term.VtState.init(std.testing.allocator, 12, 1, 2, &.{});
+    var vt = try Term.VtState.init(std.testing.allocator, 12, 1, 2);
     defer vt.deinit();
     vt.feedText("ae\u{301}b \u{1f468}\u{200d}\u{1f469}!");
     var sel: State = .{};

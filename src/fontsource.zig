@@ -1,22 +1,92 @@
-//! Platform font discovery and owned file bytes; no hardcoded primary font.
+//! The font set a terminal draws with: binding the configured families to
+//! a `Type.Context`, remembering fontconfig's answers across runs, and
+//! keeping mapped font files valid.
 const std = @import("std");
 const builtin = @import("builtin");
+const Type = @import("type.zig");
+const FontFile = @import("fontfile.zig");
+const env = @import("env.zig");
+const TestFonts = @import("testfonts.zig");
 
-/// A selected face and its owned bytes: allocator memory, or a mapping when
-/// `mapped` (free either with `deinit`). Native loaders return one sfnt;
-/// Fontconfig may select a member of a shared TrueType/OpenType collection.
-pub const Loaded = struct {
-    bytes: []u8,
-    index: u32 = 0,
-    mapped: bool = false,
+/// The family used when none is configured: fontconfig's alias on Linux,
+/// the system's monospace font elsewhere.
+pub const default_family = "monospace";
 
-    pub fn deinit(self: Loaded, gpa: std.mem.Allocator) void {
-        release(gpa, self.bytes, self.mapped);
-    }
+/// A built-in fallback family; `emoji_only` ones are tried only for emoji.
+pub const Fallback = struct { name: []const u8, emoji_only: bool = false };
+
+/// Tried after the configured fallbacks, in order.
+pub const fallbacks: []const Fallback = switch (builtin.os.tag) {
+    .windows => &.{ .{ .name = "Segoe UI Emoji", .emoji_only = true }, .{ .name = "Segoe UI Symbol" }, .{ .name = "Microsoft YaHei" }, .{ .name = "Malgun Gothic" } },
+    .macos, .ios, .tvos, .watchos, .visionos => &.{ .{ .name = "Apple Color Emoji", .emoji_only = true }, .{ .name = "Apple Symbols" }, .{ .name = "PingFang SC" } },
+    else => &.{ .{ .name = "Noto Color Emoji", .emoji_only = true }, .{ .name = "DejaVu Sans Mono" }, .{ .name = "Noto Sans Symbols" }, .{ .name = "Noto Sans Symbols 2" }, .{ .name = "Noto Sans CJK JP" } },
 };
 
-pub fn release(gpa: std.mem.Allocator, bytes: []u8, mapped: bool) void {
-    if (!mapped) return gpa.free(bytes);
+/// The fonts a terminal draws with.
+pub const Request = struct {
+    /// Null: `default_family`.
+    family: ?[]const u8 = null,
+    /// Load the primary face from this file instead (and no style faces).
+    file: ?[]const u8 = null,
+    /// Configured fallback families, tried before the built-in `fallbacks`.
+    fallbacks: []const []const u8 = &.{},
+    /// Look this set's faces up through fontconfig answers remembered
+    /// across runs (Linux; one store per process): the first such bind
+    /// starts from the remembered ones, later ones afresh. `tick` then
+    /// re-checks them and watches fontconfig's configuration.
+    cache: bool = false,
+};
+
+/// Replace `ctx`'s fonts with the requested set: the primary face now; its
+/// bold, italic and bold-italic faces, the configured fallbacks and the
+/// built-in ones when a style or a missing glyph first needs them. `io`
+/// must outlive the binding.
+pub fn bind(ctx: *Type.Context, io: std.Io, request: Request) !void {
+    const loader: Type.FontLoader = if (builtin.os.tag == .linux and request.cache) remembered: {
+        const stamp = fontconfigStamp(io);
+        if (cache) |*c| c.reset(stamp) else {
+            cache = .{ .stamp = stamp };
+            cache.?.load(io);
+        }
+        break :remembered loadRemembered;
+    } else loadFamily;
+    const gpa = ctx.allocator;
+    ctx.clearFonts();
+    const family = request.family orelse default_family;
+    const primary: Type.Loaded = if (request.file) |path| .{ .bytes = try FontFile.read(io, gpa, path) } else try loader(gpa, io, family, .{}, false);
+    _ = try ctx.addOwnedFont(primary, .{});
+    if (request.file == null) {
+        for ([_]Type.Style{ .{ .bold = true }, .{ .italic = true }, .{ .bold = true, .italic = true } }) |style| {
+            try ctx.addLazyFont(io, family, .{ .style = style }, false, loader);
+        }
+    }
+    for (request.fallbacks) |name| try ctx.addLazyFont(io, name, .{}, true, loader);
+    for (fallbacks) |fallback| try ctx.addLazyFont(io, fallback.name, .{ .emoji_only = fallback.emoji_only }, true, loader);
+}
+
+var last_settle: i128 = 0;
+var last_watch: i128 = 0;
+
+/// Background work for the bound fonts, once per main-loop turn: copy a
+/// mapped font file into memory (when `idle`, else at most once a second),
+/// re-check remembered fontconfig answers and watch fontconfig's
+/// configuration. True when the fonts should be bound again.
+pub fn tick(io: std.Io, idle: bool) bool {
+    const now: i128 = @intCast(std.Io.Timestamp.now(io, .awake).nanoseconds);
+    if (idle or now -| last_settle >= std.time.ns_per_s) {
+        settle();
+        last_settle = now;
+    }
+    if (builtin.os.tag != .linux) return false;
+    const c = if (cache) |*c| c else return false;
+    if (c.poll(io)) return true;
+    if (now -| last_watch < 250 * std.time.ns_per_ms) return false;
+    last_watch = now;
+    return fontconfigStamp(io) != c.stamp;
+}
+
+/// `Type.Loaded.free` for `mapFile` bytes.
+fn unmap(_: std.mem.Allocator, bytes: []u8) void {
     if (builtin.os.tag != .linux) return;
     for (file_backed[0..file_backed_count], 0..) |region, i| {
         if (region.ptr != bytes.ptr) continue;
@@ -27,10 +97,12 @@ pub fn release(gpa: std.mem.Allocator, bytes: []u8, mapped: bool) void {
     _ = std.os.linux.munmap(bytes.ptr, bytes.len);
 }
 
+/// Mapped font files still backed by their file, which a package upgrade
+/// may truncate under us; `settle` copies them into memory one at a time.
 var file_backed: [16][]u8 = undefined;
 var file_backed_count: usize = 0;
 
-pub fn settle() void {
+fn settle() void {
     if (builtin.os.tag != .linux or file_backed_count == 0) return;
     const linux = std.os.linux;
     const bytes = file_backed[file_backed_count - 1];
@@ -50,107 +122,91 @@ pub fn settle() void {
     _ = linux.munmap(copy, bytes.len);
 }
 
-pub const Match = struct { path: []const u8, index: u32 };
-pub const Resolved = struct { path: []u8, index: u32 };
-
-pub const fallback_families: []const []const u8 = switch (builtin.os.tag) {
-    .windows => &.{ "Segoe UI Emoji", "Segoe UI Symbol", "Microsoft YaHei", "Malgun Gothic" },
-    .macos, .ios, .tvos, .watchos, .visionos => &.{ "Apple Color Emoji", "Apple Symbols", "PingFang SC" },
-    else => &.{ "Noto Color Emoji", "DejaVu Sans Mono", "Noto Sans Symbols", "Noto Sans Symbols 2", "Noto Sans CJK JP" },
-};
-
-pub fn isEmojiFamily(name: []const u8) bool {
-    return std.mem.eql(u8, name, "Noto Color Emoji") or std.mem.eql(u8, name, "Apple Color Emoji") or std.mem.eql(u8, name, "Segoe UI Emoji");
+fn fileStyle(style: Type.Style) FontFile.Style {
+    return .{ .bold = style.bold, .italic = style.italic };
 }
 
-pub fn matchPath(output: []const u8, required_family: ?[]const u8) ?[]const u8 {
-    var lines = std.mem.splitScalar(u8, output, '\n');
-    const path = std.mem.trim(u8, lines.next() orelse return null, " \t\r");
-    if (path.len == 0 or path[0] != '/') return null;
-    if (required_family) |family| {
-        const matched = lines.next() orelse return null;
-        var names = std.mem.splitScalar(u8, matched, ',');
-        while (names.next()) |name| {
-            if (std.ascii.eqlIgnoreCase(std.mem.trim(u8, name, " \t\r"), family)) return path;
-        }
-        return null;
-    }
-    return path;
-}
-
-pub fn matchFace(output: []const u8, required_family: ?[]const u8) ?Match {
-    const path = matchPath(output, required_family) orelse return null;
-    var lines = std.mem.splitScalar(u8, output, '\n');
-    _ = lines.next();
-    _ = lines.next() orelse return null;
-    const index = std.fmt.parseUnsigned(u32, std.mem.trim(u8, lines.next() orelse return null, " \t\r"), 10) catch return null;
-    // Fontconfig packs a variable-font named instance in the upper 16 bits;
-    // stb renders the default variation, but still needs the selected member.
-    return .{ .path = path, .index = index & 0xffff };
-}
-
-const fc_format = "%{file}\n%{family}\n%{index}\n";
-
-fn fcMatch(io: std.Io, gpa: std.mem.Allocator, family: []const u8, exact: bool, ran: *bool) ?Resolved {
-    ran.* = false;
-    const result = std.process.run(gpa, io, .{
-        .argv = &.{ "fc-match", "-f", fc_format, family },
-        .stdout_limit = .limited(4096),
-        .stderr_limit = .limited(4096),
-    }) catch return null;
-    defer gpa.free(result.stdout);
-    defer gpa.free(result.stderr);
-    switch (result.term) {
-        .exited => |code| if (code != 0) return null,
-        else => return null,
-    }
-    ran.* = true;
-    const face = matchFace(result.stdout, if (exact) family else null) orelse return null;
-    return .{ .path = gpa.dupe(u8, face.path) catch return null, .index = face.index };
-}
-
-pub fn resolveFamily(io: std.Io, gpa: std.mem.Allocator, family: []const u8, exact: bool) ?Resolved {
-    if (cache.lookup(io, family, exact)) |hit| {
+/// The installed face of `family` in `style` (with `exact`, that family's,
+/// not a substitute), through the `remembered` answers when given; free
+/// its path with `gpa`.
+fn resolve(io: std.Io, gpa: std.mem.Allocator, remembered: ?*Cache, family: []const u8, style: Type.Style, exact: bool) ?FontFile.Face {
+    var buf: [FontFile.max_pattern]u8 = undefined;
+    const pattern = FontFile.pattern(&buf, family, fileStyle(style)) catch return null;
+    const required = if (exact) family else null;
+    const c = remembered orelse return FontFile.match(gpa, pattern, required, .process) catch null;
+    const key = Cache.Key.init(family, style, exact);
+    if (key) |*k| if (c.lookup(io, k)) |hit| {
         const face = hit orelse return null;
         return .{ .path = gpa.dupe(u8, face.path) catch return null, .index = face.index };
-    }
-    var ran = false;
-    const face = fcMatch(io, gpa, family, exact, &ran);
-    if (ran and (exact or face != null)) cache.store(io, family, exact, if (face) |f| .{ .path = f.path, .index = f.index } else null);
+    };
+    const face = FontFile.match(gpa, pattern, required, .process) catch return null;
+    if (key) |*k| if (exact or face != null) c.store(io, k, face);
     return face;
 }
 
-pub const cache = struct {
-    const linux = std.os.linux;
-    const env = @import("env.zig");
+/// The remembered fontconfig answers, once a `bind` asks for them.
+var cache: ?Cache = null;
+
+/// Fontconfig's answers for one fontconfig configuration (`stamp`), kept in
+/// a file across runs. Each is re-checked once, in the background, after
+/// it is first used.
+const Cache = struct {
+    /// Where the file is kept (null: the user's cache directory).
+    dir: ?[]const u8 = null,
+    stamp: u64,
+    entries: [32]Entry = undefined,
+    count: usize = 0,
+    wanted: usize = 0,
+    check: ?Check = null,
+
+    /// What a lookup asks for.
+    const Key = struct {
+        family_buf: [256]u8 = undefined,
+        family_len: usize = 0,
+        style: Type.Style = .{},
+        /// Only `family` will do, not a substitute.
+        exact: bool = false,
+
+        /// Null when the family cannot be kept in the file.
+        fn init(family_name: []const u8, style: Type.Style, exact: bool) ?Key {
+            var key: Key = .{ .style = style, .exact = exact };
+            if (family_name.len == 0 or family_name.len > key.family_buf.len) return null;
+            for (family_name) |ch| if (ch < 0x20) return null;
+            @memcpy(key.family_buf[0..family_name.len], family_name);
+            key.family_len = family_name.len;
+            return key;
+        }
+
+        fn family(self: *const Key) []const u8 {
+            return self.family_buf[0..self.family_len];
+        }
+
+        fn eql(a: *const Key, b: *const Key) bool {
+            return a.exact == b.exact and a.style == b.style and std.mem.eql(u8, a.family(), b.family());
+        }
+    };
 
     const Entry = struct {
-        pattern: [256]u8 = undefined,
-        pattern_len: usize = 0,
+        key: Key,
         path: [1024]u8 = undefined,
         path_len: usize = 0,
         index: u32 = 0,
-        exact: bool = false,
         check: enum { none, wanted, running, done } = .none,
         tries: u8 = 0,
 
-        fn name(self: *const Entry) []const u8 {
-            return self.pattern[0..self.pattern_len];
-        }
-
-        fn face(self: *const Entry) ?Match {
+        fn face(self: *const Entry) ?FontFile.Face {
             if (self.path_len == 0) return null;
             return .{ .path = self.path[0..self.path_len], .index = self.index };
         }
 
-        fn set(self: *Entry, found: ?Match) bool {
+        fn set(self: *Entry, found: ?FontFile.Face) bool {
             const match = found orelse {
                 self.path_len = 0;
                 self.index = 0;
                 return true;
             };
             if (match.path.len > self.path.len) return false;
-            for (match.path) |c| if (c < 0x20) return false;
+            for (match.path) |ch| if (ch < 0x20) return false;
             @memcpy(self.path[0..match.path.len], match.path);
             self.path_len = match.path.len;
             self.index = match.index;
@@ -158,198 +214,136 @@ pub const cache = struct {
         }
     };
 
-    const Check = struct {
-        pattern: [256]u8 = undefined,
-        pattern_len: usize,
-        exact: bool,
-        pid: linux.pid_t,
-        fd: linux.fd_t,
-        out: [4096]u8 = undefined,
-        len: usize = 0,
-    };
+    const Check = struct { key: Key, query: FontFile.Query };
 
-    var enabled = false;
-    var root: ?[]const u8 = null;
-    var stamp: u64 = 0;
-    var entries: [32]Entry = undefined;
-    var count: usize = 0;
-    var wanted: usize = 0;
-    var check: ?Check = null;
-
-    pub fn load(io: std.Io) void {
-        if (builtin.os.tag != .linux) return;
-        refresh(io);
+    /// Read the answers saved for `stamp`.
+    fn load(self: *Cache, io: std.Io) void {
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const dir = cacheDir(&dir_buf) orelse return;
+        const dir = self.cacheDir(&dir_buf) orelse return;
         const path = std.fmt.bufPrint(&path_buf, "{s}/fonts", .{dir}) catch return;
         var text: [48 * 1024]u8 = undefined;
         const data = std.Io.Dir.cwd().readFile(io, path, &text) catch return;
-        count = parse(data, stamp, &entries);
+        self.count = parse(data, self.stamp, &self.entries);
     }
 
-    pub fn refresh(io: std.Io) void {
-        if (builtin.os.tag != .linux) return;
-        enabled = true;
-        stamp = fontconfigStamp(io);
-        count = 0;
-        wanted = 0;
+    /// Forget every answer, for fontconfig configuration `stamp`.
+    fn reset(self: *Cache, stamp: u64) void {
+        self.stamp = stamp;
+        self.count = 0;
+        self.wanted = 0;
     }
 
-    pub fn poll(io: std.Io) bool {
-        if (builtin.os.tag != .linux or !enabled) return false;
-        if (check == null) {
-            if (wanted != 0) start();
+    /// Advance the background check; true when it changed an answer.
+    fn poll(self: *Cache, io: std.Io) bool {
+        const run = if (self.check) |*run| run else {
+            if (self.wanted != 0) self.start();
             return false;
-        }
-        const run = &check.?;
-        if (run.fd >= 0) {
-            while (run.len < run.out.len) {
-                const n = linux.read(run.fd, run.out[run.len..].ptr, run.out.len - run.len);
-                switch (linux.errno(n)) {
-                    .SUCCESS => {},
-                    .INTR => continue,
-                    .AGAIN => return false,
-                    else => break,
-                }
-                if (n == 0) break;
-                run.len += n;
-            }
-            _ = linux.close(run.fd);
-            run.fd = -1;
-        }
-        var status: i32 = 0;
-        const reaped = linux.waitpid(run.pid, &status, linux.W.NOHANG);
-        const code: u32 = @bitCast(status);
-        const ok = switch (linux.errno(reaped)) {
-            .SUCCESS => if (reaped == 0) return false else linux.W.IFEXITED(code) and linux.W.EXITSTATUS(code) == 0,
-            .INTR => return false,
-            else => true,
         };
-        const done = run.*;
-        check = null;
-        const at = find(done.pattern[0..done.pattern_len], done.exact) orelse return false;
-        const entry = &entries[at];
+        const answer = run.query.poll(false) orelse return false;
+        defer self.check = null;
+        const at = self.find(&run.key) orelse return false;
+        const entry = &self.entries[at];
         if (entry.check != .running) return false;
-        const found = matchFace(done.out[0..done.len], if (entry.exact) entry.name() else null);
-        if (!ok or done.len == 0 or (found == null and !entry.exact)) {
-            retry(entry);
+        const output = answer orelse "";
+        const found = FontFile.parse(output, if (entry.key.exact) entry.key.family() else null);
+        if (output.len == 0 or (found == null and !entry.key.exact)) {
+            self.retry(entry);
             return false;
         }
         entry.check = .done;
         if (sameFace(entry.face(), found)) return false;
-        if (!entry.set(found)) remove(at);
-        save(io);
+        if (!entry.set(found)) self.remove(at);
+        self.save(io);
         return true;
     }
 
-    fn lookup(io: std.Io, pattern: []const u8, exact: bool) ??Match {
-        if (builtin.os.tag != .linux or !enabled) return null;
-        const at = find(pattern, exact) orelse return null;
-        const entry = &entries[at];
+    fn lookup(self: *Cache, io: std.Io, key: *const Key) ??FontFile.Face {
+        const at = self.find(key) orelse return null;
+        const entry = &self.entries[at];
         if (entry.face()) |face| {
             const st = std.Io.Dir.cwd().statFile(io, face.path, .{}) catch {
-                remove(at);
+                self.remove(at);
                 return null;
             };
             if (st.kind != .file) {
-                remove(at);
+                self.remove(at);
                 return null;
             }
         }
         if (entry.check == .none) {
             entry.check = .wanted;
-            wanted += 1;
+            self.wanted += 1;
         }
-        return @as(?Match, entry.face());
+        return @as(?FontFile.Face, entry.face());
     }
 
-    fn store(io: std.Io, pattern: []const u8, exact: bool, found: ?Match) void {
-        if (builtin.os.tag != .linux or !enabled) return;
-        const at = find(pattern, exact) orelse blk: {
-            if (count == entries.len or pattern.len == 0 or pattern.len >= entries[0].pattern.len) return;
-            for (pattern) |c| if (c < 0x20) return;
-            entries[count] = .{ .pattern_len = pattern.len, .exact = exact };
-            @memcpy(entries[count].pattern[0..pattern.len], pattern);
-            count += 1;
-            break :blk count - 1;
+    fn store(self: *Cache, io: std.Io, key: *const Key, found: ?FontFile.Face) void {
+        const at = self.find(key) orelse blk: {
+            if (self.count == self.entries.len) return;
+            self.entries[self.count] = .{ .key = key.* };
+            self.count += 1;
+            break :blk self.count - 1;
         };
-        if (entries[at].check == .wanted) wanted -= 1;
-        entries[at].check = .done;
-        if (!entries[at].set(found)) remove(at);
-        save(io);
+        if (self.entries[at].check == .wanted) self.wanted -= 1;
+        self.entries[at].check = .done;
+        if (!self.entries[at].set(found)) self.remove(at);
+        self.save(io);
     }
 
-    fn find(pattern: []const u8, exact: bool) ?usize {
-        for (entries[0..count], 0..) |*entry, i| {
-            if (entry.exact == exact and std.mem.eql(u8, entry.name(), pattern)) return i;
+    fn find(self: *Cache, key: *const Key) ?usize {
+        for (self.entries[0..self.count], 0..) |*entry, i| {
+            if (entry.key.eql(key)) return i;
         }
         return null;
     }
 
-    fn remove(at: usize) void {
-        if (entries[at].check == .wanted) wanted -= 1;
-        count -= 1;
-        entries[at] = entries[count];
+    fn remove(self: *Cache, at: usize) void {
+        if (self.entries[at].check == .wanted) self.wanted -= 1;
+        self.count -= 1;
+        self.entries[at] = self.entries[self.count];
     }
 
-    fn sameFace(a: ?Match, b: ?Match) bool {
+    fn sameFace(a: ?FontFile.Face, b: ?FontFile.Face) bool {
         const x = a orelse return b == null;
         const y = b orelse return false;
         return x.index == y.index and std.mem.eql(u8, x.path, y.path);
     }
 
-    fn start() void {
-        const at = for (entries[0..count], 0..) |*entry, i| {
+    /// Start fc-match for the first wanted entry.
+    fn start(self: *Cache) void {
+        const at = for (self.entries[0..self.count], 0..) |*entry, i| {
             if (entry.check == .wanted) break i;
         } else {
-            wanted = 0;
+            self.wanted = 0;
             return;
         };
-        const entry = &entries[at];
+        const entry = &self.entries[at];
         entry.check = .none;
-        wanted -= 1;
-        var pattern: [257]u8 = undefined;
-        @memcpy(pattern[0..entry.pattern_len], entry.name());
-        pattern[entry.pattern_len] = 0;
-        var fds: [2]linux.fd_t = undefined;
-        if (linux.errno(linux.pipe2(&fds, .{ .CLOEXEC = true, .NONBLOCK = true })) != .SUCCESS) return retry(entry);
-        const pid = linux.fork();
-        if (linux.errno(pid) != .SUCCESS) {
-            _ = linux.close(fds[0]);
-            _ = linux.close(fds[1]);
-            return retry(entry);
-        }
-        if (pid == 0) {
-            _ = linux.dup2(fds[1], 1);
-            const sink = linux.open("/dev/null", .{ .ACCMODE = .WRONLY }, 0);
-            if (linux.errno(sink) == .SUCCESS) _ = linux.dup2(@intCast(sink), 2);
-            const argv = [_:null]?[*:0]const u8{ "fc-match", "-f", fc_format, @ptrCast(&pattern) };
-            _ = execvp("fc-match", &argv);
-            linux.exit(127);
-        }
-        _ = linux.close(fds[1]);
+        self.wanted -= 1;
+        var buf: [FontFile.max_pattern]u8 = undefined;
+        const pattern = FontFile.pattern(&buf, entry.key.family(), fileStyle(entry.key.style)) catch return self.retry(entry);
+        const query = FontFile.Query.start(pattern, .process) orelse return self.retry(entry);
         entry.check = .running;
-        check = .{ .pattern_len = entry.pattern_len, .exact = entry.exact, .pid = @intCast(pid), .fd = fds[0] };
-        @memcpy(check.?.pattern[0..entry.pattern_len], entry.name());
+        self.check = .{ .key = entry.key, .query = query };
     }
 
-    fn retry(entry: *Entry) void {
+    fn retry(self: *Cache, entry: *Entry) void {
         entry.check = .none;
         if (entry.tries == 3) return;
         entry.tries += 1;
         entry.check = .wanted;
-        wanted += 1;
+        self.wanted += 1;
     }
 
-    fn save(io: std.Io) void {
+    fn save(self: *Cache, io: std.Io) void {
         var dir_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const dir = cacheDir(&dir_buf) orelse return;
+        const dir = self.cacheDir(&dir_buf) orelse return;
         var text: [48 * 1024]u8 = undefined;
-        const data = format(&text, stamp, entries[0..count]) orelse return;
+        const data = format(&text, self.stamp, self.entries[0..self.count]) orelse return;
         var tmp_buf: [std.fs.max_path_bytes]u8 = undefined;
         var path_buf: [std.fs.max_path_bytes]u8 = undefined;
-        const tmp = std.fmt.bufPrint(&tmp_buf, "{s}/fonts.{d}", .{ dir, linux.getpid() }) catch return;
+        const tmp = std.fmt.bufPrint(&tmp_buf, "{s}/fonts.{d}", .{ dir, std.os.linux.getpid() }) catch return;
         const path = std.fmt.bufPrint(&path_buf, "{s}/fonts", .{dir}) catch return;
         const cwd = std.Io.Dir.cwd();
         cwd.createDirPath(io, dir) catch return;
@@ -357,12 +351,14 @@ pub const cache = struct {
         cwd.rename(tmp, cwd, path, io) catch cwd.deleteFile(io, tmp) catch {};
     }
 
+    /// One line per entry: exact, style (bit 0 italic, bit 1 bold), face
+    /// index, family, path (empty: no such family).
     fn format(text: []u8, at: u64, list: []const Entry) ?[]const u8 {
-        var len = (std.fmt.bufPrint(text, "velocitty-fonts 1 {x}\n", .{at}) catch return null).len;
+        var len = (std.fmt.bufPrint(text, "velocitty-fonts 2 {x}\n", .{at}) catch return null).len;
         for (list) |*entry| {
             const face = entry.face();
-            len += (std.fmt.bufPrint(text[len..], "{d}\t{d}\t{s}\t{s}\n", .{
-                @intFromBool(entry.exact), entry.index, entry.name(), if (face) |f| f.path else "",
+            len += (std.fmt.bufPrint(text[len..], "{d}\t{d}\t{d}\t{s}\t{s}\n", .{
+                @intFromBool(entry.key.exact), @as(u2, @bitCast(entry.key.style)), entry.index, entry.key.family(), if (face) |f| f.path else "",
             }) catch return null).len;
         }
         return text[0..len];
@@ -372,21 +368,20 @@ pub const cache = struct {
         var lines = std.mem.splitScalar(u8, data, '\n');
         var header = std.mem.splitScalar(u8, lines.next() orelse return 0, ' ');
         if (!std.mem.eql(u8, header.next() orelse return 0, "velocitty-fonts")) return 0;
-        if (!std.mem.eql(u8, header.next() orelse return 0, "1")) return 0;
+        if (!std.mem.eql(u8, header.next() orelse return 0, "2")) return 0;
         if ((std.fmt.parseUnsigned(u64, header.next() orelse return 0, 16) catch return 0) != at) return 0;
         var n: usize = 0;
         while (lines.next()) |line| {
             if (n == out.len) break;
             var fields = std.mem.splitScalar(u8, line, '\t');
-            const exact = fields.next() orelse continue;
+            const exact = std.mem.eql(u8, fields.next() orelse continue, "1");
+            const style: Type.Style = @bitCast(std.fmt.parseUnsigned(u2, fields.next() orelse continue, 10) catch continue);
             const index = std.fmt.parseUnsigned(u32, fields.next() orelse continue, 10) catch continue;
-            const pattern = fields.next() orelse continue;
+            const key = Key.init(fields.next() orelse continue, style, exact) orelse continue;
             const path = fields.next() orelse continue;
-            var entry: Entry = .{ .index = index, .exact = std.mem.eql(u8, exact, "1") };
-            if (pattern.len == 0 or pattern.len >= entry.pattern.len or path.len > entry.path.len) continue;
-            if (if (path.len == 0) !entry.exact else path[0] != '/') continue;
-            @memcpy(entry.pattern[0..pattern.len], pattern);
-            entry.pattern_len = pattern.len;
+            var entry: Entry = .{ .key = key, .index = index };
+            if (path.len > entry.path.len) continue;
+            if (if (path.len == 0) !exact else path[0] != '/') continue;
             @memcpy(entry.path[0..path.len], path);
             entry.path_len = path.len;
             out[n] = entry;
@@ -395,56 +390,35 @@ pub const cache = struct {
         return n;
     }
 
-    fn cacheDir(buf: []u8) ?[]const u8 {
-        return root orelse userPath(buf, "XDG_CACHE_HOME", ".cache", "velocitty");
-    }
-
-    fn userPath(buf: []u8, xdg: [:0]const u8, home_rel: []const u8, rel: []const u8) ?[]u8 {
-        if (env.get(xdg)) |base| return std.fmt.bufPrint(buf, "{s}/{s}", .{ base, rel }) catch null;
-        const home = env.get("HOME") orelse return null;
-        return std.fmt.bufPrint(buf, "{s}/{s}/{s}", .{ home, home_rel, rel }) catch null;
-    }
-
-    fn fontconfigStamp(io: std.Io) u64 {
-        var hash = std.hash.Wyhash.init(0);
-        for ([_][:0]const u8{ "FONTCONFIG_FILE", "FONTCONFIG_PATH", "LC_ALL", "LC_CTYPE", "LANG" }) |key| {
-            hash.update(env.get(key) orelse "");
-            hash.update("\n");
-        }
-        var buf: [std.fs.max_path_bytes]u8 = undefined;
-        mixStat(io, &hash, env.get("FONTCONFIG_FILE"));
-        mixStat(io, &hash, userPath(&buf, "XDG_CONFIG_HOME", ".config", "fontconfig/fonts.conf"));
-        mixStat(io, &hash, userPath(&buf, "XDG_CONFIG_HOME", ".config", "fontconfig/conf.d"));
-        mixStat(io, &hash, userPath(&buf, "XDG_CACHE_HOME", ".cache", "fontconfig"));
-        for ([_][]const u8{ "/etc/fonts/fonts.conf", "/etc/fonts/local.conf", "/etc/fonts/conf.d", "/var/cache/fontconfig" }) |path| {
-            mixStat(io, &hash, path);
-        }
-        return hash.final();
-    }
-
-    fn mixStat(io: std.Io, hash: *std.hash.Wyhash, path: ?[]const u8) void {
-        const st = std.Io.Dir.cwd().statFile(io, path orelse return hash.update("?"), .{}) catch return hash.update("-");
-        hash.update(std.mem.asBytes(&st.inode));
-        hash.update(std.mem.asBytes(&st.size));
-        hash.update(std.mem.asBytes(&st.mtime.nanoseconds));
+    fn cacheDir(self: *const Cache, buf: []u8) ?[]const u8 {
+        return self.dir orelse env.userPath(buf, "XDG_CACHE_HOME", ".cache", "velocitty");
     }
 };
 
-extern "c" fn execvp(file: [*:0]const u8, argv: [*:null]const ?[*:0]const u8) c_int;
-
-pub fn resolveFamilyFile(io: std.Io, gpa: std.mem.Allocator, family: []const u8, exact: bool) ?[]u8 {
-    return (resolveFamily(io, gpa, family, exact) orelse return null).path;
+/// Fingerprint of what fontconfig's answers depend on: its environment,
+/// configuration files and caches.
+fn fontconfigStamp(io: std.Io) u64 {
+    var hash = std.hash.Wyhash.init(0);
+    for ([_][:0]const u8{ "FONTCONFIG_FILE", "FONTCONFIG_PATH", "LC_ALL", "LC_CTYPE", "LANG" }) |key| {
+        hash.update(env.get(key) orelse "");
+        hash.update("\n");
+    }
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    mixStat(io, &hash, env.get("FONTCONFIG_FILE"));
+    mixStat(io, &hash, env.userPath(&buf, "XDG_CONFIG_HOME", ".config", "fontconfig/fonts.conf"));
+    mixStat(io, &hash, env.userPath(&buf, "XDG_CONFIG_HOME", ".config", "fontconfig/conf.d"));
+    mixStat(io, &hash, env.userPath(&buf, "XDG_CACHE_HOME", ".cache", "fontconfig"));
+    for ([_][]const u8{ "/etc/fonts/fonts.conf", "/etc/fonts/local.conf", "/etc/fonts/conf.d", "/var/cache/fontconfig" }) |path| {
+        mixStat(io, &hash, path);
+    }
+    return hash.final();
 }
 
-pub fn loadFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ![]u8 {
-    const file = try std.Io.Dir.cwd().openFile(io, path, .{});
-    defer file.close(io);
-    const len = try file.length(io);
-    if (len > 64 * 1024 * 1024) return error.FileTooLarge;
-    const bytes = try gpa.alloc(u8, @intCast(len));
-    errdefer gpa.free(bytes);
-    if (try file.readPositionalAll(io, bytes, 0) != bytes.len) return error.InvalidFont;
-    return bytes;
+fn mixStat(io: std.Io, hash: *std.hash.Wyhash, path: ?[]const u8) void {
+    const st = std.Io.Dir.cwd().statFile(io, path orelse return hash.update("?"), .{}) catch return hash.update("-");
+    hash.update(std.mem.asBytes(&st.inode));
+    hash.update(std.mem.asBytes(&st.size));
+    hash.update(std.mem.asBytes(&st.mtime.nanoseconds));
 }
 
 fn mapFile(io: std.Io, path: []const u8) ![]u8 {
@@ -453,7 +427,7 @@ fn mapFile(io: std.Io, path: []const u8) ![]u8 {
     defer file.close(io);
     const len = try file.length(io);
     if (len == 0) return error.InvalidFont;
-    if (len > 64 * 1024 * 1024) return error.FileTooLarge;
+    if (len > FontFile.max_bytes) return error.FileTooLarge;
     const addr = linux.mmap(null, @intCast(len), .{ .READ = true }, .{ .TYPE = .PRIVATE }, file.handle, 0);
     if (linux.errno(addr) != .SUCCESS) return error.InvalidFont;
     const bytes = @as([*]u8, @ptrFromInt(addr))[0..@intCast(len)];
@@ -465,41 +439,29 @@ fn mapFile(io: std.Io, path: []const u8) ![]u8 {
     return bytes;
 }
 
-pub extern fn velocitty_font_load(family: [*:0]const u8, bold: c_int, italic: c_int, exact: c_int, len: *usize, index: *c_uint) ?[*]u8;
-pub extern fn velocitty_ttc_member(ttc: [*]const u8, ttc_len: usize, dir: [*]const u8, dir_len: usize, index: *c_uint) c_int;
-pub extern fn velocitty_font_free(data: [*]u8) void;
+/// `Type.FontLoader` for installed families. `error.FontNotFound` when no
+/// such family is installed (with `exact`), or none at all.
+fn loadFamily(gpa: std.mem.Allocator, io: std.Io, family: []const u8, style: Type.Style, exact: bool) anyerror!Type.Loaded {
+    return load(gpa, io, null, family, style, exact);
+}
 
-pub fn loadFamily(gpa: std.mem.Allocator, io: std.Io, family: []const u8, bold: bool, italic: bool, exact: bool) anyerror!Loaded {
+/// `loadFamily` through the remembered fontconfig answers.
+fn loadRemembered(gpa: std.mem.Allocator, io: std.Io, family: []const u8, style: Type.Style, exact: bool) anyerror!Type.Loaded {
+    return load(gpa, io, if (cache) |*c| c else null, family, style, exact);
+}
+
+fn load(gpa: std.mem.Allocator, io: std.Io, remembered: ?*Cache, family: []const u8, style: Type.Style, exact: bool) !Type.Loaded {
     if (builtin.os.tag == .linux) {
-        var buf: [256]u8 = undefined;
-        const pattern = try std.fmt.bufPrint(&buf, "{s}{s}{s}", .{
-            family, if (bold) ":weight=bold" else "", if (italic) ":slant=italic" else "",
-        });
-        const face = resolveFamily(io, gpa, pattern, exact) orelse return error.InvalidFont;
+        const face = resolve(io, gpa, remembered, family, style, exact) orelse return error.FontNotFound;
         defer gpa.free(face.path);
-        return .{ .bytes = try mapFile(io, face.path), .index = face.index, .mapped = true };
+        return .{ .bytes = try mapFile(io, face.path), .index = face.index, .free = unmap };
     }
-    var name: [256]u8 = undefined;
-    if (family.len >= name.len or std.mem.indexOfScalar(u8, family, 0) != null) return error.InvalidFont;
-    @memcpy(name[0..family.len], family);
-    name[family.len] = 0;
-    var n: usize = 0;
-    var index: c_uint = 0;
-    const data = velocitty_font_load(@ptrCast(&name), @intFromBool(bold), @intFromBool(italic), @intFromBool(exact), &n, &index) orelse return error.InvalidFont;
-    defer velocitty_font_free(data);
-    return .{ .bytes = try gpa.dupe(u8, data[0..n]), .index = index };
+    const system = !exact and std.mem.eql(u8, family, default_family);
+    const font = try FontFile.native(gpa, if (system) null else family, fileStyle(style), exact);
+    return .{ .bytes = font.bytes, .index = font.index };
 }
 
-test "fontconfig matches retain collection members and family validation" {
-    const output = "/fonts/cjk.ttc\nNoto Sans CJK SC,Noto Sans CJK SC Regular\n2\n";
-    const face = matchFace(output, "Noto Sans CJK SC").?;
-    try std.testing.expectEqualStrings("/fonts/cjk.ttc", face.path);
-    try std.testing.expectEqual(@as(u32, 2), face.index);
-    try std.testing.expect(matchFace(output, "Noto Sans CJK JP") == null);
-    try std.testing.expectEqual(@as(u32, 2), matchFace("/fonts/cjk.ttc\nSubstitute\n65538\n", null).?.index);
-    try std.testing.expect(matchFace("/fonts/cjk.ttc\nFamily\ninvalid\n", null) == null);
-    try std.testing.expect(matchFace("/fonts/cjk.ttc\nFamily\n", null) == null);
-}
+extern fn velocitty_ttc_member(ttc: [*]const u8, ttc_len: usize, dir: [*]const u8, dir_len: usize, index: *c_uint) c_int;
 
 test "ttc member selection matches the sfnt directory" {
     const ttc = &@import("type/truetype.zig").testing.collection;
@@ -520,31 +482,34 @@ test "ttc member selection matches the sfnt directory" {
 }
 
 test "font cache file keeps matches and misses for one fontconfig state" {
-    var entries: [3]cache.Entry = undefined;
-    for (&entries, [_][]const u8{ "monospace", "monospace:weight=bold", "Missing Family" }) |*entry, pattern| {
-        entry.* = .{ .pattern_len = pattern.len };
-        @memcpy(entry.pattern[0..pattern.len], pattern);
-    }
+    var entries: [3]Cache.Entry = .{
+        .{ .key = Cache.Key.init("monospace", .{}, false).? },
+        .{ .key = Cache.Key.init("monospace", .{ .bold = true }, false).? },
+        // A family with fontconfig syntax in it is kept as it is.
+        .{ .key = Cache.Key.init("Missing: Family", .{ .italic = true }, true).? },
+    };
+    try std.testing.expect(Cache.Key.init("a\tb", .{}, false) == null);
     try std.testing.expect(entries[0].set(.{ .path = "/fonts/Regular.ttf", .index = 0 }));
     try std.testing.expect(entries[1].set(.{ .path = "/fonts/Collection.ttc", .index = 3 }));
-    entries[2].exact = true;
     try std.testing.expect(entries[2].set(null));
     try std.testing.expect(!entries[0].set(.{ .path = "/fonts/a\tb.ttf", .index = 0 }));
     const long: [1025]u8 = @splat('/');
     try std.testing.expect(!entries[0].set(.{ .path = &long, .index = 0 }));
     var text: [4096]u8 = undefined;
-    const data = cache.format(&text, 0xabc, &entries).?;
-    var loaded: [4]cache.Entry = undefined;
-    try std.testing.expectEqual(@as(usize, 0), cache.parse(data, 0xabd, &loaded));
-    try std.testing.expectEqual(@as(usize, 3), cache.parse(data, 0xabc, &loaded));
-    try std.testing.expectEqualStrings("monospace:weight=bold", loaded[1].name());
-    try std.testing.expect(cache.sameFace(entries[1].face(), loaded[1].face()));
+    const data = Cache.format(&text, 0xabc, &entries).?;
+    var loaded: [4]Cache.Entry = undefined;
+    try std.testing.expectEqual(@as(usize, 0), Cache.parse(data, 0xabd, &loaded));
+    try std.testing.expectEqual(@as(usize, 3), Cache.parse(data, 0xabc, &loaded));
+    for (&entries, loaded[0..3]) |*want, *got| try std.testing.expect(want.key.eql(&got.key));
+    try std.testing.expect(Cache.sameFace(entries[1].face(), loaded[1].face()));
     try std.testing.expectEqual(@as(u32, 3), loaded[1].face().?.index);
-    try std.testing.expect(loaded[2].exact and loaded[2].face() == null);
-    const bad = "velocitty-fonts 1 abc\n0\t0\tmonospace\trelative.ttf\n0\t0\tmonospace\t\n1\tx\tA\t/a.ttf\n1\t2\tB\t/b.ttc\n";
-    try std.testing.expectEqual(@as(usize, 1), cache.parse(bad, 0xabc, &loaded));
-    try std.testing.expectEqualStrings("B", loaded[0].name());
-    try std.testing.expectEqual(@as(usize, 0), cache.parse("velocitty-fonts 2 abc\n1\t2\tB\t/b.ttc\n", 0xabc, &loaded));
+    try std.testing.expectEqualStrings("Missing: Family", loaded[2].key.family());
+    try std.testing.expect(loaded[2].key.exact and loaded[2].face() == null);
+    const bad = "velocitty-fonts 2 abc\n0\t0\t0\tmonospace\trelative.ttf\n0\t0\t0\tmonospace\t\n1\t0\tx\tA\t/a.ttf\n1\t4\t0\tA\t/a.ttf\n1\t2\t2\tB\t/b.ttc\n";
+    try std.testing.expectEqual(@as(usize, 1), Cache.parse(bad, 0xabc, &loaded));
+    try std.testing.expectEqualStrings("B", loaded[0].key.family());
+    try std.testing.expect(loaded[0].key.style.bold and !loaded[0].key.style.italic);
+    try std.testing.expectEqual(@as(usize, 0), Cache.parse("velocitty-fonts 1 abc\n1\t2\tB\t/b.ttc\n", 0xabc, &loaded));
 }
 
 test "a stale cached font is served once, then replaced by fontconfig's answer" {
@@ -554,56 +519,47 @@ test "a stale cached font is served once, then replaced by fontconfig's answer" 
     var threaded = std.Io.Threaded.init(gpa, .{ .environ = std.testing.environ });
     defer threaded.deinit();
     const io = threaded.io();
-    const real = resolveFamily(io, gpa, "monospace", false) orelse return error.SkipZigTest;
+    const real = resolve(io, gpa, null, "monospace", .{}, false) orelse return error.SkipZigTest;
     defer gpa.free(real.path);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    var root_buf: [128]u8 = undefined;
-    cache.root = try std.fmt.bufPrint(&root_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
-    cache.enabled = true;
-    cache.stamp = 7;
-    defer {
-        cache.enabled = false;
-        cache.root = null;
-        cache.count = 0;
-        cache.wanted = 0;
-    }
-    cache.store(io, "monospace", false, .{ .path = "/proc/self/exe", .index = 9 });
-    cache.store(io, "Velocitty Missing Test Font", true, null);
-    cache.count = 0;
-    cache.enabled = false;
-    cache.stamp = 0;
-    var text: [4096]u8 = undefined;
-    var path_buf: [160]u8 = undefined;
-    const path = try std.fmt.bufPrint(&path_buf, "{s}/fonts", .{cache.root.?});
-    cache.count = cache.parse(try std.Io.Dir.cwd().readFile(io, path, &text), 7, &cache.entries);
-    cache.enabled = true;
-    cache.stamp = 7;
-    try std.testing.expectEqual(@as(usize, 2), cache.count);
-    try std.testing.expect(resolveFamily(io, gpa, "Velocitty Missing Test Font", true) == null);
-    const stale = resolveFamily(io, gpa, "monospace", false).?;
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    var earlier: Cache = .{ .dir = dir, .stamp = 7 };
+    earlier.store(io, &Cache.Key.init("monospace", .{}, false).?, .{ .path = "/proc/self/exe", .index = 9 });
+    earlier.store(io, &Cache.Key.init("Velocitty Missing Test Font", .{}, true).?, null);
+    var changed_config: Cache = .{ .dir = dir, .stamp = 8 };
+    changed_config.load(io);
+    try std.testing.expectEqual(@as(usize, 0), changed_config.count);
+
+    var c: Cache = .{ .dir = dir, .stamp = 7 };
+    c.load(io);
+    try std.testing.expectEqual(@as(usize, 2), c.count);
+    try std.testing.expect(resolve(io, gpa, &c, "Velocitty Missing Test Font", .{}, true) == null);
+    const stale = resolve(io, gpa, &c, "monospace", .{}, false).?;
     defer gpa.free(stale.path);
     try std.testing.expectEqualStrings("/proc/self/exe", stale.path);
-    try std.testing.expectEqual(@as(usize, 2), cache.wanted);
+    try std.testing.expectEqual(@as(usize, 2), c.wanted);
     var changed: usize = 0;
     var turns: usize = 0;
-    while (cache.wanted != 0 or cache.check != null) : (turns += 1) {
+    while (c.wanted != 0 or c.check != null) : (turns += 1) {
         try std.testing.expect(turns < 4096);
-        if (cache.poll(io)) changed += 1;
-        if (cache.check) |run| {
-            var pfd = [1]linux.pollfd{.{ .fd = run.fd, .events = linux.POLL.IN }};
-            _ = linux.poll(&pfd, 1, if (run.fd < 0) 1 else 5000);
+        if (c.poll(io)) changed += 1;
+        if (c.check) |run| {
+            var pfd = [1]linux.pollfd{.{ .fd = run.query.fd, .events = linux.POLL.IN }};
+            _ = linux.poll(&pfd, 1, if (run.query.fd < 0) 1 else 5000);
         }
     }
     try std.testing.expectEqual(@as(usize, 1), changed);
-    const fresh = resolveFamily(io, gpa, "monospace", false).?;
+    const fresh = resolve(io, gpa, &c, "monospace", .{}, false).?;
     defer gpa.free(fresh.path);
     try std.testing.expectEqualStrings(real.path, fresh.path);
     try std.testing.expectEqual(real.index, fresh.index);
-    try std.testing.expectEqual(@as(usize, 0), cache.wanted);
-    var saved: [2]cache.Entry = undefined;
-    try std.testing.expectEqual(@as(usize, 2), cache.parse(try std.Io.Dir.cwd().readFile(io, path, &text), 7, &saved));
-    try std.testing.expectEqualStrings(real.path, saved[0].face().?.path);
+    try std.testing.expectEqual(@as(usize, 0), c.wanted);
+    var saved: Cache = .{ .dir = dir, .stamp = 7 };
+    saved.load(io);
+    try std.testing.expectEqual(@as(usize, 2), saved.count);
+    try std.testing.expectEqualStrings(real.path, saved.entries[0].face().?.path);
 }
 
 test "a mapped font survives truncation of its file once settled" {
@@ -626,7 +582,158 @@ test "a mapped font survives truncation of its file once settled" {
     try tmp.dir.writeFile(io, .{ .sub_path = "font.bin", .data = &data });
     const other = try mapFile(io, path);
     try std.testing.expectEqual(pending + 1, file_backed_count);
-    release(std.testing.allocator, other, true);
+    unmap(std.testing.allocator, other);
     try std.testing.expectEqual(pending, file_backed_count);
-    release(std.testing.allocator, bytes, true);
+    unmap(std.testing.allocator, bytes);
+}
+
+test "fontconfig collection loads the selected outline face" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    const a = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(a, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const loaded = loadFamily(a, threaded.io(), "Noto Sans CJK SC", .{}, true) catch |err| switch (err) {
+        error.FontNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer loaded.deinit(a);
+    if (loaded.index == 0) return error.SkipZigTest;
+    const first = try @import("type/truetype.zig").Font.open(loaded.bytes);
+    const selected = try @import("type/truetype.zig").Font.openIndex(loaded.bytes, loaded.index);
+    try std.testing.expect(selected.outline);
+    // This character has locale-specific glyph forms in Noto's CJK collection.
+    try std.testing.expect((try first.glyphIndex(0x9AA8)) != (try selected.glyphIndex(0x9AA8)));
+}
+
+test "an exact lookup accepts its family in every style" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    const family = "DejaVu Sans Mono";
+    const regular = try TestFonts.load(family, .{});
+    defer regular.deinit(gpa);
+    const io = std.testing.io;
+    // The user's fontconfig may alias the family to another one.
+    const found = loadFamily(gpa, io, family, .{}, true) catch |err| switch (err) {
+        error.FontNotFound => return error.SkipZigTest,
+        else => return err,
+    };
+    defer found.deinit(gpa);
+    var checked = false;
+    for ([_]Type.Style{ .{ .bold = true }, .{ .italic = true }, .{ .bold = true, .italic = true } }) |style| {
+        // Fontconfig answers a missing style with the regular file.
+        const want = try TestFonts.load(family, fileStyle(style));
+        defer want.deinit(gpa);
+        if (std.mem.eql(u8, want.bytes, regular.bytes)) continue;
+        const styled = try loadFamily(gpa, io, family, style, true);
+        defer styled.deinit(gpa);
+        try std.testing.expect(!std.mem.eql(u8, styled.bytes, found.bytes));
+        checked = true;
+    }
+    if (!checked) return error.SkipZigTest;
+}
+
+test "a bind without the cache neither reads nor writes it" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var dir_buf: [128]u8 = undefined;
+    const dir = try std.fmt.bufPrint(&dir_buf, ".zig-cache/tmp/{s}", .{tmp.sub_path});
+    // An earlier bind asked for it.
+    cache = .{ .dir = dir, .stamp = 1 };
+    defer cache = null;
+    const io = std.testing.io;
+    var ctx = try Type.Context.init(gpa, .{});
+    defer ctx.deinit();
+    bind(&ctx, io, .{}) catch return error.SkipZigTest;
+    _ = try ctx.glyphStyled('A', 16, .{ .bold = true });
+    try std.testing.expectEqual(@as(usize, 0), cache.?.count);
+}
+test "native fonts load real primary faces and reject unrelated substitutions" {
+    if (builtin.os.tag == .linux) return error.SkipZigTest;
+    var ctx = try Type.Context.init(std.testing.allocator, .{});
+    defer ctx.deinit();
+    try bind(&ctx, std.Io.Threaded.global_single_threaded.io(), .{});
+    const glyph = try ctx.glyph('A', 16);
+    try std.testing.expect(glyph.advance > 0);
+    try std.testing.expectError(error.FontNotFound, FontFile.native(std.testing.allocator, "VelocittyMissingFont123", .{}, true));
+}
+
+test "macOS emoji fallback loads on demand and rasterizes color pixels" {
+    if (builtin.os.tag != .macos) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var ctx = try Type.Context.init(gpa, .{});
+    defer ctx.deinit();
+    try bind(&ctx, std.Io.Threaded.global_single_threaded.io(), .{});
+    _ = try ctx.glyph('A', 16);
+    try std.testing.expectEqual(@as(usize, 1), ctx.faces.items.len);
+
+    const glyph = try ctx.glyph(0x1F638, 32);
+    try std.testing.expect(glyph.color and glyph.glyph_id != 0);
+    try std.testing.expect(glyph.width > 0 and glyph.height > 0);
+    var colored: usize = 0;
+    for (0..glyph.height) |y| {
+        for (0..glyph.width) |x| {
+            const offset = (@as(usize, glyph.atlas_y) + y) * ctx.color_atlas.width + glyph.atlas_x + x;
+            const pixel = ctx.color_atlas.pixels[offset];
+            const r = (pixel >> 16) & 0xff;
+            const g = (pixel >> 8) & 0xff;
+            const b = pixel & 0xff;
+            if (pixel >> 24 >= 32 and (r != g or r != b)) colored += 1;
+        }
+    }
+    try std.testing.expect(colored > 8);
+    const loaded_faces = ctx.faces.items.len;
+    const cached = try ctx.glyph(0x1F638, 32);
+    try std.testing.expectEqual(glyph.font_id, cached.font_id);
+    try std.testing.expectEqual(loaded_faces, ctx.faces.items.len);
+}
+
+test "configured fonts defer coverage and styles while preserving fallback order" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    const gpa = std.testing.allocator;
+    var threaded = std.Io.Threaded.init(gpa, .{ .environ = std.testing.environ });
+    defer threaded.deinit();
+    const io = threaded.io();
+    for ([_][]const u8{ "Noto Sans Symbols", "Noto Sans Symbols 2" }) |name| {
+        const face = resolve(io, gpa, null, name, .{}, true) orelse return error.SkipZigTest;
+        gpa.free(face.path);
+    }
+    const primary = try loadFamily(gpa, io, default_family, .{}, false);
+    defer primary.deinit(gpa);
+    const fallback_lists = [_][]const []const u8{
+        &.{ "Noto Sans Symbols 2", "Velocitty Missing Test Font", "Noto Sans Symbols", "Noto Sans Symbols 2" },
+        &.{ "Noto Sans Symbols", "Noto Sans Symbols 2", "Noto Sans Symbols" },
+    };
+    for (fallback_lists, 0..) |list, round| {
+        var ctx = try Type.Context.init(gpa, .{});
+        defer ctx.deinit();
+        try bind(&ctx, io, .{ .fallbacks = list });
+        try std.testing.expectEqual(@as(usize, 1), ctx.faces.items.len);
+        try std.testing.expectEqualSlices(u8, primary.bytes, ctx.faces.items[0].font.bytes);
+        var duplicate_count: usize = 0;
+        for (ctx.lazy_fonts.items) |lazy| {
+            if (std.mem.eql(u8, lazy.name, "Noto Sans Symbols 2")) duplicate_count += 1;
+        }
+        try std.testing.expectEqual(@as(usize, 1), duplicate_count);
+        const first_custom = if (round == 0) "Noto Sans Symbols 2" else "Noto Sans Symbols";
+        const first_fallback = for (ctx.lazy_fonts.items) |lazy| {
+            if (!lazy.options.style.bold and !lazy.options.style.italic) break lazy;
+        } else unreachable;
+        try std.testing.expectEqualStrings(first_custom, first_fallback.name);
+        const ascii = try ctx.glyph('A', 16);
+        try std.testing.expectEqual(ctx.primary.?, ascii.font_id);
+        try std.testing.expectEqual(@as(usize, 1), ctx.faces.items.len);
+        _ = try ctx.glyph(0x10FFFF, 16);
+        for (ctx.lazy_fonts.items) |candidate| {
+            if (std.mem.eql(u8, candidate.name, "Velocitty Missing Test Font")) {
+                try std.testing.expect(candidate.attempted);
+                try std.testing.expect(candidate.id == null);
+            }
+        }
+        for ([_]u21{ 0x25B0, 0x25B1, 0x280B }) |cp| {
+            const glyph = try ctx.glyph(cp, 16);
+            try std.testing.expect(glyph.glyph_id != 0);
+        }
+    }
 }

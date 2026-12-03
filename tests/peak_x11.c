@@ -7,6 +7,8 @@ static void *review_calloc(size_t n, size_t size);
 #define PEAK_NO_GAMEPAD
 #include "../vendor/godstack/Peak/peak.c"
 #undef calloc
+/* Checks call the code under test inside assert(): keep them in every build mode. */
+#undef NDEBUG
 #include <assert.h>
 
 static struct peak_linux_win test_window;
@@ -307,11 +309,8 @@ static void drop_case(void) {
     assert(peak_window_epoll(&win, &ev));
     assert(ev.drop.n == prop_n - 7);
 }
-#ifndef REVIEW_NO_MAIN
-int main(int argc, char **argv) {
+int main(void) {
     PeakWindow win; PeakEvent ev;
-    if (argc > 1 && !strcmp(argv[1], "resize-uaf")) { resize_case(1); return 0; }
-    if (argc > 1 && !strcmp(argv[1], "drop-overread")) { drop_case(); return 0; }
     review_setup(&win, 1);
     assert(peak_window_epoll(&win, &ev) && ev.type == PEAK_EVENT_KEY_DOWN);
     assert(peak_window_epoll(&win, &ev) && ev.type == PEAK_EVENT_TEXT);
@@ -341,4 +340,3 @@ int main(int argc, char **argv) {
     drop_case();
     return 0;
 }
-#endif

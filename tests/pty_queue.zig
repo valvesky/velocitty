@@ -5,11 +5,11 @@ extern fn queue_test_read([*]u8, usize) c_int;
 extern fn queue_test_close() void;
 
 test "PTY input survives backpressure in order" {
-    var pty: platform.Pty = .{ .impl = .{} };
+    var pty: platform.Pty = .{};
     const fd = queue_test_open();
     try std.testing.expect(fd >= 0);
     defer queue_test_close();
-    pty.impl.proc.fd = fd;
+    pty.proc.fd = fd;
     defer pty.close();
     const payload = try std.testing.allocator.alloc(u8, 1024 * 1024);
     defer std.testing.allocator.free(payload);

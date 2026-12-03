@@ -245,10 +245,6 @@ pub const Window = extern struct {
         return peak_window_refresh_rate(self);
     }
 
-    pub fn pending(self: *Window) i32 {
-        return peak_window_pending(self);
-    }
-
     /// Backbuffer pixels. Valid until the next resize or close.
     pub fn backbuffer(self: *Window) []u32 {
         var w: usize = 0;
@@ -281,11 +277,13 @@ pub const Window = extern struct {
         peak_window_set_opacity(self, alpha);
     }
 
-    /// 0 default, 1 text, 2 hand, 3 wait, 4 crosshair, 5 not-allowed, 6 help.
-    pub fn setCursorShape(self: *Window, shape: u8) void {
-        peak_window_cursor_shape(self, shape);
+    pub fn setCursorShape(self: *Window, shape: CursorShape) void {
+        peak_window_cursor_shape(self, @backingInt(shape));
     }
 };
+
+/// `peak_window_cursor_shape`'s shapes, in its numbering.
+pub const CursorShape = enum(u8) { default, text, hand, wait, crosshair, not_allowed, help };
 
 pub const Proc = extern struct {
     fd: Handle,
@@ -430,7 +428,6 @@ extern fn peak_window_epoll(win: *Window, ev: *RawEvent) c_int;
 extern fn peak_window_fd(win: *Window) c_int;
 extern fn peak_window_scale(win: *Window) f32;
 extern fn peak_window_refresh_rate(win: *Window) c_uint;
-extern fn peak_window_pending(win: *Window) c_int;
 extern fn peak_window_backbuffer(win: *Window, width: *usize, height: *usize) ?[*]u32;
 extern fn peak_window_present(win: *Window) void;
 extern fn peak_window_present_rect(win: *Window, y: u32, h: u32) void;

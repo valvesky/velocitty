@@ -19,5 +19,7 @@ with tempfile.TemporaryDirectory(prefix="velocitty-smoke-") as temp:
     )
     if result.returncode:
         raise RuntimeError(f"native app failed ({result.returncode}): {result.stderr.decode(errors='replace')}")
-    assert (cwd / "port.txt").read_text().strip() == "velocitty-port-ready"
+    marker = cwd / "port.txt"
+    if not marker.is_file() or marker.read_text().strip() != "velocitty-port-ready":
+        raise RuntimeError(f"the child did not run in {cwd}: no velocitty-port-ready marker")
     print("Native window/PTY smoke passed, including Unicode cwd and child exit.")

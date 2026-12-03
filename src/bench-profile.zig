@@ -1,5 +1,4 @@
-//! Opt-in predicate instrumentation for the benchmark executable.
+//! The benchmark with every obsolescence proof timed (`-Dbench-profile`).
 const bench = @import("bench.zig");
 pub const main = bench.main;
-pub const obsolescenceSpanSample = bench.benchSpanSample;
-pub const obsolescencePrefixSample = bench.benchPrefixSample;
+pub const obsolescence_profiler = bench.ObsolescenceProfiler;

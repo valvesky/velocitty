@@ -1,7 +1,10 @@
-//! DCS (ESC P): DECRQSS, synchronized updates. Sixel/XTGETTCAP are ignored.
+//! DCS (ESC P): DECRQSS, XTGETTCAP, synchronized updates; sixel goes to the VT.
 
 const std = @import("std");
 const Vt = @import("vt.zig").VtState;
+const CtlString = @import("ctlstring.zig");
+const Identity = @import("identity.zig");
+const Sixel = @import("sixel.zig");
 
 pub fn dispatch(vt: *Vt, bytes: []const u8) void {
     if (bytes.len < 3 or bytes[0] != 0x1b or bytes[1] != 'P') return;
@@ -14,7 +17,7 @@ pub fn dispatch(vt: *Vt, bytes: []const u8) void {
     }
 
     switch (priv) {
-        '$' => if (i < bytes.len and bytes[i] == 'q') decrqss(vt, payload(bytes, i + 1)),
+        '$' => if (i < bytes.len and bytes[i] == 'q') decrqss(vt, CtlString.payload(bytes, i + 1)),
         '=' => {
             // DCS = 1 s / DCS = 2 s  (iTerm synchronized updates)
             var p: u16 = 0;
@@ -26,31 +29,9 @@ pub fn dispatch(vt: *Vt, bytes: []const u8) void {
                 if (p == 2) vt.flags.sync_output = false;
             }
         },
-        '+' => if (i < bytes.len and bytes[i] == 'q') xtgettcap(vt, payload(bytes, i + 1)),
-        else => if (isSixel(bytes)) vt.feedSixel(bytes),
+        '+' => if (i < bytes.len and bytes[i] == 'q') xtgettcap(vt, CtlString.payload(bytes, i + 1)),
+        else => if (Sixel.header(bytes)) |h| vt.feedSixel(h, bytes),
     }
-}
-
-fn isSixel(bytes: []const u8) bool {
-    var i: usize = 2;
-    while (i < bytes.len) : (i += 1) {
-        const c = bytes[i];
-        if (c == 'q') return true;
-        if ((c >= '0' and c <= '9') or c == ';') continue;
-        return false;
-    }
-    return false;
-}
-
-fn payload(bytes: []const u8, start: usize) []const u8 {
-    var end = bytes.len;
-    if (end > 0 and bytes[end - 1] == 0x07) {
-        end -= 1;
-    } else if (end >= 2 and bytes[end - 2] == 0x1b and bytes[end - 1] == '\\') {
-        end -= 2;
-    }
-    if (start >= end) return &.{};
-    return bytes[start..end];
 }
 
 fn decrqss(vt: *Vt, query: []const u8) void {
@@ -64,13 +45,7 @@ fn decrqss(vt: *Vt, query: []const u8) void {
         return;
     }
     if (query.len == 2 and query[0] == ' ' and query[1] == 'q') {
-        var mode: u16 = switch (vt.cursor_style) {
-            .block => 2,
-            .underline => 4,
-            .bar => 6,
-        };
-        if (vt.flags.cursor_blink) mode -= 1;
-        vt.respondFmt("\x1bP1$r{d} q\x1b\\", .{mode});
+        vt.respondFmt("\x1bP1$r{d} q\x1b\\", .{vt.cursorStyleParam()});
         return;
     }
     vt.respond("\x1bP0$r\x1b\\");
@@ -79,23 +54,33 @@ fn decrqss(vt: *Vt, query: []const u8) void {
 fn decrqssSgr(vt: *Vt) void {
     var buf: [128]u8 = undefined;
     var n: usize = 0;
-    const a = vt.grid().attrs;
+    const a = vt.grid().pen.attrs;
     n = append(buf[0..], n, "0");
     if (a.bold) n = append(buf[0..], n, "1");
     if (a.dim) n = append(buf[0..], n, "2");
     if (a.italic) n = append(buf[0..], n, "3");
-    if (a.underline) {
-        if (a.underline_style > 1) {
+    switch (a.underline) {
+        .none => {},
+        .single => n = append(buf[0..], n, "4"),
+        else => |style| {
             var tmp: [8]u8 = undefined;
-            const s = std.fmt.bufPrint(&tmp, "4:{d}", .{a.underline_style}) catch "4";
-            n = append(buf[0..], n, s);
-        } else n = append(buf[0..], n, "4");
+            n = append(buf[0..], n, std.fmt.bufPrint(&tmp, "4:{d}", .{@backingInt(style)}) catch unreachable);
+        },
     }
     if (a.blink) n = append(buf[0..], n, "5");
     if (a.inverse) n = append(buf[0..], n, "7");
     if (a.hidden) n = append(buf[0..], n, "8");
     if (a.strikethrough) n = append(buf[0..], n, "9");
-    if (n > 0) n -= 1; // strip last ;
+    const pen = vt.grid().pen;
+    var tmp: [24]u8 = undefined;
+    if (pen.fg_index) |i| {
+        n = append(buf[0..], n, std.fmt.bufPrint(&tmp, "38:5:{d}", .{i}) catch unreachable);
+    } else if (a.fg_explicit) {
+        n = append(buf[0..], n, std.fmt.bufPrint(&tmp, "38:2::{d}:{d}:{d}", .{ pen.fg.r, pen.fg.g, pen.fg.b }) catch unreachable);
+    }
+    if (a.bg_explicit) n = append(buf[0..], n, std.fmt.bufPrint(&tmp, "48:2::{d}:{d}:{d}", .{ pen.bg.r, pen.bg.g, pen.bg.b }) catch unreachable);
+    if (a.ul_color) n = append(buf[0..], n, std.fmt.bufPrint(&tmp, "58:2::{d}:{d}:{d}", .{ pen.ul.r, pen.ul.g, pen.ul.b }) catch unreachable);
+    if (n > 0) n -= 1;
     if (n < buf.len) {
         buf[n] = 'm';
         n += 1;
@@ -115,8 +100,8 @@ fn append(buf: []u8, n: usize, s: []const u8) usize {
 const Cap = struct { name: []const u8, value: []const u8 };
 
 const caps = [_]Cap{
-    .{ .name = "TN", .value = "xterm-256color" },
-    .{ .name = "name", .value = "xterm-256color" },
+    .{ .name = "TN", .value = Identity.term },
+    .{ .name = "name", .value = Identity.term },
     .{ .name = "Co", .value = "256" },
     .{ .name = "colors", .value = "256" },
     .{ .name = "RGB", .value = "8" },
@@ -134,7 +119,7 @@ fn xtgettcap(vt: *Vt, query: []const u8) void {
     while (it.next()) |hexname| {
         if (hexname.len == 0) continue;
         var name_buf: [32]u8 = undefined;
-        const name = hexDecode(hexname, &name_buf) orelse {
+        const name = std.fmt.hexToBytes(&name_buf, hexname) catch {
             vt.respond("\x1bP0+r");
             vt.respond(hexname);
             vt.respond("\x1b\\");
@@ -163,17 +148,6 @@ fn xtgettcap(vt: *Vt, query: []const u8) void {
     }
 }
 
-fn hexDecode(s: []const u8, out: []u8) ?[]u8 {
-    if (s.len < 2 or s.len % 2 != 0 or s.len / 2 > out.len) return null;
-    var i: usize = 0;
-    while (i < s.len) : (i += 2) {
-        const hi = hexNibble(s[i]) orelse return null;
-        const lo = hexNibble(s[i + 1]) orelse return null;
-        out[i / 2] = (hi << 4) | lo;
-    }
-    return out[0 .. s.len / 2];
-}
-
 fn hexEncode(s: []const u8, out: []u8) []u8 {
     const hex = "0123456789ABCDEF";
     var n: usize = 0;
@@ -184,13 +158,4 @@ fn hexEncode(s: []const u8, out: []u8) []u8 {
         n += 2;
     }
     return out[0..n];
-}
-
-fn hexNibble(c: u8) ?u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => null,
-    };
 }

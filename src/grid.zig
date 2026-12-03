@@ -7,8 +7,8 @@ pub const Color = packed struct {
     b: u8,
     a: u8 = 255,
 
-    pub const default_fg: Color = .{ .r = 170, .g = 170, .b = 170 };
-    pub const default_bg: Color = .{ .r = 0, .g = 0, .b = 0 };
+    pub const default_fg: Color = vga_palette[7];
+    pub const default_bg: Color = vga_palette[0];
 };
 
 pub const vga_palette = [_]Color{
@@ -27,31 +27,69 @@ pub const Scheme = struct {
     bg: Color = Color.default_bg,
     cursor: Color = Color.default_fg,
     palette: [16]Color = vga_palette,
+
+    /// Indexed color `i` (SGR 38;5;i): the palette, then xterm's 6x6x6
+    /// color cube and 24-step gray ramp.
+    pub fn color(self: Scheme, i: u8) Color {
+        if (i < 16) return self.palette[i];
+        if (i < 232) {
+            const x = i - 16;
+            const levels = [_]u8{ 0, 95, 135, 175, 215, 255 };
+            return .{ .r = levels[x / 36], .g = levels[(x % 36) / 6], .b = levels[x % 6] };
+        }
+        const v: u8 = 8 + 10 * (i - 232);
+        return .{ .r = v, .g = v, .b = v };
+    }
+
+    /// A dark background (for the color theme report, mode 2031).
+    pub fn dark(self: Scheme) bool {
+        return @as(u16, self.bg.r) + self.bg.g + self.bg.b < 384;
+    }
 };
+
+/// Underline shapes, numbered as SGR 4:n.
+pub const Underline = enum(u3) { none, single, double, curly, dotted, dashed };
 
 pub const Attrs = packed struct {
     bold: bool = false,
     dim: bool = false,
     italic: bool = false,
-    underline: bool = false,
     inverse: bool = false,
     hidden: bool = false,
     strikethrough: bool = false,
     blink: bool = false,
     link: bool = false,
-    /// Underline uses `Cell.ul` instead of fg.
+    /// Underline uses `Style.ul` instead of fg.
     ul_color: bool = false,
-    /// 0 none, 1 single, 2 double, 3 curly, 4 dotted, 5 dashed (foot SGR 4:n).
-    underline_style: u3 = 0,
+    /// SGR 4:n.
+    underline: Underline = .none,
     fg_explicit: bool = false,
     bg_explicit: bool = false,
-    _padding: u1 = 0,
+    _padding: u2 = 0,
 };
 
 pub const Rgb = packed struct {
     r: u8 = 0,
     g: u8 = 0,
     b: u8 = 0,
+};
+
+/// What printing and erasing paint with: colors (resolved RGB, as the
+/// SGRs set them), attributes, and the underline color while
+/// `attrs.ul_color`.
+pub const Pen = struct {
+    fg: Color = Color.default_fg,
+    bg: Color = Color.default_bg,
+    attrs: Attrs = .{},
+    ul: Rgb = .{},
+    /// The palette index `fg` was set from (30-37, 90-97, `38;5;N`); null
+    /// for a direct or default color.
+    fg_index: ?u8 = null,
+
+    /// The pen after a reset: the theme's colors, nothing else.
+    pub fn of(scheme: Scheme) Pen {
+        return .{ .fg = scheme.fg, .bg = scheme.bg };
+    }
 };
 
 /// `@memset` for cells: stores eight 8-byte cells per 64-byte vector.
@@ -83,7 +121,25 @@ pub const Style = packed struct(u128) {
     pub inline fn key(self: Style) u128 {
         return @bitCast(self);
     }
+
+    /// The OSC 8 target id this style links to, if it links.
+    pub inline fn linkId(self: Style) ?u24 {
+        return if (self.attrs.link and self.image != 0) self.image else null;
+    }
+
+    /// The image id a Kitty placeholder cell of this style names (0: none).
+    pub inline fn placeholderImage(self: Style) u24 {
+        return if (self.attrs.link) 0 else self.image;
+    }
 };
+
+/// A table that collects its dead entries when full grows (to `max`) once
+/// more than half of them survive a collection, so collections stay
+/// amortized O(1) per new entry.
+pub fn grownLimit(limit: anytype, live: anytype, max: @TypeOf(limit)) @TypeOf(limit) {
+    if (@as(u64, live) * 2 <= limit) return limit;
+    return @intCast(@min(@as(u64, limit) * 2, max));
+}
 
 /// Index into `Styles.list`. 0 is `Style{}`'s slot (it is recolored like
 /// any other entry, so it is not always `Style{}`).
@@ -294,11 +350,12 @@ pub const Styles = struct {
         defer live.deinit(allocator);
         const remap = allocator.alloc(u21, n) catch return;
         defer allocator.free(remap);
-        for (self.roots) |root| {
-            for (root.cells) |cell| {
-                if (cell.isCluster()) live.set(cell.codepoint - cluster_base);
+        const Mark = struct {
+            fn mark(set: *std.DynamicBitSetUnmanaged, cell: Cell) void {
+                if (cell.isCluster()) set.set(cell.codepoint - cluster_base);
             }
-        }
+        };
+        self.forEachCell(&live, Mark.mark);
         var next: u32 = 0;
         var off: u32 = 0;
         for (0..n) |i| {
@@ -319,7 +376,7 @@ pub const Styles = struct {
             }
         }
         c.rebuildMap(allocator);
-        if (next * 2 > c.limit) c.limit = @min(c.limit * 2, Clusters.max_ids);
+        c.limit = grownLimit(c.limit, next, Clusters.max_ids);
         self.gen +%= 1;
     }
 
@@ -376,10 +433,12 @@ pub const Styles = struct {
         const remap = allocator.alloc(StyleId, n) catch return;
         defer allocator.free(remap);
         live.set(0);
-        for (self.roots) |root| {
-            for (root.cells) |c| live.set(c.style);
-            for (root.tail) |t| live.set(@as(Cell, @bitCast(t)).style);
-        }
+        const Mark = struct {
+            fn cell(set: *std.DynamicBitSetUnmanaged, c: Cell) void {
+                set.set(c.style);
+            }
+        };
+        self.forEachCell(&live, Mark.cell);
         var next: StyleId = 0;
         for (0..n) |i| {
             if (!live.isSet(i)) continue;
@@ -397,7 +456,17 @@ pub const Styles = struct {
             }
         }
         self.rebuildMap();
-        if (@as(u64, next) * 2 > self.limit) self.limit = @intCast(@min(@as(u64, self.limit) * 2, std.math.maxInt(StyleId)));
+        self.limit = grownLimit(self.limit, next, std.math.maxInt(StyleId));
+    }
+
+    /// Call `f(ctx, cell)` for every cell either grid holds: screen,
+    /// scrollback, ring rows not in use and row-tail blanks. Whatever ids
+    /// these name are live.
+    pub fn forEachCell(self: *const Styles, ctx: anytype, comptime f: fn (@TypeOf(ctx), Cell) void) void {
+        for (self.roots) |root| {
+            for (root.cells) |c| f(ctx, c);
+            for (root.tail) |t| f(ctx, @bitCast(t));
+        }
     }
 
     /// Apply `f(ctx, &style)` to every entry (a palette or default color
@@ -438,6 +507,8 @@ pub const Grid = struct {
     slot: u1,
     /// Cells per row.
     width: u16,
+    /// Rows on screen.
+    height: u16,
     /// Use `extent` to shorten whole-row clears (tests turn it off to
     /// compare against clearing everything).
     lazy_clear: bool = true,
@@ -451,14 +522,9 @@ pub const Grid = struct {
     cursor: Cursor = .{},
     /// Last-column flag (DECAWM delayed wrap). Cursor stays on the last cell.
     wrap_pending: bool = false,
-    fg: Color = Color.default_fg,
-    bg: Color = Color.default_bg,
-    attrs: Attrs = .{},
-    saved_cursor: Cursor = .{},
-    saved_wrap_pending: bool = false,
-    saved_fg: Color = Color.default_fg,
-    saved_bg: Color = Color.default_bg,
-    saved_attrs: Attrs = .{},
+    pen: Pen = .{},
+    /// DECSC/DECRC.
+    saved: struct { cursor: Cursor = .{}, wrap_pending: bool = false, pen: Pen = .{} } = .{},
     scroll_top: u16 = 0,
     scroll_bottom: u16,
 
@@ -496,6 +562,7 @@ pub const Grid = struct {
             .styles = styles,
             .slot = slot,
             .width = cols,
+            .height = rows,
             .cap = cap,
             .used = rows,
             .scroll_bottom = rows -| 1,
@@ -562,30 +629,20 @@ pub const Grid = struct {
         mapped: bool = false,
     };
 
-    /// Compact the ring onto a new cell buffer. Scrollback is kept.
-    /// When `reflow` is set and the column count changes, soft-wrapped rows
-    /// are joined and re-broken at `new_cols` (primary screen). Alt screen
-    /// should pass `reflow=false` so TUIs can redraw.
-    pub fn resize(
-        self: *Grid,
-        allocator: std.mem.Allocator,
-        old_cols: u16,
-        old_rows: u16,
-        new_cols: u16,
-        new_rows: u16,
-        min_cap: u32,
-        reflow: bool,
-    ) std.mem.Allocator.Error!void {
+    /// Compact the ring onto a new cell buffer of `new_cols` x `new_rows`.
+    /// Scrollback is kept. The
+    /// `primary` screen's soft-wrapped rows are joined and re-broken at a
+    /// new width (moving `anchors` with their text), and a shorter screen
+    /// moves rows above the cursor into history; the alt screen is clipped,
+    /// for TUIs to redraw.
+    pub fn resize(self: *Grid, allocator: std.mem.Allocator, new_cols: u16, new_rows: u16, min_cap: u32, primary: bool, anchors: []Anchor) std.mem.Allocator.Error!void {
         assert(new_cols > 0 and new_rows > 0);
-        return self.resizeAnchored(allocator, old_cols, old_rows, new_cols, new_rows, min_cap, reflow, &.{});
-    }
-
-    pub fn resizeAnchored(self: *Grid, allocator: std.mem.Allocator, old_cols: u16, old_rows: u16, new_cols: u16, new_rows: u16, min_cap: u32, reflow: bool, anchors: []Anchor) std.mem.Allocator.Error!void {
-        if (reflow and new_cols != old_cols) {
+        const old_cols = self.width;
+        const old_rows = self.height;
+        if (primary and new_cols != old_cols) {
             try self.resizeReflow(allocator, old_cols, old_rows, new_cols, new_rows, min_cap, anchors);
-            return;
-        }
-        try self.resizeClip(allocator, old_cols, old_rows, new_cols, new_rows, min_cap, reflow);
+        } else try self.resizeClip(allocator, old_cols, old_rows, new_cols, new_rows, min_cap, primary);
+        self.height = new_rows;
     }
 
     fn resizeClip(
@@ -652,13 +709,13 @@ pub const Grid = struct {
         if (self.scroll != 0) self.scroll += shift;
         self.scroll = @min(self.scroll, new_hist);
         const pending = self.wrap_pending;
-        const saved_pending = self.saved_wrap_pending and self.saved_cursor.row >= shift;
+        const saved_pending = self.saved.wrap_pending and self.saved.cursor.row >= shift;
         self.cursor.row -|= @intCast(shift);
-        self.saved_cursor.row -|= @intCast(shift);
+        self.saved.cursor.row -|= @intCast(shift);
         self.clampCursors(new_cols, new_rows, old_rows);
         if (preserve_history and old_cols == new_cols) {
             self.wrap_pending = pending;
-            self.saved_wrap_pending = saved_pending;
+            self.saved.wrap_pending = saved_pending;
         }
     }
 
@@ -685,7 +742,7 @@ pub const Grid = struct {
         const blank = self.blankCell();
         var positions = [_]ReflowPosition{
             .{ .source = self.cursor, .wrap_pending = self.wrap_pending },
-            .{ .source = self.saved_cursor, .wrap_pending = self.saved_wrap_pending },
+            .{ .source = self.saved.cursor, .wrap_pending = self.saved.wrap_pending },
         };
 
         var out_cells: std.ArrayList(Cell) = .empty;
@@ -813,7 +870,7 @@ pub const Grid = struct {
         self.used = view + new_rows;
         self.scroll = 0;
         for (positions, 0..) |position, pos_index| {
-            const cursor = if (pos_index == 0) &self.cursor else &self.saved_cursor;
+            const cursor = if (pos_index == 0) &self.cursor else &self.saved.cursor;
             if (position.mapped) {
                 cursor.row = @intCast(@min(position.row -| drop -| view, new_rows - 1));
                 cursor.col = @min(position.col, new_cols - 1);
@@ -822,7 +879,7 @@ pub const Grid = struct {
                 cursor.col = @min(cursor.col, new_cols - 1);
             }
             const pending = position.mapped and position.wrap_pending;
-            if (pos_index == 0) self.wrap_pending = pending else self.saved_wrap_pending = pending;
+            if (pos_index == 0) self.wrap_pending = pending else self.saved.wrap_pending = pending;
         }
         self.clampScrollRegion(old_rows, new_rows);
         for (anchors) |*anchor| {
@@ -836,9 +893,9 @@ pub const Grid = struct {
         self.cursor.row = @min(self.cursor.row, new_rows - 1);
         self.cursor.col = @min(self.cursor.col, new_cols - 1);
         self.wrap_pending = false;
-        self.saved_cursor.row = @min(self.saved_cursor.row, new_rows - 1);
-        self.saved_cursor.col = @min(self.saved_cursor.col, new_cols - 1);
-        self.saved_wrap_pending = false;
+        self.saved.cursor.row = @min(self.saved.cursor.row, new_rows - 1);
+        self.saved.cursor.col = @min(self.saved.cursor.col, new_cols - 1);
+        self.saved.wrap_pending = false;
         self.clampScrollRegion(old_rows, new_rows);
     }
 
@@ -855,14 +912,14 @@ pub const Grid = struct {
         }
     }
 
-    pub fn reset(self: *Grid, cols: u16, rows: u16, scheme: Scheme) void {
+    pub fn reset(self: *Grid, scheme: Scheme) void {
+        const rows = self.height;
         const blank = Cell{ .style = self.styles.intern(.{ .fg = scheme.fg, .bg = scheme.bg }) };
         fillCells(self.cells, blank);
         @memset(self.extent, 0);
         @memset(self.tail, @as(u64, @bitCast(blank)));
-        self.width = cols;
         for (self.starts, 0..) |*s, i| {
-            s.* = @intCast(i * cols);
+            s.* = @intCast(i * self.width);
         }
         @memset(self.wraps, 0);
         self.head = 0;
@@ -870,14 +927,8 @@ pub const Grid = struct {
         self.scroll = 0;
         self.cursor = .{};
         self.wrap_pending = false;
-        self.fg = scheme.fg;
-        self.bg = scheme.bg;
-        self.attrs = .{};
-        self.saved_cursor = .{};
-        self.saved_wrap_pending = false;
-        self.saved_fg = scheme.fg;
-        self.saved_bg = scheme.bg;
-        self.saved_attrs = .{};
+        self.pen = .of(scheme);
+        self.saved = .{ .pen = self.pen };
         self.scroll_top = 0;
         self.scroll_bottom = rows -| 1;
     }
@@ -909,47 +960,51 @@ pub const Grid = struct {
     }
 
     /// Mutable row: it counts as fully written.
-    pub inline fn rowSlice(self: *Grid, row: u16, cols: u16) []Cell {
+    pub inline fn rowSlice(self: *Grid, row: u16) []Cell {
         const line_idx = self.lineIndex(row);
         self.extent[line_idx] = full_extent;
         const off = self.starts[line_idx];
-        return self.cells[off .. off + cols];
+        return self.cells[off .. off + self.width];
     }
 
-    pub inline fn rowSliceConst(self: *const Grid, row: u16, cols: u16) []const Cell {
+    pub inline fn rowSliceConst(self: *const Grid, row: u16) []const Cell {
         const line_idx = self.lineIndex(row);
         const off = self.starts[line_idx];
-        return self.cells[off .. off + cols];
+        return self.cells[off .. off + self.width];
     }
 
-    pub inline fn viewRowSliceConst(self: *const Grid, row: u16, cols: u16) []const Cell {
-        const line_idx = (self.head + self.cap - self.scroll + row) % self.cap;
+    /// Ring index of view row `row` (the screen scrolled back by `scroll`).
+    inline fn viewIndex(self: *const Grid, row: u16) u32 {
+        return (self.head + self.cap - self.scroll + row) % self.cap;
+    }
+
+    pub inline fn viewRowSliceConst(self: *const Grid, row: u16) []const Cell {
+        const line_idx = self.viewIndex(row);
         const off = self.starts[line_idx];
-        return self.cells[off .. off + cols];
+        return self.cells[off .. off + self.width];
     }
 
     pub inline fn viewCellAt(self: *const Grid, row: u16, col: u16) Cell {
-        const line_idx = (self.head + self.cap - self.scroll + row) % self.cap;
+        const line_idx = self.viewIndex(row);
         return self.cells[self.starts[line_idx] + col];
     }
 
     pub inline fn viewRowWrapped(self: *const Grid, row: u16) bool {
-        const line_idx = (self.head + self.cap - self.scroll + row) % self.cap;
+        const line_idx = self.viewIndex(row);
         return self.wraps[line_idx] != 0;
     }
 
     /// Full-grid scroll that keeps the outgoing top line in the ring (primary history).
-    pub fn historyScrollUp(self: *Grid, n: u16, cols: u16, rows: u16) void {
+    pub fn historyScrollUp(self: *Grid, n: u16) void {
+        const rows = self.height;
         var k: u16 = 0;
         while (k < n) : (k += 1) {
             self.head += 1;
             if (self.head == self.cap) self.head = 0;
             if (self.used < self.cap) self.used += 1;
             self.base += 1;
-            if (rows != 0) {
-                self.clearRange(rows - 1, 0, cols);
-                self.setRowWrap(rows - 1, false);
-            }
+            self.clearRange(rows - 1, 0, self.width);
+            self.setRowWrap(rows - 1, false);
             if (self.scroll != 0) {
                 const max_scroll = self.used -| @as(u32, rows);
                 self.scroll = @min(self.scroll + 1, max_scroll);
@@ -960,26 +1015,17 @@ pub const Grid = struct {
     /// The erase style: pen colors and which of them are explicit.
     pub inline fn blankStyle(self: *const Grid) Style {
         return .{
-            .attrs = .{ .fg_explicit = self.attrs.fg_explicit, .bg_explicit = self.attrs.bg_explicit },
-            .fg = self.fg,
-            .bg = self.bg,
+            .attrs = .{ .fg_explicit = self.pen.attrs.fg_explicit, .bg_explicit = self.pen.attrs.bg_explicit },
+            .fg = self.pen.fg,
+            .bg = self.pen.bg,
         };
     }
 
     /// A blank in the erase style. May intern (see `Styles`).
-    pub inline fn blankCell(self: *Grid) Cell {
+    pub inline fn blankCell(self: *const Grid) Cell {
         return .{ .codepoint = ' ', .style = self.styles.intern(self.blankStyle()) };
     }
 
-    /// Primary cell mutation primitive
-    pub fn writeCell(self: *Grid, row: u16, col: u16, cp: u21) void {
-        const id = self.styles.intern(.{ .attrs = self.attrs, .fg = self.fg, .bg = self.bg });
-        const cell = &self.cellPtr(row, col)[0];
-        self.noteWrite(row, col + 1);
-        cell.* = .{ .codepoint = cp, .style = id };
-    }
-
-    /// Clear cell range [start_col, end_col) on a given row
     pub fn clearRange(self: *Grid, row: u16, start_col: u16, end_col: u16) void {
         const line_idx = self.lineIndex(row);
         const row_offset = self.starts[line_idx];
@@ -998,8 +1044,8 @@ pub const Grid = struct {
         if (self.extent[line_idx] < end_col) self.extent[line_idx] = end_col;
     }
 
-    /// Insert blank characters at row/col, shifting existing cells right
-    pub fn insertCells(self: *Grid, row: u16, col: u16, count: u16, cols: u16) void {
+    pub fn insertCells(self: *Grid, row: u16, col: u16, count: u16) void {
+        const cols = self.width;
         if (col >= cols) return;
         const line_idx = self.lineIndex(row);
         const offset = self.starts[line_idx];
@@ -1017,8 +1063,8 @@ pub const Grid = struct {
         fillCells(self.cells[offset + col .. offset + col + shift_count], self.blankCell());
     }
 
-    /// Delete characters at row/col, shifting remaining cells left
-    pub fn deleteCells(self: *Grid, row: u16, col: u16, count: u16, cols: u16) void {
+    pub fn deleteCells(self: *Grid, row: u16, col: u16, count: u16) void {
+        const cols = self.width;
         if (col >= cols) return;
         const line_idx = self.lineIndex(row);
         const offset = self.starts[line_idx];
@@ -1040,23 +1086,23 @@ pub const Grid = struct {
     /// and the per-row metadata) instead of copying cells, so a scroll costs
     /// O(region rows), not O(region cells); the rows that come in at the
     /// bottom reuse the storage of the rows scrolled out, then are cleared.
-    pub fn scrollUp(self: *Grid, top: u16, bottom: u16, n: u16, cols: u16) void {
+    pub fn scrollUp(self: *Grid, top: u16, bottom: u16, n: u16) void {
         const count = @min(n, bottom - top + 1);
         self.rotateRowsUp(top, bottom, count);
         var clear_row: u16 = @intCast(@as(u32, bottom) + 1 - count);
         while (clear_row <= bottom) : (clear_row += 1) {
-            self.clearRange(clear_row, 0, cols);
+            self.clearRange(clear_row, 0, self.width);
             self.setRowWrap(clear_row, false);
         }
     }
 
-    pub fn scrollDown(self: *Grid, top: u16, bottom: u16, n: u16, cols: u16) void {
+    pub fn scrollDown(self: *Grid, top: u16, bottom: u16, n: u16) void {
         const count = @min(n, bottom - top + 1);
         // Down by `count` is up by the rest of the region.
         self.rotateRowsUp(top, bottom, bottom - top + 1 - count);
         var clear_row: u16 = top;
         while (clear_row < top + count) : (clear_row += 1) {
-            self.clearRange(clear_row, 0, cols);
+            self.clearRange(clear_row, 0, self.width);
             self.setRowWrap(clear_row, false);
         }
     }
@@ -1118,20 +1164,19 @@ pub const Grid = struct {
         }
     }
 
+    /// The scroll region is the whole screen.
+    pub inline fn fullRegion(self: *const Grid) bool {
+        return self.scroll_top == 0 and self.scroll_bottom + 1 == self.height;
+    }
+
     pub fn saveCursor(self: *Grid) void {
-        self.saved_cursor = self.cursor;
-        self.saved_wrap_pending = self.wrap_pending;
-        self.saved_fg = self.fg;
-        self.saved_bg = self.bg;
-        self.saved_attrs = self.attrs;
+        self.saved = .{ .cursor = self.cursor, .wrap_pending = self.wrap_pending, .pen = self.pen };
     }
 
     pub fn restoreCursor(self: *Grid) void {
-        self.cursor = self.saved_cursor;
-        self.wrap_pending = self.saved_wrap_pending;
-        self.fg = self.saved_fg;
-        self.bg = self.saved_bg;
-        self.attrs = self.saved_attrs;
+        self.cursor = self.saved.cursor;
+        self.wrap_pending = self.saved.wrap_pending;
+        self.pen = self.saved.pen;
     }
 };
 
@@ -1267,15 +1312,22 @@ fn cursorOffsetInLogical(
     return off + @min(@as(u32, cur_col), @as(u32, take));
 }
 
+/// Write `cp` in the pen's colors and attributes (tests only).
+fn testWrite(g: *Grid, row: u16, col: u16, cp: u21) void {
+    const id = g.styles.intern(.{ .attrs = g.pen.attrs, .fg = g.pen.fg, .bg = g.pen.bg });
+    g.noteWrite(row, col + 1);
+    g.cellPtr(row, col)[0] = .{ .codepoint = cp, .style = id };
+}
+
 test "reflow keeps glyphs" {
     const styles = try Styles.create(std.testing.allocator);
     defer styles.destroy();
     var g = try Grid.init(std.testing.allocator, 4, 2, 8, styles, 0);
     defer g.deinit(std.testing.allocator);
-    g.writeCell(0, 0, 'A');
-    g.writeCell(0, 1, 'B');
+    testWrite(&g, 0, 0, 'A');
+    testWrite(&g, 0, 1, 'B');
     try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(0, 0).codepoint);
-    try g.resize(std.testing.allocator, 4, 2, 6, 3, 8, true);
+    try g.resize(std.testing.allocator, 6, 3, 8, true, &.{});
     try std.testing.expectEqual(@as(u21, 'A'), g.cellAt(0, 0).codepoint);
     try std.testing.expectEqual(@as(u21, 'B'), g.cellAt(0, 1).codepoint);
 }
@@ -1286,19 +1338,19 @@ test "height shrink preserves history, saved cursor and absolute viewport" {
     defer styles.destroy();
     var g = try Grid.init(a, 4, 4, 8, styles, 0);
     defer g.deinit(a);
-    for (0..4) |r| g.writeCell(@intCast(r), 0, @intCast('A' + r));
+    for (0..4) |r| testWrite(&g, @intCast(r), 0, @intCast('A' + r));
     g.cursor = .{ .row = 3, .col = 2 };
     g.saveCursor();
     // Seed one existing history row, as after a full-screen scroll.
-    g.historyScrollUp(1, 4, 4);
+    g.historyScrollUp(1);
     g.cursor.row = 3;
-    g.saved_cursor.row = 2;
+    g.saved.cursor.row = 2;
     g.scroll = 1;
     const old_view = @as(i64, @intCast(g.base)) - g.scroll;
-    try g.resize(a, 4, 4, 4, 2, 8, true);
+    try g.resize(a, 4, 2, 8, true, &.{});
     try std.testing.expectEqual(@as(u32, 3), g.used - 2);
     try std.testing.expectEqual(@as(u16, 1), g.cursor.row);
-    try std.testing.expectEqual(@as(u16, 0), g.saved_cursor.row);
+    try std.testing.expectEqual(@as(u16, 0), g.saved.cursor.row);
     try std.testing.expectEqual(old_view, @as(i64, @intCast(g.base)) - g.scroll);
     const oldest = (g.head + g.cap - (g.used - 2)) % g.cap;
     try std.testing.expectEqual(@as(u21, 'A'), g.cells[g.starts[oldest]].codepoint);
@@ -1310,14 +1362,14 @@ test "wide reflow maps saved insertion point through padding" {
     defer styles.destroy();
     var g = try Grid.init(a, 4, 4, 8, styles, 0);
     defer g.deinit(a);
-    for ([_]u21{ 'a', 'b', '界', 0 }, 0..) |cp, col| g.writeCell(0, @intCast(col), cp);
+    for ([_]u21{ 'a', 'b', '界', 0 }, 0..) |cp, col| testWrite(&g, 0, @intCast(col), cp);
     g.cursor = .{ .col = 3 };
     g.wrap_pending = true;
     g.saveCursor();
-    try g.resize(a, 4, 4, 3, 4, 8, true);
+    try g.resize(a, 3, 4, 8, true, &.{});
     try std.testing.expectEqual(Cursor{ .row = 1, .col = 2 }, g.cursor);
-    try std.testing.expectEqual(g.cursor, g.saved_cursor);
-    try std.testing.expect(!g.wrap_pending and !g.saved_wrap_pending);
+    try std.testing.expectEqual(g.cursor, g.saved.cursor);
+    try std.testing.expect(!g.wrap_pending and !g.saved.wrap_pending);
 }
 
 test "reflow ending at the new margin retains an insertion point" {
@@ -1326,9 +1378,9 @@ test "reflow ending at the new margin retains an insertion point" {
     defer styles.destroy();
     var g = try Grid.init(a, 4, 1, 4, styles, 0);
     defer g.deinit(a);
-    for ("abc", 0..) |cp, col| g.writeCell(0, @intCast(col), cp);
+    for ("abc", 0..) |cp, col| testWrite(&g, 0, @intCast(col), cp);
     g.cursor.col = 3;
-    try g.resize(a, 4, 1, 3, 1, 4, true);
+    try g.resize(a, 3, 1, 4, true, &.{});
     try std.testing.expectEqual(Cursor{ .col = 2 }, g.cursor);
     try std.testing.expect(g.wrap_pending);
 }
@@ -1339,11 +1391,11 @@ test "saved cursor beyond text survives reflow" {
     defer styles.destroy();
     var g = try Grid.init(a, 4, 2, 4, styles, 0);
     defer g.deinit(a);
-    g.saved_cursor = .{ .col = 2 };
+    g.saved.cursor = .{ .col = 2 };
     g.cursor.row = 1;
-    g.writeCell(1, 0, 'Y');
-    try g.resize(a, 4, 2, 5, 2, 4, true);
-    try std.testing.expectEqual(Cursor{ .col = 2 }, g.saved_cursor);
+    testWrite(&g, 1, 0, 'Y');
+    try g.resize(a, 5, 2, 4, true, &.{});
+    try std.testing.expectEqual(Cursor{ .col = 2 }, g.saved.cursor);
     try std.testing.expectEqual(@as(u21, 'Y'), g.cellAt(1, 0).codepoint);
 }
 
@@ -1364,7 +1416,7 @@ fn checkRegionScrolls(cap: u32) !void {
     var g = try Grid.init(a, cols, rows, cap, styles, 0);
     defer g.deinit(a);
     // Start away from ring index 0 so rows wrap around the ring.
-    if (cap > rows) g.historyScrollUp(9, cols, rows) else g.head = 3;
+    if (cap > rows) g.historyScrollUp(9) else g.head = 3;
     // Reference: each row holds one marker in every cell (' ' = cleared)
     // and a soft-wrap flag; both must travel with the row.
     var model: [rows]u21 = undefined;
@@ -1388,7 +1440,7 @@ fn checkRegionScrolls(cap: u32) !void {
             }
             // Written rows have a full `extent`: the lazy clear of a row that
             // moved must clear its own cells, not the row that was there.
-            for (0..cols) |c| g.writeCell(@intCast(r), @intCast(c), model[r]);
+            for (0..cols) |c| testWrite(&g, @intCast(r), @intCast(c), model[r]);
             g.setRowWrap(@intCast(r), wrapped[r]);
         }
         const top = rand.intRangeAtMost(u16, 0, rows - 1);
@@ -1399,21 +1451,21 @@ fn checkRegionScrolls(cap: u32) !void {
         const before = model;
         const before_wrap = wrapped;
         if (rand.boolean()) {
-            g.scrollUp(top, bottom, n, cols);
+            g.scrollUp(top, bottom, n);
             for (top..bottom + 1) |r| {
                 const src = r + count;
                 model[r] = if (src <= bottom) before[src] else ' ';
                 wrapped[r] = if (src <= bottom) before_wrap[src] else false;
             }
         } else {
-            g.scrollDown(top, bottom, n, cols);
+            g.scrollDown(top, bottom, n);
             for (top..bottom + 1) |r| {
                 model[r] = if (r >= top + count) before[r - count] else ' ';
                 wrapped[r] = if (r >= top + count) before_wrap[r - count] else false;
             }
         }
         for (0..rows) |r| {
-            for (g.rowSliceConst(@intCast(r), cols)) |cell| try std.testing.expectEqual(model[r], cell.codepoint);
+            for (g.rowSliceConst(@intCast(r))) |cell| try std.testing.expectEqual(model[r], cell.codepoint);
             try std.testing.expectEqual(wrapped[r], g.wraps[g.lineIndex(@intCast(r))] != 0);
         }
     }

@@ -28,8 +28,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libwayland-dev fontconfig fonts-dejavu-core fonts-noto-core fonts-noto-cjk fonts-noto-color-emoji xvfb
       - name: Inline, firehose and portable PTY tests
         run: zig build test -Dtarget=x86_64-linux-musl
-      - name: Package layout regressions
-        run: python3 tests/package_test.py
+      - name: Package layout and benchmark script regressions
+        run: for t in tests/*_test.py; do python3 "$t" || exit 1; done
       - name: Build and package four Linux targets
         run: zig build package -Drelease-os=linux -j2
       - name: Native GNU window and PTY smoke
@@ -66,11 +66,11 @@ jobs:
         shell: pwsh
         timeout-minutes: 8
         run: |
-          zig build check
+          zig build test-install
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           # Run the binaries directly so progress is visible and a hang names its test.
-          foreach ($name in 'test.exe', 'peak-native-test.exe') {
-            $exe = Get-ChildItem .zig-cache\o -Recurse -Filter $name | Sort-Object LastWriteTime | Select-Object -Last 1
+          foreach ($exe in Get-ChildItem zig-out\tests\*.exe) {
+            $name = $exe.Name
             Write-Host "== $($exe.FullName)"
             $p = Start-Process -FilePath $exe.FullName -NoNewWindow -PassThru
             if (-not $p.WaitForExit(180000)) {
@@ -119,7 +119,7 @@ jobs:
           zig build -Dtarget=x86_64-macos.11.0 -Doptimize=ReleaseFast -Dmacos-sdk="$SDKROOT" -p zig-out/mac-x86_64
       - name: Package universal app and DMG
         run: |
-          version=$(python3 -c 'import re,pathlib; print(re.search(r"\.version = \"([^\"]+)\"",pathlib.Path("build.zig.zon").read_text())[1])')
+          version=$(python3 scripts/release_info.py)
           python3 scripts/package.py "$version" universal-macos zig-out/mac-arm64/bin/velocitty packages --universal zig-out/mac-x86_64/bin/velocitty
       - name: Mount DMG and launch packaged app
         run: |

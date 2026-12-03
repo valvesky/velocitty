@@ -37,9 +37,8 @@
 //! `[colors]`, `[colors.primary]`, `[colors.cursor]`, `[colors.normal]`, and
 //! `[colors.bright]` are accepted, as are `fg` / `bg` and `bright_red`-style
 //! keys. Omarchy `colors.toml` (`muted`, `bright_foreground`, root ANSI) is
-//! accepted. `refreshrate` / `hz` and `whitelist` are parsed for compatibility
-//! but are not applied by the runtime. Cadence follows Hyprland, else 60 Hz.
-//! `pad` / `padding` is inner window margin in CSS pixels (default 14).
+//! accepted. `pad` / `padding` is inner window margin in CSS pixels
+//! (default 14).
 //! Supported settings use bare table/key names and single-line strings.
 //! Unknown keys and tables (including array tables) are skipped without
 //! interpreting their values; this is not a full TOML validator.
@@ -48,13 +47,17 @@
 //! re-read colors and font without a restart. Desktop themes are Omarchy's
 //! and vici's (`$XDG_CONFIG_HOME/vici/current/theme/colors.toml`, the same
 //! format); inside a vici session (`XDG_CURRENT_DESKTOP=vici`) vici's wins,
-//! elsewhere Omarchy's. Unset family uses fontconfig
-//! `monospace` (`omarchy font current`). Size falls back to Alacritty, then
-//! 9 pt if the Omarchy theme's colors.toml exists, otherwise 8 pt.
+//! elsewhere Omarchy's. Unset family uses FontSource's default family
+//! (fontconfig `monospace`, `omarchy font current`). Size falls back to
+//! Alacritty, then 9 pt if the Omarchy theme's colors.toml exists,
+//! otherwise 8 pt (12 pt on Windows and macOS).
 
 const std = @import("std");
 const builtin = @import("builtin");
 const Grid = @import("grid.zig");
+const Diagnostics = @import("diagnostics.zig");
+const env = @import("env.zig");
+const FontSource = @import("fontsource.zig");
 
 pub const Scheme = Grid.Scheme;
 
@@ -65,6 +68,13 @@ pub const FontFamily = struct {
     name: [max_font_family]u8 = @splat(0),
     len: u8 = 0,
 
+    fn init(value: []const u8) error{InvalidToml}!FontFamily {
+        if (std.mem.indexOfScalar(u8, value, 0) != null or value.len > max_font_family) return error.InvalidToml;
+        var family: FontFamily = .{ .len = @intCast(value.len) };
+        @memcpy(family.name[0..value.len], value);
+        return family;
+    }
+
     pub fn slice(self: *const FontFamily) []const u8 {
         return self.name[0..self.len];
     }
@@ -72,35 +82,38 @@ pub const FontFamily = struct {
 
 pub const Config = struct {
     scheme: Scheme = .{},
-    /// Legacy setting, parsed but not applied by the runtime.
-    hz: u32 = 30,
-    /// Legacy setting, parsed but not applied during line splitting.
-    whitelist: bool = false,
     /// Inner window margin in CSS pixels (all sides).
     pad_px: u32 = 14,
-    font_family: [max_font_family]u8 = @splat(0),
-    font_family_len: u8 = 0,
+    font_family: FontFamily = .{},
     /// Ordered installed families, before built-in fallbacks. Empty keeps defaults.
     font_fallbacks: [max_font_fallbacks]FontFamily = @splat(.{}),
     font_fallbacks_len: u8 = 0,
-    /// Point size (Alacritty/Foot/Ghostty). 0 = unspecified (caller default).
+    /// Point size (Alacritty/Foot/Ghostty). `load` always sets one; 0 is
+    /// unset only while overlaying files.
     font_size: f32 = 0,
 
     pub fn family(self: *const Config) ?[]const u8 {
-        if (self.font_family_len == 0) return null;
-        return self.font_family[0..self.font_family_len];
+        if (self.font_family.len == 0) return null;
+        return self.font_family.slice();
     }
 
     pub fn fallbackFamilies(self: *const Config) []const FontFamily {
         return self.font_fallbacks[0..self.font_fallbacks_len];
     }
+
+    /// The configured fonts, the fallback names kept in `names`.
+    pub fn fonts(self: *const Config, names: *[max_font_fallbacks][]const u8) FontSource.Request {
+        const families = self.fallbackFamilies();
+        for (families, names[0..families.len]) |*f, *name| name.* = f.slice();
+        return .{ .family = self.family(), .fallbacks = names[0..families.len] };
+    }
 };
 
-pub fn parse(src: []const u8) error{InvalidToml}!Config {
+fn parse(src: []const u8) error{InvalidToml}!Config {
     return parseInto(src, .{});
 }
 
-pub fn parseInto(src: []const u8, base: Config) error{InvalidToml}!Config {
+fn parseInto(src: []const u8, base: Config) error{InvalidToml}!Config {
     var p = Parser{ .src = stripBom(src) };
     return p.run(base);
 }
@@ -134,57 +147,6 @@ fn errorPos(src: []const u8, at: usize) ParseErrorPos {
     return .{ .pos = pos, .line = line, .col = @intCast(pos - line_start + 1) };
 }
 
-// Startup/reload diagnostics. GUI-subsystem Windows builds and macOS apps
-// launched from Finder have no visible stderr, so messages are also kept in a
-// small bounded buffer that main feeds to the terminal as text.
-var diag_store: [2048]u8 = undefined;
-var diag_len: usize = 0;
-var diag_visible_override: ?bool = null;
-
-fn stderrIsTerminal() bool {
-    if (builtin.os.tag == .windows) {
-        const h = GetStdHandle(@bitCast(@as(i32, -12)));
-        var mode: u32 = 0;
-        return h != null and GetConsoleMode(h, &mode) != 0;
-    }
-    if (!builtin.link_libc) return true;
-    return std.c.isatty(2) != 0;
-}
-
-extern "kernel32" fn GetStdHandle(id: u32) callconv(.winapi) ?*anyopaque;
-extern "kernel32" fn GetConsoleMode(h: ?*anyopaque, mode: *u32) callconv(.winapi) i32;
-
-/// Reports to stderr and, when stderr is not a terminal, queues the message
-/// for display inside the window. Dropped when the buffer is full.
-pub fn report(comptime fmt: []const u8, args: anytype) void {
-    if (!builtin.is_test) std.debug.print("velocitty: " ++ fmt ++ "\n", args);
-    if (diag_visible_override orelse stderrIsTerminal()) return;
-    var tmp: [512]u8 = undefined;
-    // Plain text: the queue is fed through `VtState.feedText`, which prints
-    // and runs C0 controls but does not parse escape sequences.
-    const msg = std.fmt.bufPrint(&tmp, "velocitty: " ++ fmt ++ "\r\n", args) catch tmp[0..0];
-    if (diag_len + msg.len > diag_store.len) return;
-    @memcpy(diag_store[diag_len..][0..msg.len], msg);
-    diag_len += msg.len;
-}
-
-/// Returns queued diagnostics (valid until the next `report`) and clears them.
-pub fn takeDiagnostics() []const u8 {
-    const out = diag_store[0..diag_len];
-    diag_len = 0;
-    return out;
-}
-
-pub fn parseScheme(src: []const u8) error{InvalidToml}!Scheme {
-    return (try parse(src)).scheme;
-}
-
-pub fn loadFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8) ?Config {
-    var cfg: Config = .{};
-    overlayFile(io, gpa, path, &cfg);
-    return cfg;
-}
-
 /// User config, then the desktop themes (theme colors win when present):
 /// vici's and Omarchy's, the current desktop's last.
 pub fn load(io: std.Io, gpa: std.mem.Allocator) Config {
@@ -208,7 +170,7 @@ fn overlayVici(io: std.Io, gpa: std.mem.Allocator, buf: []u8, cfg: *Config) void
 
 /// vici (an Arch + X11 desktop) exports XDG_CURRENT_DESKTOP=vici in its session.
 fn inViciSession() bool {
-    return isViciDesktop(envSpan("XDG_CURRENT_DESKTOP"));
+    return isViciDesktop(env.get("XDG_CURRENT_DESKTOP"));
 }
 
 fn isViciDesktop(desktop: ?[]const u8) bool {
@@ -222,8 +184,8 @@ fn isViciDesktop(desktop: ?[]const u8) bool {
 
 fn fillUnsetFont(io: std.Io, gpa: std.mem.Allocator, buf: []u8, cfg: *Config) void {
     // Omarchy's source of truth is fontconfig `monospace` (`omarchy font current`).
-    // Copy size from Alacritty when unset; leave family empty so loadFonts fc-matches
-    // monospace (user fonts.conf + ~/.local/share/fonts) instead of a stale terminal config.
+    // Copy only the size from Alacritty; an unset family stays unset, so FontSource
+    // binds its default family rather than a stale terminal config's.
     var tmp: Config = .{};
     if (xdgConfigPath(buf, "alacritty/alacritty.toml")) |path| overlayFile(io, gpa, path, &tmp);
     if (cfg.font_size == 0 and tmp.font_size != 0) cfg.font_size = tmp.font_size;
@@ -245,7 +207,8 @@ fn fontSizeFallback(io: std.Io, theme_colors: ?[]const u8) f32 {
     return defaultFontSize(builtin.os.tag, st.kind == .file);
 }
 
-/// Fingerprint of config/theme/font files. Changes when Omarchy swaps the theme.
+/// Fingerprint of the config and theme files. Changes when Omarchy swaps
+/// the theme. (FontSource watches fontconfig's files.)
 pub fn watchStamp(io: std.Io) u64 {
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     var stamp: u64 = 0;
@@ -258,7 +221,6 @@ pub fn watchStamp(io: std.Io) u64 {
     if (omarchyThemePath(&buf, "colors.toml")) |path| stamp = mix(stamp, fileStamp(io, path));
     if (omarchyThemePath(&buf, "alacritty.toml")) |path| stamp = mix(stamp, fileStamp(io, path));
     if (viciThemePath(&buf, "colors.toml")) |path| stamp = mix(stamp, fileStamp(io, path));
-    if (fontconfigPath(&buf)) |path| stamp = mix(stamp, fileStamp(io, path));
     if (xdgConfigPath(&buf, "alacritty/alacritty.toml")) |path| stamp = mix(stamp, fileStamp(io, path));
     return stamp;
 }
@@ -281,23 +243,13 @@ fn overlayFile(io: std.Io, gpa: std.mem.Allocator, path: []const u8, cfg: *Confi
     defer gpa.free(bytes);
     var err: ParseErrorPos = .{};
     cfg.* = parseIntoPos(bytes, cfg.*, &err) catch {
-        report("invalid config {s} line {d} column {d}", .{ path, err.line, err.col });
+        Diagnostics.report("invalid config {s} line {d} column {d}", .{ path, err.line, err.col });
         return;
     };
 }
 
-fn envSpan(key: [:0]const u8) ?[]const u8 {
-    return @import("env.zig").get(key);
-}
-
 fn xdgConfigPath(buf: []u8, rel: []const u8) ?[]u8 {
-    if (envSpan("XDG_CONFIG_HOME")) |xdg| {
-        return std.fmt.bufPrint(buf, "{s}/{s}", .{ xdg, rel }) catch null;
-    }
-    if (envSpan("HOME")) |home| {
-        return std.fmt.bufPrint(buf, "{s}/.config/{s}", .{ home, rel }) catch null;
-    }
-    return null;
+    return env.userPath(buf, "XDG_CONFIG_HOME", ".config", rel);
 }
 
 const config_rel = "velocitty/config.toml";
@@ -311,18 +263,18 @@ fn configCandidates(bufs: *ConfigBufs) [max_candidates]?[]const u8 {
     var out: [max_candidates]?[]const u8 = @splat(null);
     switch (builtin.os.tag) {
         .windows => {
-            if (envSpan("XDG_CONFIG_HOME")) |xdg| out[0] = std.fmt.bufPrint(&bufs[0], "{s}/" ++ config_rel, .{xdg}) catch null;
-            if (envSpan("APPDATA")) |dir| {
+            if (env.get("XDG_CONFIG_HOME")) |xdg| out[0] = std.fmt.bufPrint(&bufs[0], "{s}/" ++ config_rel, .{xdg}) catch null;
+            if (env.get("APPDATA")) |dir| {
                 out[1] = std.fmt.bufPrint(&bufs[1], "{s}/" ++ config_rel, .{dir}) catch null;
-            } else if (envSpan("USERPROFILE")) |dir| {
+            } else if (env.get("USERPROFILE")) |dir| {
                 out[1] = std.fmt.bufPrint(&bufs[1], "{s}/AppData/Roaming/" ++ config_rel, .{dir}) catch null;
             }
-            if (envSpan("USERPROFILE")) |dir| out[2] = std.fmt.bufPrint(&bufs[2], "{s}/.config/" ++ config_rel, .{dir}) catch null;
-            if (envSpan("HOME")) |dir| out[3] = std.fmt.bufPrint(&bufs[3], "{s}/.config/" ++ config_rel, .{dir}) catch null;
+            if (env.get("USERPROFILE")) |dir| out[2] = std.fmt.bufPrint(&bufs[2], "{s}/.config/" ++ config_rel, .{dir}) catch null;
+            if (env.get("HOME")) |dir| out[3] = std.fmt.bufPrint(&bufs[3], "{s}/.config/" ++ config_rel, .{dir}) catch null;
         },
         .macos => {
-            if (envSpan("XDG_CONFIG_HOME")) |xdg| out[0] = std.fmt.bufPrint(&bufs[0], "{s}/" ++ config_rel, .{xdg}) catch null;
-            if (envSpan("HOME")) |dir| {
+            if (env.get("XDG_CONFIG_HOME")) |xdg| out[0] = std.fmt.bufPrint(&bufs[0], "{s}/" ++ config_rel, .{xdg}) catch null;
+            if (env.get("HOME")) |dir| {
                 out[1] = std.fmt.bufPrint(&bufs[1], "{s}/Library/Application Support/" ++ config_rel, .{dir}) catch null;
                 out[2] = std.fmt.bufPrint(&bufs[2], "{s}/.config/" ++ config_rel, .{dir}) catch null;
             }
@@ -354,26 +306,16 @@ fn userConfigPath(io: std.Io, bufs: *ConfigBufs) ?[]const u8 {
     return pickConfigPath(&cands, io, fileExists);
 }
 
+/// `name` in Omarchy's current state ($XDG_STATE_HOME/omarchy/current).
 fn omarchyCurrentPath(buf: []u8, name: []const u8) ?[]u8 {
     if (builtin.os.tag != .linux) return null;
-    if (envSpan("XDG_STATE_HOME")) |xdg| {
-        return std.fmt.bufPrint(buf, "{s}/omarchy/current/{s}", .{ xdg, name }) catch null;
-    }
-    if (envSpan("HOME")) |home| {
-        return std.fmt.bufPrint(buf, "{s}/.local/state/omarchy/current/{s}", .{ home, name }) catch null;
-    }
-    return null;
+    var rel: [256]u8 = undefined;
+    return env.userPath(buf, "XDG_STATE_HOME", ".local/state", std.fmt.bufPrint(&rel, "omarchy/current/{s}", .{name}) catch return null);
 }
 
 fn omarchyThemePath(buf: []u8, name: []const u8) ?[]u8 {
-    if (builtin.os.tag != .linux) return null;
-    if (envSpan("XDG_STATE_HOME")) |xdg| {
-        return std.fmt.bufPrint(buf, "{s}/omarchy/current/theme/{s}", .{ xdg, name }) catch null;
-    }
-    if (envSpan("HOME")) |home| {
-        return std.fmt.bufPrint(buf, "{s}/.local/state/omarchy/current/theme/{s}", .{ home, name }) catch null;
-    }
-    return null;
+    var rel: [256]u8 = undefined;
+    return omarchyCurrentPath(buf, std.fmt.bufPrint(&rel, "theme/{s}", .{name}) catch return null);
 }
 
 /// vici keeps its current theme at $XDG_CONFIG_HOME/vici/current/theme
@@ -383,16 +325,6 @@ fn viciThemePath(buf: []u8, name: []const u8) ?[]u8 {
     var rel: [64]u8 = undefined;
     const r = std.fmt.bufPrint(&rel, "vici/current/theme/{s}", .{name}) catch return null;
     return xdgConfigPath(buf, r);
-}
-
-fn fontconfigPath(buf: []u8) ?[]u8 {
-    if (envSpan("XDG_CONFIG_HOME")) |xdg| {
-        return std.fmt.bufPrint(buf, "{s}/fontconfig/fonts.conf", .{xdg}) catch null;
-    }
-    if (envSpan("HOME")) |home| {
-        return std.fmt.bufPrint(buf, "{s}/.config/fontconfig/fonts.conf", .{home}) catch null;
-    }
-    return null;
 }
 
 const Parser = struct {
@@ -441,13 +373,7 @@ const Parser = struct {
         const general = isGeneral(self.table);
         const font_table = isFontTable(self.table);
         const settings = general or font_table or self.table.len == 0;
-        if (general and isHzKey(key)) {
-            const hz = try self.parseInteger();
-            if (hz == 0) return error.InvalidToml;
-            config.hz = hz;
-        } else if (general and isWhitelistKey(key)) {
-            config.whitelist = try self.parseBool();
-        } else if (general and isPadKey(key)) {
+        if (general and isPadKey(key)) {
             config.pad_px = try self.parseInteger();
         } else if (settings and isFontSizeKey(key)) {
             const size = try self.parseNumber();
@@ -455,17 +381,14 @@ const Parser = struct {
             config.font_size = size;
         } else if (settings and isFontFamilyKey(key)) {
             const value = try self.parseString();
-            try setFamily(config, value);
+            config.font_family = try .init(value);
         } else if (font_table and std.mem.eql(u8, key, "fallbacks")) {
             try self.parseFontFallbacks(config);
         } else if (font_table and std.mem.eql(u8, key, "normal") and self.i < self.src.len and self.src[self.i] == '{') {
             try self.parseFontInline(config);
-        } else if (isColorKey(self.table, key) and self.i < self.src.len and (self.src[self.i] == '"' or self.src[self.i] == '\'')) {
+        } else if (colorSlot(self.table, key) != null and self.i < self.src.len and (self.src[self.i] == '"' or self.src[self.i] == '\'')) {
             const value = try self.parseString();
-            if (parseColor(value)) |color| {
-                const table = if (isGeneral(self.table)) "" else self.table;
-                apply(&config.scheme, table, key, color);
-            } else |_| {}
+            if (parseColor(value)) |color| colorSlot(self.table, key).?.set(&config.scheme, color) else |_| {}
         } else {
             try self.skipValue();
         }
@@ -500,12 +423,9 @@ const Parser = struct {
                 return;
             }
             const value = try self.parseString();
-            if (std.mem.trim(u8, value, " \t").len == 0 or value.len > max_font_family or
-                std.mem.indexOfScalar(u8, value, 0) != null or
-                config.font_fallbacks_len == max_font_fallbacks) return error.InvalidToml;
-            const entry = &config.font_fallbacks[config.font_fallbacks_len];
-            @memcpy(entry.name[0..value.len], value);
-            entry.len = @intCast(value.len);
+            // An empty family means the default, which is no fallback.
+            if (std.mem.trim(u8, value, " \t").len == 0 or config.font_fallbacks_len == max_font_fallbacks) return error.InvalidToml;
+            config.font_fallbacks[config.font_fallbacks_len] = try .init(value);
             config.font_fallbacks_len += 1;
             self.skipSpaceComments();
             if (self.i >= self.src.len) return error.InvalidToml;
@@ -539,7 +459,7 @@ const Parser = struct {
             self.skipSpaces();
             if (isFontFamilyKey(key) and (self.i < self.src.len and (self.src[self.i] == '"' or self.src[self.i] == '\''))) {
                 const value = try self.parseString();
-                if (config.font_family_len == 0) try setFamily(config, value);
+                if (config.font_family.len == 0) config.font_family = try .init(value);
             } else if (isFontSizeKey(key)) {
                 const size = try self.parseNumber();
                 if (size > 0 and config.font_size == 0) config.font_size = size;
@@ -672,13 +592,6 @@ const Parser = struct {
         return self.src[start..self.i];
     }
 
-    fn parseBool(self: *Parser) error{InvalidToml}!bool {
-        const ident = try self.parseBare();
-        if (std.mem.eql(u8, ident, "true")) return true;
-        if (std.mem.eql(u8, ident, "false")) return false;
-        return error.InvalidToml;
-    }
-
     fn skipValue(self: *Parser) error{InvalidToml}!void {
         if (self.i >= self.src.len) return error.InvalidToml;
         const c = self.src[self.i];
@@ -792,14 +705,6 @@ fn isFontTable(table: []const u8) bool {
     return std.mem.eql(u8, table, "font") or std.mem.eql(u8, table, "fonts");
 }
 
-fn isHzKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, "refreshrate") or std.mem.eql(u8, key, "hz");
-}
-
-fn isWhitelistKey(key: []const u8) bool {
-    return std.mem.eql(u8, key, "whitelist");
-}
-
 fn isPadKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "pad") or
         std.mem.eql(u8, key, "padding") or
@@ -818,13 +723,6 @@ fn isFontSizeKey(key: []const u8) bool {
     return std.mem.eql(u8, key, "size") or
         std.mem.eql(u8, key, "font_size") or
         std.mem.eql(u8, key, "font-size");
-}
-
-fn setFamily(config: *Config, value: []const u8) error{InvalidToml}!void {
-    if (std.mem.indexOfScalar(u8, value, 0) != null) return error.InvalidToml;
-    const n = @min(value.len, max_font_family);
-    @memcpy(config.font_family[0..n], value[0..n]);
-    config.font_family_len = @intCast(n);
 }
 
 fn parseColor(s: []const u8) error{InvalidToml}!Grid.Color {
@@ -852,12 +750,7 @@ fn hexByte(s: []const u8) error{InvalidToml}!u8 {
 }
 
 fn hexNibble(c: u8) error{InvalidToml}!u8 {
-    return switch (c) {
-        '0'...'9' => c - '0',
-        'a'...'f' => c - 'a' + 10,
-        'A'...'F' => c - 'A' + 10,
-        else => error.InvalidToml,
-    };
+    return std.fmt.charToDigit(c, 16) catch error.InvalidToml;
 }
 
 const ansi_names = [_][]const u8{ "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white" };
@@ -871,6 +764,7 @@ fn ansiIndex(key: []const u8) ?u8 {
 
 fn isMetaTable(table: []const u8) bool {
     return table.len == 0 or
+        isGeneral(table) or
         std.mem.eql(u8, table, "colors") or
         std.mem.eql(u8, table, "colors.primary") or
         std.mem.eql(u8, table, "primary") or
@@ -878,58 +772,56 @@ fn isMetaTable(table: []const u8) bool {
         std.mem.eql(u8, table, "cursor");
 }
 
-fn isColorKey(table: []const u8, key: []const u8) bool {
-    if (std.mem.eql(u8, table, "normal") or std.mem.eql(u8, table, "colors.normal") or
-        std.mem.eql(u8, table, "bright") or std.mem.eql(u8, table, "colors.bright")) return ansiIndex(key) != null;
-    if (!isGeneral(table) and !isMetaTable(table)) return false;
-    for ([_][]const u8{ "foreground", "fg", "background", "bg", "cursor", "muted", "bright_foreground", "bright-foreground" }) |name| {
-        if (std.mem.eql(u8, key, name)) return true;
-    }
-    if (ansiIndex(key) != null) return true;
-    if (std.mem.startsWith(u8, key, "bright_") or std.mem.startsWith(u8, key, "bright-")) {
-        return ansiIndex(key["bright_".len..]) != null;
-    }
-    return false;
-}
+/// What a color key in a table sets.
+const ColorSlot = union(enum) {
+    /// Also palette 7.
+    fg,
+    /// Also palette 0.
+    bg,
+    cursor,
+    palette: u8,
+    /// Palette 15 and the cursor (Omarchy).
+    bright_fg,
 
-fn apply(scheme: *Scheme, table: []const u8, key: []const u8, color: Grid.Color) void {
-    const kind: enum { meta, normal, bright, skip } = blk: {
-        if (isMetaTable(table)) break :blk .meta;
-        if (std.mem.eql(u8, table, "normal") or std.mem.eql(u8, table, "colors.normal")) break :blk .normal;
-        if (std.mem.eql(u8, table, "bright") or std.mem.eql(u8, table, "colors.bright")) break :blk .bright;
-        break :blk .skip;
-    };
-    switch (kind) {
-        .skip => {},
-        .normal => if (ansiIndex(key)) |i| {
-            scheme.palette[i] = color;
-        },
-        .bright => if (ansiIndex(key)) |i| {
-            scheme.palette[8 + i] = color;
-        },
-        .meta => {
-            if (std.mem.eql(u8, key, "foreground") or std.mem.eql(u8, key, "fg")) {
+    fn set(self: ColorSlot, scheme: *Scheme, color: Grid.Color) void {
+        switch (self) {
+            .fg => {
                 scheme.fg = color;
                 scheme.palette[7] = color;
-            } else if (std.mem.eql(u8, key, "background") or std.mem.eql(u8, key, "bg")) {
+            },
+            .bg => {
                 scheme.bg = color;
                 scheme.palette[0] = color;
-            } else if (std.mem.eql(u8, key, "cursor")) {
-                scheme.cursor = color;
-            } else if (std.mem.eql(u8, key, "muted")) {
-                scheme.palette[8] = color;
-            } else if (std.mem.eql(u8, key, "bright_foreground") or std.mem.eql(u8, key, "bright-foreground")) {
+            },
+            .cursor => scheme.cursor = color,
+            .palette => |i| scheme.palette[i] = color,
+            .bright_fg => {
                 scheme.palette[15] = color;
                 scheme.cursor = color;
-            } else if (ansiIndex(key)) |i| {
-                scheme.palette[i] = color;
-            } else if (std.mem.startsWith(u8, key, "bright_")) {
-                if (ansiIndex(key["bright_".len..])) |i| scheme.palette[8 + i] = color;
-            } else if (std.mem.startsWith(u8, key, "bright-")) {
-                if (ansiIndex(key["bright-".len..])) |i| scheme.palette[8 + i] = color;
-            }
-        },
+            },
+        }
     }
+};
+
+fn colorSlot(table: []const u8, key: []const u8) ?ColorSlot {
+    if (std.mem.eql(u8, table, "normal") or std.mem.eql(u8, table, "colors.normal")) return .{ .palette = ansiIndex(key) orelse return null };
+    if (std.mem.eql(u8, table, "bright") or std.mem.eql(u8, table, "colors.bright")) return .{ .palette = 8 + (ansiIndex(key) orelse return null) };
+    if (!isMetaTable(table)) return null;
+    if (std.mem.eql(u8, key, "foreground") or std.mem.eql(u8, key, "fg")) return .fg;
+    if (std.mem.eql(u8, key, "background") or std.mem.eql(u8, key, "bg")) return .bg;
+    if (std.mem.eql(u8, key, "cursor")) return .cursor;
+    if (std.mem.eql(u8, key, "muted")) return .{ .palette = 8 };
+    if (std.mem.eql(u8, key, "bright_foreground") or std.mem.eql(u8, key, "bright-foreground")) return .bright_fg;
+    if (ansiIndex(key)) |i| return .{ .palette = i };
+    if (std.mem.startsWith(u8, key, "bright_") or std.mem.startsWith(u8, key, "bright-")) {
+        return .{ .palette = 8 + (ansiIndex(key["bright_".len..]) orelse return null) };
+    }
+    return null;
+}
+
+/// The colors `src` sets over the defaults (tests).
+fn parseColors(src: []const u8) error{InvalidToml}!Scheme {
+    return (try parse(src)).scheme;
 }
 
 test "empty is default" {
@@ -937,21 +829,16 @@ test "empty is default" {
     try std.testing.expectEqual(Grid.Color.default_fg, cfg.scheme.fg);
     try std.testing.expectEqual(Grid.Color.default_bg, cfg.scheme.bg);
     try std.testing.expectEqual(Grid.vga_palette[1].r, cfg.scheme.palette[1].r);
-    try std.testing.expectEqual(@as(u32, 30), cfg.hz);
-    try std.testing.expectEqual(false, cfg.whitelist);
-    try std.testing.expectEqual(@as(u8, 0), cfg.font_family_len);
+    try std.testing.expect(cfg.family() == null);
 }
 
 test "integer settings retain precision and reject overflow" {
-    const cfg = try parse("[general]\npad = 16_777_217\nhz = +4_294_967_295\n");
-    try std.testing.expectEqual(@as(u32, 16_777_217), cfg.pad_px);
-    try std.testing.expectEqual(std.math.maxInt(u32), cfg.hz);
+    try std.testing.expectEqual(@as(u32, 16_777_217), (try parse("[general]\npad = 16_777_217\n")).pad_px);
+    try std.testing.expectEqual(std.math.maxInt(u32), (try parse("[general]\npad = +4_294_967_295\n")).pad_px);
     for ([_][]const u8{ "4294967296", "4294967295.0", "9999999999999999999999999999999999999999999999999", "-1", "1.5", "1__0", "_10", "10_" }) |value| {
-        for ([_][]const u8{ "pad", "hz" }) |key| {
-            const src = try std.fmt.allocPrint(std.testing.allocator, "[general]\n{s} = {s}\n", .{ key, value });
-            defer std.testing.allocator.free(src);
-            try std.testing.expectError(error.InvalidToml, parse(src));
-        }
+        const src = try std.fmt.allocPrint(std.testing.allocator, "[general]\npad = {s}\n", .{value});
+        defer std.testing.allocator.free(src);
+        try std.testing.expectError(error.InvalidToml, parse(src));
     }
     try std.testing.expectError(error.InvalidToml, parse("[font]\nsize = 1e1000\n"));
 }
@@ -1060,7 +947,7 @@ test "alacritty tables" {
 }
 
 test "alacritty primary cursor" {
-    const s = try parseScheme(
+    const s = try parseColors(
         \\[colors.primary]
         \\background = "#010203"
         \\foreground = "#fefefe"
@@ -1213,7 +1100,7 @@ test "alacritty font inline" {
 }
 
 test "short hex and aliases" {
-    const s = try parseScheme(
+    const s = try parseColors(
         \\fg = '#abc'
         \\bg = "#123"
         \\bright_red = "#f00"
@@ -1231,37 +1118,14 @@ test "short hex and aliases" {
     try std.testing.expectEqual(@as(u8, 0xff), s.palette[2].g);
 }
 
-test "general refreshrate" {
+test "general settings" {
     const cfg = try parse(
         \\[general]
         \\refreshrate = 144
         \\foreground = "#ffffff"
         \\
     );
-    try std.testing.expectEqual(@as(u32, 144), cfg.hz);
     try std.testing.expectEqual(@as(u8, 0xff), cfg.scheme.fg.r);
-
-    const alias = try parse(
-        \\[general]
-        \\hz = 30
-        \\
-    );
-    try std.testing.expectEqual(@as(u32, 30), alias.hz);
-    try std.testing.expectEqual(false, alias.whitelist);
-
-    const wl = try parse(
-        \\[general]
-        \\whitelist = true
-        \\
-    );
-    try std.testing.expect(wl.whitelist);
-
-    const wl_off = try parse(
-        \\[general]
-        \\whitelist = false
-        \\
-    );
-    try std.testing.expectEqual(false, wl_off.whitelist);
 
     const pad = try parse(
         \\[general]
@@ -1280,8 +1144,6 @@ test "general refreshrate" {
 
 test "overlay keeps unset fields" {
     const base = try parse(
-        \\[general]
-        \\hz = 120
         \\[font]
         \\family = "Iosevka"
         \\size = 14
@@ -1291,7 +1153,6 @@ test "overlay keeps unset fields" {
         \\foreground = "#ffffff"
         \\
     , base);
-    try std.testing.expectEqual(@as(u32, 120), cfg.hz);
     try std.testing.expectEqualStrings("Iosevka", cfg.family().?);
     try std.testing.expectEqual(@as(f32, 14), cfg.font_size);
     try std.testing.expectEqual(@as(u8, 0xff), cfg.scheme.fg.r);
@@ -1299,10 +1160,6 @@ test "overlay keeps unset fields" {
 
 test "invalid" {
     try std.testing.expectError(error.InvalidToml, parse("[]\n"));
-    try std.testing.expectError(error.InvalidToml, parse("[general]\nrefreshrate = 0\n"));
-    try std.testing.expectError(error.InvalidToml, parse("[general]\nrefreshrate = \"60\"\n"));
-    try std.testing.expectError(error.InvalidToml, parse("[general]\nwhitelist = 1\n"));
-    try std.testing.expectError(error.InvalidToml, parse("[general]\nwhitelist = \"true\"\n"));
     const ignored = try parse("foreground = \"#gg0000\"\nmode = \"dark\"\nforeground = 1\n");
     try std.testing.expectEqual(Grid.Color.default_fg, ignored.scheme.fg);
 }
@@ -1345,16 +1202,4 @@ test "config path selection order" {
     try std.testing.expectEqualStrings("xdg", pickConfigPath(&cands, Fake{ .present = &.{} }, Fake.has).?);
     const none = [_]?[]const u8{ null, null };
     try std.testing.expect(pickConfigPath(&none, Fake{ .present = &.{} }, Fake.has) == null);
-}
-
-test "diagnostics queue is bounded and drained" {
-    diag_visible_override = false;
-    defer diag_visible_override = null;
-    _ = takeDiagnostics();
-    report("invalid config {s} line {d}", .{ "x.toml", 3 });
-    const got = takeDiagnostics();
-    try std.testing.expect(std.mem.indexOf(u8, got, "x.toml line 3") != null);
-    try std.testing.expectEqual(@as(usize, 0), takeDiagnostics().len);
-    for (0..100) |_| report("filler filler filler filler filler filler", .{});
-    try std.testing.expect(takeDiagnostics().len <= diag_store.len);
 }

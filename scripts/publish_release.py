@@ -4,18 +4,30 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
 import tempfile
+
+import package
+import release_info
 
 
 def gh(*args):
     return subprocess.check_output(["gh", *args], text=True).strip()
 
 
+def expected_assets(version, triples):
+    names = set()
+    for triple in triples:
+        # CI ships one universal DMG for both macOS targets (release.yml, macos job).
+        if package.platform_of(triple) == "macos":
+            triple = "universal-macos"
+        names.update(package.artifact_names(version, triple))
+    return names
+
+
 def main():
-    version = re.search(r'\.version = "([^"]+)"', Path("build.zig.zon").read_text())[1]
+    version = release_info.version()
     tag = f"v{version}"
     commit = os.environ["RELEASE_COMMIT"]
     repo = os.environ["GH_REPO"]
@@ -30,14 +42,7 @@ def main():
                 if target.exists():
                     raise RuntimeError(f"duplicate package: {file.name}")
                 shutil.copyfile(file, target)
-        expected = {
-            f"velocitty-{version}-{arch}-linux-{abi}.tar.gz"
-            for arch in ("x86_64", "aarch64") for abi in ("gnu", "musl")
-        } | {
-            f"velocitty-{version}-x86_64-windows-gnu.zip",
-            f"velocitty-{version}-x86_64-windows-gnu-setup.exe",
-            f"velocitty-{version}-universal-macos.dmg",
-        }
+        expected = expected_assets(version, release_info.build_targets())
         actual = {file.name for file in dist.iterdir() if file.is_file()}
         if actual != expected:
             raise RuntimeError(f"release package mismatch: missing={expected-actual}, extra={actual-expected}")

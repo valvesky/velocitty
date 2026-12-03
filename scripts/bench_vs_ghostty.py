@@ -3,8 +3,9 @@
 
 Builds velocitty-bench, dumps the `kitten __benchmark__` payloads, runs
 `velocitty-bench +terminal-stream` and `ghostty-bench +terminal-stream` on
-the same files with Velocitty exact and --drop modes (interleaved, median\nof --runs), and writes results.json,
-chart.svg and chart.png (when rsvg-convert is available).
+the same files with Velocitty exact and --drop modes (interleaved, median
+of --runs), and writes results.json, chart.svg and chart.png (when
+rsvg-convert is available).
 
   scripts/bench_vs_ghostty.py --ghostty-bench PATH [--reps 10] [--runs 5]
                               [--metric cpu|wall] [--out bench/vs-ghostty]
@@ -20,35 +21,30 @@ import base64
 import datetime
 import json
 import os
-import platform
+from pathlib import Path
 import re
 import resource
-import shutil
 import statistics
 import subprocess
 import sys
 import time
 
-ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-TESTS = [
-    ("ascii", "ASCII"),
-    ("unicode", "Unicode"),
-    ("unique_unicode", "Unique Unicode"),
-    ("csi", "CSI"),
-    ("images", "Images"),
-    ("long_escape_codes", "Long escape codes"),
-]
-MIB = 1024 * 1024
+from benchlib import (BENCH_DIR, BLUE, GREEN, GRID, FONT_FAMILY, INK, INK_2, MIB, MUTED, ORANGE,
+                      ROOT, SURFACE, cpu_model, esc, git_rev, positive_int, write_png)
 
-# Compatibility palette shared with startup charts; comparison markers use icons.
-SURFACE = "#fcfcfb"
-INK = "#0b0b0b"
-INK_2 = "#52514e"
-MUTED = "#898781"
-GRID = "#e1e0d9"
-BASELINE = "#c3c2b7"
-SERIES = {"velocitty": "#2a78d6", "velocitty_skip": "#15836b", "ghostty": "#eb6834"}
-LABEL_COLORS = {"velocitty": "#966500", "velocitty_skip": "#214fa3", "ghostty": INK_2}
+# Display names and chart order for the payloads velocitty-bench --dump writes.
+# A payload missing here is still timed, labelled with its file name.
+LABELS = {
+    "ascii": "ASCII",
+    "unicode": "Unicode",
+    "unique_unicode": "Unique Unicode",
+    "csi": "CSI",
+    "images": "Images",
+    "long_escape_codes": "Long escape codes",
+}
+# velocitty-bench's own 4K image payload; kitty's benchmark has no such test.
+UNTIMED = {"single_image"}
+SERIES = {"velocitty": BLUE, "velocitty_skip": GREEN, "ghostty": ORANGE}
 
 
 def run(cmd, **kw):
@@ -65,30 +61,31 @@ def timed(cmd):
     return (r1.ru_utime - r0.ru_utime) + (r1.ru_stime - r0.ru_stime), t1 - t0
 
 
-def cpu_model():
-    try:
-        with open("/proc/cpuinfo") as f:
-            for line in f:
-                if line.startswith("model name"):
-                    return re.sub(r"\s+", " ", line.split(":", 1)[1]).strip()
-    except OSError:
-        pass
-    return platform.processor() or platform.machine()
-
-
 def ghostty_version(bench):
     p = subprocess.run([bench, "+terminal-stream"], capture_output=True, text=True)
     m = re.search(r"ghostty version=(\S+)", p.stderr + p.stdout)
     return m.group(1) if m else "unknown"
 
 
-def git_rev():
-    try:
-        rev = subprocess.run(["git", "-C", ROOT, "rev-parse", "--short=12", "HEAD"], capture_output=True, text=True, check=True).stdout.strip()
-        dirty = subprocess.run(["git", "-C", ROOT, "status", "--porcelain", "--untracked-files=no"], capture_output=True, text=True).stdout.strip()
-        return rev + ("-dirty" if dirty else "")
-    except (OSError, subprocess.CalledProcessError):
-        return "unknown"
+def payload_order(name):
+    order = list(LABELS)
+    return (order.index(name), "") if name in LABELS else (len(order), name)
+
+
+def dump_payloads(vbench, data, reps):
+    """Have velocitty-bench write its kitten payloads to `data`; return the
+    timed ones as {name: path} in chart order."""
+    os.makedirs(data, exist_ok=True)
+    for stale in Path(data).glob("kitten-*.bin"):
+        stale.unlink()
+    run([vbench, "--only", "kitten", "--mib", str(reps), "--dump", data],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    found = {path.name.removeprefix("kitten-").removesuffix(".bin"): str(path)
+             for path in Path(data).glob("kitten-*.bin")}
+    names = sorted(set(found) - UNTIMED, key=payload_order)
+    if not names:
+        raise RuntimeError(f"{vbench} --dump wrote no kitten payloads to {data}")
+    return {name: found[name] for name in names}
 
 
 def measure(args):
@@ -96,17 +93,15 @@ def measure(args):
     if vbench is None:
         run(["zig", "build", "bench-install"], cwd=ROOT)
         vbench = os.path.join(ROOT, "zig-out", "bin", "velocitty-bench")
-    data = os.path.join(args.out, "data")
-    os.makedirs(data, exist_ok=True)
-    run([vbench, "--only", "kitten", "--mib", str(args.reps), "--dump", data], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    payloads = dump_payloads(vbench, os.path.join(args.out, "data"), args.reps)
     tools = {
         "velocitty": (vbench, []),
         "velocitty_skip": (vbench, ["--drop"]),
         "ghostty": (args.ghostty_bench, []),
     }
     rows = []
-    for key, label in TESTS:
-        path = os.path.join(data, f"kitten-{key}.bin")
+    for key, path in payloads.items():
+        label = LABELS.get(key, key)
         size = os.path.getsize(path)
         commands = {k: [bench, "+terminal-stream", f"--data={path}", *flags]
                     for k, (bench, flags) in tools.items()}
@@ -164,10 +159,6 @@ def ratio_text(v, g):
     return f"{g / v:.1f}× slower"
 
 
-def esc(s):
-    return s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-
-
 def marker_definitions():
     """Embed marker images so chart rendering needs no external assets/fonts."""
     out = ['<defs>']
@@ -198,7 +189,7 @@ def chart(res):
     x0, x1 = 600, 1320
     top = 300
     skipping = "velocitty_skip" in series
-    font = 'font-family="system-ui, -apple-system, Segoe UI, sans-serif"'
+    font = f'font-family="{FONT_FAMILY}"'
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" {font}>',
         marker_definitions(),
@@ -245,10 +236,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--ghostty-bench", help="path to ghostty-bench (required unless --chart-only)")
     p.add_argument("--velocitty-bench", help="path to velocitty-bench (default: zig build bench-install)")
-    p.add_argument("--reps", type=int, default=10, help="kitten payload repetitions per file (default 10)")
-    p.add_argument("--runs", type=int, default=5, help="runs per tool and test, median taken (default 5)")
+    p.add_argument("--reps", type=positive_int, default=10, help="kitten payload repetitions per file (default 10)")
+    p.add_argument("--runs", type=positive_int, default=5, help="runs per tool and test, median taken (default 5)")
     p.add_argument("--metric", choices=("cpu", "wall"), default="cpu")
-    p.add_argument("--out", default=os.path.join(ROOT, "bench", "vs-ghostty"))
+    p.add_argument("--out", default=str(BENCH_DIR / "vs-ghostty"))
     p.add_argument("--chart-only", action="store_true", help="redraw chart from OUT/results.json")
     args = p.parse_args()
     if not args.chart_only and not args.ghostty_bench:
@@ -268,10 +259,7 @@ def main():
     if not args.chart_only:
         print(f"wrote {res_path}")
     print(f"wrote {svg}")
-    if shutil.which("rsvg-convert"):
-        png = os.path.join(args.out, "chart.png")
-        run(["rsvg-convert", "-o", png, svg])
-        print(f"wrote {png}")
+    write_png(svg, os.path.join(args.out, "chart.png"))
 
 
 if __name__ == "__main__":

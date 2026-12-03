@@ -6,6 +6,7 @@
 
 const std = @import("std");
 const Term = @import("vt.zig");
+const Uri = @import("uri.zig");
 
 pub const Span = struct {
     lo: u32,
@@ -52,199 +53,23 @@ pub const Set = struct {
     }
 };
 
-/// OSC 8 hyperlink targets by id (1-based; 0 is "none"). A cell's style
-/// carries its id in `Style.image` while `attrs.link` is set. When the table
-/// is full, `intern` frees every id no cell refers to and reuses it (a dead
-/// style may still name a reused id: harmless, it only carries the number).
-pub const Table = struct {
-    /// Entries allowed at first; doubles while collections free too little.
-    pub const min_entries = 4096;
-    pub const max_entries = 1 << 16;
-    pub const max_bytes = 8 << 20;
-    pub const max_uri = 8192;
-    /// Interns refused without collecting after a collection freed nothing.
-    const cooldown_len = 256;
+/// What a click on a cell opens: its OSC 8 target, else the URL detected
+/// in the text there (written to `buf`).
+pub fn targetAt(screen: *const Term.VtState, col: u16, row: u16, buf: []u8) ?[]const u8 {
+    if (hyperlinkAt(screen, col, row)) |uri| return uri;
+    return url(screen, find(screen, col, row) orelse return null, buf);
+}
 
-    /// `uris[id - 1]`; an empty slice is a free id.
-    uris: std.ArrayListUnmanaged([]u8) = .empty,
-    map: std.StringHashMapUnmanaged(u24) = .empty,
-    free: std.ArrayListUnmanaged(u24) = .empty,
-    bytes: usize = 0,
-    limit: usize = min_entries,
-    cooldown: u16 = 0,
-
-    pub fn deinit(self: *Table, allocator: std.mem.Allocator) void {
-        for (self.uris.items) |u| if (u.len != 0) allocator.free(u);
-        self.uris.deinit(allocator);
-        self.map.deinit(allocator);
-        self.free.deinit(allocator);
-        self.* = .{};
-    }
-
-    pub fn get(self: *const Table, id: u24) ?[]const u8 {
-        if (id == 0 or id > self.uris.items.len) return null;
-        const u = self.uris.items[id - 1];
-        return if (u.len == 0) null else u;
-    }
-
-    fn live(self: *const Table) usize {
-        return self.uris.items.len - self.free.items.len;
-    }
-
-    fn full(self: *const Table, len: usize) bool {
-        return self.live() >= self.limit or self.bytes + len > max_bytes;
-    }
-
-    /// The id for `uri`, adding it if new. 0 when it cannot be stored (too
-    /// long, control bytes, out of memory or the table full of live links).
-    /// `styles` reaches the cells still in use; `keep` is one more id.
-    pub fn intern(self: *Table, allocator: std.mem.Allocator, uri: []const u8, styles: *const Term.Styles, keep: u24) u24 {
-        if (uri.len == 0 or uri.len > max_uri) return 0;
-        for (uri) |b| if (b < 0x20 or b == 0x7F) return 0;
-        if (self.map.get(uri)) |id| return id;
-        if (self.full(uri.len)) {
-            // A collection walks every cell: after a fruitless one, wait.
-            if (self.cooldown != 0) {
-                self.cooldown -= 1;
-                return 0;
-            }
-            self.collect(allocator, styles, keep);
-            if (self.live() * 2 > self.limit) self.limit = @min(self.limit * 2, max_entries);
-            if (self.full(uri.len)) {
-                self.cooldown = cooldown_len;
-                return 0;
-            }
-        }
-        const owned = allocator.dupe(u8, uri) catch return 0;
-        const reuse = self.free.items.len != 0;
-        const id: u24 = if (reuse) self.free.items[self.free.items.len - 1] else blk: {
-            self.uris.append(allocator, &.{}) catch {
-                allocator.free(owned);
-                return 0;
-            };
-            break :blk @intCast(self.uris.items.len);
-        };
-        self.map.put(allocator, owned, id) catch {
-            allocator.free(owned);
-            if (!reuse) _ = self.uris.pop();
-            return 0;
-        };
-        if (reuse) _ = self.free.pop();
-        self.uris.items[id - 1] = owned;
-        self.bytes += owned.len;
-        return id;
-    }
-
-    /// Free every id no cell of either grid (screen and history) refers to.
-    fn collect(self: *Table, allocator: std.mem.Allocator, styles: *const Term.Styles, keep: u24) void {
-        const n = self.uris.items.len;
-        var used = std.DynamicBitSetUnmanaged.initEmpty(allocator, n + 1) catch return;
-        defer used.deinit(allocator);
-        used.set(@min(keep, n));
-        const list = styles.list.items;
-        for (styles.roots) |root| {
-            for (root.cells) |c| markStyle(&used, list, c.style, n);
-            for (root.tail) |t| markStyle(&used, list, @as(Term.Cell, @bitCast(t)).style, n);
-        }
-        for (self.uris.items, 1..) |*u, id| {
-            if (u.len == 0 or used.isSet(id)) continue;
-            self.free.append(allocator, @intCast(id)) catch return;
-            _ = self.map.remove(u.*);
-            self.bytes -= u.len;
-            allocator.free(u.*);
-            u.* = &.{};
-        }
-    }
-
-    inline fn markStyle(used: *std.DynamicBitSetUnmanaged, list: []const Term.Style, id: Term.StyleId, n: usize) void {
-        if (id >= list.len) return;
-        const st = list[id];
-        if (st.attrs.link and st.image <= n) used.set(st.image);
-    }
-};
-
-/// What a cell links to: its OSC 8 target, else nothing.
-pub fn hyperlinkAt(screen: *const Term.Screen, col: u16, row: u16) ?[]const u8 {
+fn hyperlinkAt(screen: *const Term.VtState, col: u16, row: u16) ?[]const u8 {
     if (col >= screen.cols or row >= screen.rows) return null;
     const st = screen.styleOf(screen.cell(row, col));
-    if (!st.attrs.link) return null;
-    return screen.hyperlinks.get(st.image);
+    return screen.hyperlinks.get(st.linkId() orelse return null);
 }
 
-/// What clicking `uri` may hand to the desktop opener, in `buf`, or null:
-/// - only http, https, ftp, file and mailto (no `.desktop`-style or custom
-///   scheme handlers);
-/// - only RFC 3986 characters, so nothing splits into extra arguments
-///   when an opener expands it unquoted;
-/// - `file://` only when its host is this machine (`host`, non-empty):
-///   an empty or `localhost` host is what a remote shell prints too, and
-///   then names a different machine's file;
-/// - `mailto:` without its query (`?attach=...`, prefilled bodies).
-/// The caller still vets a `file:` target with `fileTarget`.
-pub fn openTarget(uri: []const u8, host: []const u8, buf: []u8) ?[]const u8 {
-    for (uri) |b| if (!isUriByte(b)) return null;
-    const colon = std.mem.indexOfScalar(u8, uri, ':') orelse return null;
-    const scheme = uri[0..colon];
-    if (std.ascii.eqlIgnoreCase(scheme, "http") or std.ascii.eqlIgnoreCase(scheme, "https") or
-        std.ascii.eqlIgnoreCase(scheme, "ftp")) return uri;
-    if (std.ascii.eqlIgnoreCase(scheme, "mailto")) {
-        return uri[0 .. std.mem.indexOfScalar(u8, uri, '?') orelse uri.len];
-    }
-    if (!std.ascii.eqlIgnoreCase(scheme, "file")) return null;
-    const prefix = "file://";
-    if (uri.len < prefix.len or !std.mem.eql(u8, uri[colon..prefix.len], "://")) return null;
-    const rest = uri[prefix.len..];
-    const slash = std.mem.indexOfScalar(u8, rest, '/') orelse return null;
-    const h = rest[0..slash];
-    if (host.len == 0 or !std.ascii.eqlIgnoreCase(h, host)) return null;
-    const path = rest[slash..];
-    if (prefix.len + path.len > buf.len) return null;
-    @memcpy(buf[0..prefix.len], prefix);
-    @memcpy(buf[prefix.len..][0..path.len], path);
-    return buf[0 .. prefix.len + path.len];
-}
-
-/// The local path of a `file:///path` target (percent-decoded, in `buf`,
-/// NUL-terminated), or null when it is not one or names a file type the
-/// desktop may run rather than show. The caller refuses executable files.
-pub fn fileTarget(target: []const u8, buf: []u8) ?[:0]const u8 {
-    const prefix = "file://";
-    if (target.len < prefix.len or !std.ascii.eqlIgnoreCase(target[0..prefix.len], prefix)) return null;
-    var enc = target[prefix.len..];
-    if (std.mem.indexOfAny(u8, enc, "?#")) |q| enc = enc[0..q];
-    var n: usize = 0;
-    var i: usize = 0;
-    while (i < enc.len) : (i += 1) {
-        if (n + 1 >= buf.len) return null;
-        var b = enc[i];
-        if (b == '%') {
-            if (i + 2 >= enc.len) return null;
-            b = std.fmt.parseInt(u8, enc[i + 1 .. i + 3], 16) catch return null;
-            if (b == 0) return null;
-            i += 2;
-        }
-        buf[n] = b;
-        n += 1;
-    }
-    buf[n] = 0;
-    const path = buf[0..n :0];
-    const dot = std.mem.lastIndexOfScalar(u8, path, '.') orelse return path;
-    if (std.mem.indexOfScalarPos(u8, path, dot, '/') != null) return path;
-    const ext = path[dot + 1 ..];
-    for ([_][]const u8{ "desktop", "appimage", "jar", "exe", "msi", "com", "bat", "cmd", "scr", "ps1", "vbs", "lnk", "run", "bin", "sh" }) |bad| {
-        if (std.ascii.eqlIgnoreCase(ext, bad)) return null;
-    }
-    return path;
-}
-
-fn isUriByte(b: u8) bool {
-    if (std.ascii.isAlphanumeric(b)) return true;
-    return std.mem.indexOfScalar(u8, "-._~:/?#[]@!$&'()*+,;=%", b) != null;
-}
 
 /// The view as code points by linear index, rows joined.
 const View = struct {
-    screen: *const Term.Screen,
+    screen: *const Term.VtState,
     cols: u16,
 
     fn cp(self: View, i: u32) u21 {
@@ -258,8 +83,7 @@ const View = struct {
     }
 };
 
-/// Scan the whole view.
-pub fn scan(screen: *const Term.Screen, out: *Set) void {
+pub fn scan(screen: *const Term.VtState, out: *Set) void {
     out.n = 0;
     const cols = screen.cols;
     const rows = screen.rows;
@@ -275,17 +99,24 @@ pub fn scan(screen: *const Term.Screen, out: *Set) void {
 }
 
 /// `scan`'s result from the last frame's: `prev` moved up by `scroll` rows
-/// (negative: down) and every logical line holding a `dirty` row rescanned;
-/// the rest keep their spans. `dirty` (one per view row) marks rows whose
-/// cells or wrap flag changed since `prev`; `update` adds the rows a
-/// scroll brought in and the lines whose URL a scroll cut. Equal to `scan`
-/// as long as `prev` was (a full `prev` falls back to `scan`).
-pub fn update(screen: *const Term.Screen, prev: *const Set, scroll: i32, dirty: []bool, out: *Set) void {
+/// (negative: down) and every logical line holding a dirty row rescanned;
+/// the rest keep their spans. `dirty` (one per view row, scratch that
+/// `update` adds to) marks rows whose cells changed since `prev`;
+/// `old_wraps` holds each row's wrap flag then (after the same shift).
+/// `update` adds the rows a changed wrap flag regroups, the rows a scroll
+/// brought in and the lines whose URL a scroll cut. Equal to `scan` as long
+/// as `prev` was (a full `prev` falls back to `scan`).
+pub fn update(screen: *const Term.VtState, prev: *const Set, scroll: i32, dirty: []bool, old_wraps: []const bool, out: *Set) void {
     const cols = screen.cols;
     const rows = screen.rows;
-    if (prev.n == Set.max or dirty.len < rows) return scan(screen, out);
+    if (prev.n == Set.max or dirty.len < rows or old_wraps.len < rows) return scan(screen, out);
     out.n = 0;
     if (cols == 0 or rows == 0) return;
+    for (0..rows) |i| {
+        if (screen.gridConst().viewRowWrapped(@intCast(i)) == old_wraps[i]) continue;
+        dirty[i] = true;
+        if (i + 1 < rows) dirty[i + 1] = true;
+    }
     const total: i64 = @as(i64, rows) * cols;
     // Rows no shifted row covers came from outside the old view.
     const k: u32 = @intCast(@min(@abs(scroll), rows));
@@ -343,7 +174,7 @@ pub fn update(screen: *const Term.Screen, prev: *const Set, scroll: i32, dirty: 
 /// The URL under (`col`, `row`), scanning only its logical line. Null for a
 /// URL that runs past the bottom of the view (scrolled back mid-URL): only
 /// part of it is on screen, and opening that part opens the wrong page.
-pub fn find(screen: *const Term.Screen, col: u16, row: u16) ?Span {
+pub fn find(screen: *const Term.VtState, col: u16, row: u16) ?Span {
     const cols = screen.cols;
     const rows = screen.rows;
     if (cols == 0 or rows == 0 or col >= cols or row >= rows) return null;
@@ -361,7 +192,7 @@ pub fn find(screen: *const Term.Screen, col: u16, row: u16) ?Span {
 
 /// The address to open for a detected span: its text, with `http://` put
 /// before a scheme-less `www.` one.
-pub fn url(screen: *const Term.Screen, span: Span, buf: []u8) ?[]const u8 {
+pub fn url(screen: *const Term.VtState, span: Span, buf: []u8) ?[]const u8 {
     const v = View{ .screen = screen, .cols = screen.cols };
     if (v.cp(span.lo) != 'w') return text(screen, span, buf);
     const scheme = "http://";
@@ -372,7 +203,7 @@ pub fn url(screen: *const Term.Screen, span: Span, buf: []u8) ?[]const u8 {
 }
 
 /// The span's text (ASCII by construction).
-pub fn text(screen: *const Term.Screen, span: Span, buf: []u8) ?[]const u8 {
+pub fn text(screen: *const Term.VtState, span: Span, buf: []u8) ?[]const u8 {
     const n = span.hi - span.lo + 1;
     if (n > buf.len) return null;
     const v = View{ .screen = screen, .cols = screen.cols };
@@ -495,11 +326,7 @@ fn isWordChar(cp: u21) bool {
 }
 
 fn isUrlChar(cp: u21) bool {
-    if (cp <= 0x20 or cp >= 0x7F) return false;
-    return switch (@as(u8, @intCast(cp))) {
-        '"', '<', '>', '\\', '^', '`', '{', '|', '}' => false,
-        else => true,
-    };
+    return cp < 0x80 and Uri.isByte(@intCast(cp));
 }
 
 fn put(vt: *Term.VtState, s: []const u8) void {
@@ -520,7 +347,7 @@ fn expectUrl(vt: *const Term.VtState, col: u16, row: u16, want: ?[]const u8) !vo
 }
 
 test "finds http and https URLs and trims trailing punctuation" {
-    var vt = try Term.VtState.init(std.testing.allocator, 60, 3, 4, &.{});
+    var vt = try Term.VtState.init(std.testing.allocator, 60, 3, 4);
     defer vt.deinit();
     put(&vt, "see https://example.com/a?b=1. ok\r\n");
     put(&vt, "(http://x.org/wiki/Foo_(bar)) xhttp://no\r\n");
@@ -539,7 +366,7 @@ test "finds http and https URLs and trims trailing punctuation" {
 }
 
 test "URLs follow soft wraps but not hard line breaks" {
-    var vt = try Term.VtState.init(std.testing.allocator, 20, 4, 4, &.{});
+    var vt = try Term.VtState.init(std.testing.allocator, 20, 4, 4);
     defer vt.deinit();
     put(&vt, "go: https://login.tailscale.com/a/1 x\r\n");
     put(&vt, "http://a.b\r\nc");
@@ -564,25 +391,14 @@ test "URLs follow soft wraps but not hard line breaks" {
     try std.testing.expect(sigs[0] != sigs[1]);
 }
 
-fn testFeed(ring: anytype, vt: *Term.VtState, bytes: []const u8) void {
-    const Ring = @import("circbuffer.zig");
-    var rest = bytes;
-    while (rest.len != 0) {
-        const n = @min(rest.len, 1024);
-        Ring.append(ring, rest[0..n]);
-        ring.drain(vt.sink(), true);
-        rest = rest[n..];
-    }
-}
-
 test "OSC 8 links keep their target per cell" {
     const Ring = @import("circbuffer.zig");
     var ring = try Ring.CircBuffer.create(std.testing.allocator, 4096);
     defer ring.destroy();
     ring.exact = true;
-    var vt = try Term.VtState.init(std.testing.allocator, 30, 2, 4, ring.storage);
+    var vt = try Term.VtState.init(std.testing.allocator, 30, 2, 4);
     defer vt.deinit();
-    testFeed(&ring, &vt, "\x1b]8;id=a;https://one.example/\x1b\\one\x1b]8;;\x1b\\ two " ++
+    ring.feedAll(vt.sink(), "\x1b]8;id=a;https://one.example/\x1b\\one\x1b]8;;\x1b\\ two " ++
         "\x1b]8;;file://box/tmp/x\x07three\x1b]8;;\x07");
     try std.testing.expectEqualStrings("https://one.example/", hyperlinkAt(&vt, 0, 0).?);
     try std.testing.expectEqualStrings("https://one.example/", hyperlinkAt(&vt, 2, 0).?);
@@ -593,48 +409,18 @@ test "OSC 8 links keep their target per cell" {
     try std.testing.expect(!vt.styleOf(vt.cell(0, 3)).attrs.link);
 }
 
-test "a full link table frees targets no cell shows, even with their styles alive" {
-    const Ring = @import("circbuffer.zig");
-    const gpa = std.testing.allocator;
-    var ring = try Ring.CircBuffer.create(gpa, 4096);
-    defer ring.destroy();
-    ring.exact = true;
-    var vt = try Term.VtState.init(gpa, 30, 2, 4, ring.storage);
-    defer vt.deinit();
-    var i: usize = 0;
-    while (i < Table.min_entries) : (i += 1) {
-        var buf: [64]u8 = undefined;
-        testFeed(&ring, &vt, std.fmt.bufPrint(&buf, "\x1b]8;;http://{d}\x1b\\x\x1b]8;;\x1b\\", .{i}) catch unreachable);
-    }
-    try std.testing.expectEqual(@as(usize, Table.min_entries), vt.hyperlinks.live());
-    // Erased: the styles stay interned, the cells are gone.
-    testFeed(&ring, &vt, "\x1b[2J\x1b[3J\x1b[H\x1b]8;;http://fresh\x1b\\y\x1b]8;;\x1b\\");
-    try std.testing.expectEqualStrings("http://fresh", hyperlinkAt(&vt, 0, 0).?);
-    // Stale cells left in the line ring still count: a few, never most.
-    try std.testing.expect(vt.hyperlinks.live() < Table.min_entries / 8);
-    try std.testing.expectEqual(@as(usize, Table.min_entries), vt.hyperlinks.uris.items.len);
-
-    // Same target, same id; bad bytes are not stored.
-    var t: Table = .{};
-    defer t.deinit(gpa);
-    const a = t.intern(gpa, "http://a", vt.styles, 0);
-    try std.testing.expect(a != 0);
-    try std.testing.expectEqual(a, t.intern(gpa, "http://a", vt.styles, 0));
-    try std.testing.expectEqual(@as(u24, 0), t.intern(gpa, "http://\x01", vt.styles, 0));
-}
-
 test "trailing closers trim in one pass and cut-off URLs do not open" {
     const Ring = @import("circbuffer.zig");
     var ring = try Ring.CircBuffer.create(std.testing.allocator, 4096);
     defer ring.destroy();
     ring.exact = true;
-    var vt = try Term.VtState.init(std.testing.allocator, 20, 2, 8, ring.storage);
+    var vt = try Term.VtState.init(std.testing.allocator, 20, 2, 8);
     defer vt.deinit();
-    testFeed(&ring, &vt, "http://a))]])\r\nhttp://(b)]");
+    ring.feedAll(vt.sink(), "http://a))]])\r\nhttp://(b)]");
     try expectUrl(&vt, 0, 0, "http://a");
     try expectUrl(&vt, 0, 1, "http://(b)");
     // A URL wrapped over three rows, viewed with its last row off screen.
-    testFeed(&ring, &vt, "\r\nhttps://example.org/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n");
+    ring.feedAll(vt.sink(), "\r\nhttps://example.org/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n");
     vt.viewScroll(2);
     try std.testing.expect(vt.gridConst().viewRowWrapped(1));
     try expectUrl(&vt, 0, 0, null);
@@ -643,34 +429,9 @@ test "trailing closers trim in one pass and cut-off URLs do not open" {
     try std.testing.expectEqual(@as(u16, 1), set.n);
 }
 
-test "open targets: schemes, URI bytes, file hosts, mailto queries" {
-    var buf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("https://x/a?b=1", openTarget("https://x/a?b=1", "box", &buf).?);
-    try std.testing.expectEqualStrings("mailto:a@b", openTarget("mailto:a@b?attach=/etc/passwd", "box", &buf).?);
-    try std.testing.expectEqualStrings("file:///tmp/a", openTarget("file://box/tmp/a", "box", &buf).?);
-    try std.testing.expectEqualStrings("file:///tmp/a", openTarget("FILE://BOX/tmp/a", "box", &buf).?);
-    try std.testing.expect(openTarget("file:///tmp/a", "box", &buf) == null);
-    try std.testing.expect(openTarget("file://localhost/tmp/a", "box", &buf) == null);
-    try std.testing.expect(openTarget("file://other/tmp/a", "box", &buf) == null);
-    try std.testing.expect(openTarget("file://box/tmp/a", "", &buf) == null);
-    try std.testing.expect(openTarget("javascript:alert(1)", "box", &buf) == null);
-    try std.testing.expect(openTarget("ssh://h", "box", &buf) == null);
-    try std.testing.expect(openTarget("-x", "box", &buf) == null);
-    try std.testing.expect(openTarget("https://x/a b", "box", &buf) == null);
-    try std.testing.expect(openTarget("https://x/\"", "box", &buf) == null);
-    try std.testing.expect(openTarget("https://x/\xc3\xa9", "box", &buf) == null);
-
-    var pbuf: [64]u8 = undefined;
-    try std.testing.expectEqualStrings("/tmp/a b.txt", fileTarget("file:///tmp/a%20b.txt", &pbuf).?);
-    try std.testing.expectEqualStrings("/tmp/dir.d/x", fileTarget("file:///tmp/dir.d/x", &pbuf).?);
-    try std.testing.expect(fileTarget("file:///home/u/x.desktop", &pbuf) == null);
-    try std.testing.expect(fileTarget("file:///home/u/x.AppImage", &pbuf) == null);
-    try std.testing.expect(fileTarget("file:///tmp/a%00b", &pbuf) == null);
-    try std.testing.expect(fileTarget("https://x", &pbuf) == null);
-}
 
 test "www. URLs need a dotted host and open as http" {
-    var vt = try Term.VtState.init(std.testing.allocator, 60, 3, 4, &.{});
+    var vt = try Term.VtState.init(std.testing.allocator, 60, 3, 4);
     defer vt.deinit();
     put(&vt, "see www.example.com/a. and (www.x.org) ok\r\n");
     put(&vt, "www.nodot x.www.y.com a/www.b.com www. http://www.z.io\r\n");
@@ -696,7 +457,7 @@ test "update carries spans through edits and scrolls exactly like scan" {
     ring.exact = true;
     const cols = 16;
     const rows = 6;
-    var vt = try Term.VtState.init(gpa, cols, rows, 32, ring.storage);
+    var vt = try Term.VtState.init(gpa, cols, rows, 32);
     defer vt.deinit();
     var prng = std.Random.DefaultPrng.init(0x1ce);
     const rand = prng.random();
@@ -737,7 +498,7 @@ test "update carries spans through edits and scrolls exactly like scan" {
     var step: usize = 0;
     while (step < 20000) : (step += 1) {
         var k = rand.intRangeAtMost(usize, 1, 3);
-        while (k > 0) : (k -= 1) testFeed(&ring, &vt, pieces[rand.uintLessThan(usize, pieces.len)]);
+        while (k > 0) : (k -= 1) ring.feedAll(vt.sink(), pieces[rand.uintLessThan(usize, pieces.len)]);
         if (rand.uintLessThan(u8, 6) == 0) vt.viewScroll(rand.intRangeAtMost(i32, -3, 3));
         // The scroll the renderer would guess: the shift matching most rows
         // (as `scrollDelta`), sometimes a wrong one, which must not matter.
@@ -756,27 +517,42 @@ test "update carries spans through edits and scrolls exactly like scan" {
             }
         }
         if (rand.uintLessThan(u8, 5) == 0) scroll = rand.intRangeAtMost(i32, -2, 2);
-        const k_shift: usize = @min(@abs(scroll), rows);
         var dirty: [rows]bool = undefined;
-        var wrap_changed: [rows]bool = undefined;
+        var old_wraps: [rows]bool = undefined;
         for (0..rows) |r| {
             const from = Snap.src(r, scroll);
-            const cells_from = if (from) |f| snap.row(f) else if (k_shift >= rows) snap.row(r) else snap.row(r);
-            const old_wrap = if (from) |f| snap.wraps[f] else false;
+            const cells_from = if (from) |f| snap.row(f) else snap.row(r);
+            old_wraps[r] = if (from) |f| snap.wraps[f] else false;
             dirty[r] = !std.mem.eql(u64, @ptrCast(vt.rowCells(@intCast(r))), cells_from);
-            wrap_changed[r] = vt.gridConst().viewRowWrapped(@intCast(r)) != old_wrap;
-        }
-        for (0..rows) |r| {
-            if (!wrap_changed[r]) continue;
-            dirty[r] = true;
-            if (r + 1 < rows) dirty[r + 1] = true;
         }
         var got: Set = .{};
-        update(&vt, &prev, scroll, &dirty, &got);
+        update(&vt, &prev, scroll, &dirty, &old_wraps, &got);
         var want: Set = .{};
         scan(&vt, &want);
         try std.testing.expectEqualSlices(Span, want.slice(), got.slice());
         prev = got;
         snap.take(&vt);
     }
+}
+
+test "a full link table frees targets no cell shows, even with their styles alive" {
+    const Hyperlinks = @import("hyperlinks.zig");
+    const Ring = @import("circbuffer.zig");
+    const gpa = std.testing.allocator;
+    var ring = try Ring.CircBuffer.create(gpa, 4096);
+    defer ring.destroy();
+    ring.exact = true;
+    var vt = try Term.VtState.init(gpa, 30, 2, 4);
+    defer vt.deinit();
+    var i: usize = 0;
+    while (i < Hyperlinks.Table.min_entries) : (i += 1) {
+        var buf: [64]u8 = undefined;
+        ring.feedAll(vt.sink(), std.fmt.bufPrint(&buf, "\x1b]8;;http://{d}\x1b\\x\x1b]8;;\x1b\\", .{i}) catch unreachable);
+    }
+    try std.testing.expectEqual(@as(usize, Hyperlinks.Table.min_entries), vt.hyperlinks.live());
+    // Erased: the styles stay interned, the cells are gone.
+    ring.feedAll(vt.sink(), "\x1b[2J\x1b[3J\x1b[H\x1b]8;;http://fresh\x1b\\y\x1b]8;;\x1b\\");
+    try std.testing.expectEqualStrings("http://fresh", hyperlinkAt(&vt, 0, 0).?);
+    // Stale cells left in the line ring still count: a few, never most.
+    try std.testing.expect(vt.hyperlinks.live() < Hyperlinks.Table.min_entries / 8);
 }

@@ -43,6 +43,42 @@ pub const Seq = struct {
     }
 };
 
+/// A DECSTBM scrolling region (1-based, inclusive).
+pub const Region = struct {
+    top: u16,
+    bottom: u16,
+
+    /// The region DECSTBM's parameters ask for (0: that edge of the
+    /// screen); null when it is invalid, and the sequence is ignored.
+    pub fn of(top: u16, bottom: u16, rows: u16) ?Region {
+        const r: Region = .{ .top = if (top == 0) 1 else top, .bottom = if (bottom == 0) rows else bottom };
+        return if (r.top <= r.bottom and r.bottom <= rows) r else null;
+    }
+
+    pub fn full(self: Region, rows: u16) bool {
+        return self.top == 1 and self.bottom == rows;
+    }
+};
+
+/// Parameter `idx`, or `default` when it is absent or 0 (the CSI rule).
+pub fn param(params: []const Param, idx: usize, default: u32) u32 {
+    if (idx >= params.len) return default;
+    const v = params[idx].value;
+    return if (v != 0) v else default;
+}
+
+/// A parameter as a row/column count.
+pub fn sat16(v: u32) u16 {
+    return @intCast(@min(v, 65535));
+}
+
+/// `Seq.private` for these intermediates/privates, in order.
+pub fn privates(comptime chars: []const u8) u32 {
+    var v: u32 = 0;
+    for (chars, 0..) |c, i| v |= @as(u32, c) << (8 * i);
+    return v;
+}
+
 /// Stack buffers for one parse.
 pub const Bufs = struct {
     params: [param_slots]Param = undefined,
@@ -100,7 +136,6 @@ pub inline fn scan(rest: []const u8, param_storage: []Param, sub_storage: []u32)
     while (i < rest.len) {
         const c = rest[i];
         i += 1;
-        // Digits come in runs: take the whole run here.
         if (c -% '0' < 10) {
             var v = val *% 10 +% (c - '0');
             while (i < rest.len and rest[i] -% '0' < 10) : (i += 1) v = v *% 10 +% (rest[i] - '0');
@@ -149,7 +184,6 @@ pub inline fn scan(rest: []const u8, param_storage: []Param, sub_storage: []u32)
                 const len: u32 = @intCast(i);
                 if (bad) return .{ .len = len, .seq = .{} };
                 if (have or in_sub or n > 0 or i > 3) push(params, subs, &n, &ns, val, in_sub);
-                // Drop the sink.
                 n = @min(n, max_params);
                 return .{ .len = len, .seq = .{ .private = private, .final = c, .params = params[0..n], .subs = subs[0..ns] } };
             },

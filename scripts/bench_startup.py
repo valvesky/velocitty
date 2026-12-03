@@ -6,7 +6,7 @@
 
 Runs each terminal with `-e /usr/bin/true`, sequentially in shuffled rounds.
 Writes raw wall-clock samples and metadata to results.json, plus chart.svg and
-chart.png (if rsvg-convert is available), using bench_vs_ghostty.py's style.
+chart.png (if rsvg-convert is available), in the benchmark charts' shared benchlib.
 Requires a live Linux Wayland session. Uses existing user configurations and
 warm caches, not server/client modes. Windows may briefly appear or steal focus.
 Measures process launch through exit (including shutdown and harness overhead),
@@ -25,37 +25,27 @@ import random
 import shlex
 import shutil
 import signal
-import statistics
 import subprocess
 import sys
 import time
 
-import bench_vs_ghostty as style
+import benchlib
 
-ROOT = Path(__file__).resolve().parent.parent
 SERIES = {"velocitty": "Velocitty", "foot": "foot", "monstar": "Monstar"}
-COLORS = {"velocitty": style.SERIES["velocitty"], "foot": style.SERIES["ghostty"], "monstar": "#8963c7"}
-
-
-def percentile(values, fraction):
-    """Linearly interpolated sample quantile (including endpoints)."""
-    ordered = sorted(values)
-    position = (len(ordered) - 1) * fraction
-    lower = math.floor(position)
-    upper = math.ceil(position)
-    return ordered[lower] + (ordered[upper] - ordered[lower]) * (position - lower)
+COLORS = {"velocitty": benchlib.BLUE, "foot": benchlib.ORANGE, "monstar": benchlib.PURPLE}
 
 
 def summarize(samples):
     if not samples or any(not math.isfinite(v) or v <= 0 for v in samples):
         raise ValueError("startup samples must be finite, positive milliseconds")
-    q1, median, q3 = (percentile(samples, p) for p in (0.25, 0.5, 0.75))
+    stats = benchlib.summarize(samples)
+    q1, q3 = stats["q1"], stats["q3"]
     iqr = q3 - q1
     inside = [v for v in samples if q1 - 1.5 * iqr <= v <= q3 + 1.5 * iqr]
     whisker_low, whisker_high = min(inside), max(inside)
     return {
-        "min_ms": min(samples), "q1_ms": q1, "median_ms": median,
-        "q3_ms": q3, "max_ms": max(samples), "mean_ms": statistics.mean(samples),
+        "min_ms": stats["min"], "q1_ms": q1, "median_ms": stats["median"],
+        "q3_ms": q3, "max_ms": stats["max"], "mean_ms": stats["mean"],
         "whisker_low_ms": whisker_low, "whisker_high_ms": whisker_high,
         "outliers_ms": sorted(v for v in samples if v < whisker_low or v > whisker_high),
     }
@@ -134,7 +124,7 @@ def measure(args):
         "schema_version": 1,
         "benchmark": "startup-launch-and-exit",
         "date": datetime.datetime.now().astimezone().isoformat(timespec="seconds"),
-        "cpu": style.cpu_model(), "platform": os.uname().release,
+        "cpu": benchlib.cpu_model(), "platform": os.uname().release,
         "load_avg_1m": os.getloadavg()[0],
         "runs": args.runs, "warmup": args.warmup, "seed": args.seed,
         "timeout_s": args.timeout, "round_order": order,
@@ -164,7 +154,7 @@ def log_ticks(low, high):
 
 
 def chart(result):
-    """Horizontal Tukey box plots, sharing the Ghostty comparison's style."""
+    """Horizontal Tukey box plots, sharing the Ghostty comparison's benchlib."""
     rows = result["rows"]
     summaries = [summarize(row["samples_ms"]) for row in rows]
     ticks = log_ticks(min(s["min_ms"] for s in summaries), max(s["max_ms"] for s in summaries))
@@ -176,9 +166,9 @@ def chart(result):
     def x(value):
         return x0 + (math.log10(value) - low) / (high - low) * (x1 - x0)
 
-    def text(px, py, value, size=26, color=style.INK_2, anchor="start"):
+    def text(px, py, value, size=26, color=benchlib.INK_2, anchor="start"):
         return (f'<text x="{px:.1f}" y="{py:.1f}" font-size="{size}" '
-                f'fill="{color}" text-anchor="{anchor}">{style.esc(str(value))}</text>')
+                f'fill="{color}" text-anchor="{anchor}">{benchlib.esc(str(value))}</text>')
 
     def line(ax, ay, bx, by, color, stroke=2):
         return (f'<line x1="{ax:.1f}" y1="{ay:.1f}" x2="{bx:.1f}" y2="{by:.1f}" '
@@ -186,30 +176,30 @@ def chart(result):
 
     out = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
-        f'viewBox="0 0 {width} {height}" font-family="system-ui, -apple-system, Segoe UI, sans-serif" '
+        f'viewBox="0 0 {width} {height}" font-family="{benchlib.FONT_FAMILY}" '
         'role="img" aria-labelledby="title description">',
         '<title id="title">Velocitty vs foot vs Monstar startup distribution</title>',
         '<desc id="description">Launch-and-exit wall times. Lower is better; not first-frame latency.</desc>',
-        f'<rect width="{width}" height="{height}" fill="{style.SURFACE}"/>',
-        text(90, 125, "Startup distribution", 64, style.INK),
+        f'<rect width="{width}" height="{height}" fill="{benchlib.SURFACE}"/>',
+        text(90, 125, "Startup distribution", 64, benchlib.INK),
         text(90, 172, "Velocitty vs foot vs Monstar · fresh launch-and-exit runs of true", 30),
         text(1910, 235, "Lower is better", 24, anchor="end"),
         text(475, 252, "Median", 24, anchor="end"),
     ]
     for tick in ticks:
         gx = x(tick)
-        out += [line(gx, top, gx, bottom, style.GRID),
+        out += [line(gx, top, gx, bottom, benchlib.GRID),
                 text(gx, bottom + 45, fmt_ms(tick), anchor="middle")]
     for i, (row, summary) in enumerate(zip(rows, summaries)):
         cy = top + pitch * (i + 0.5)
         color = COLORS[row["terminal"]]
         left, right = x(summary["whisker_low_ms"]), x(summary["whisker_high_ms"])
         q1, q3, median = (x(summary[k]) for k in ("q1_ms", "q3_ms", "median_ms"))
-        out += [text(90, cy + 10, row["label"], 30, style.INK),
-                text(475, cy + 10, fmt_ms(summary["median_ms"]), 26, style.INK, "end"),
-                line(left, cy, right, cy, style.MUTED, 3),
-                line(left, cy - 13, left, cy + 13, style.MUTED),
-                line(right, cy - 13, right, cy + 13, style.MUTED),
+        out += [text(90, cy + 10, row["label"], 30, benchlib.INK),
+                text(475, cy + 10, fmt_ms(summary["median_ms"]), 26, benchlib.INK, "end"),
+                line(left, cy, right, cy, benchlib.MUTED, 3),
+                line(left, cy - 13, left, cy + 13, benchlib.MUTED),
+                line(right, cy - 13, right, cy + 13, benchlib.MUTED),
                 f'<rect x="{q1:.1f}" y="{cy - 21:.1f}" width="{max(1, q3 - q1):.1f}" '
                 f'height="42" rx="5" fill="{color}" fill-opacity="0.23" stroke="{color}" stroke-width="3"/>',
                 line(median, cy - 21, median, cy + 21, color, 4)]
@@ -220,9 +210,9 @@ def chart(result):
         for j, value in enumerate(outliers):
             out.append(f'<circle cx="{x(value):.1f}" cy="{cy + (j % 3 - 1) * 5:.1f}" r="3.5" fill="{color}"/>')
     out += [
-        text((x0 + x1) / 2, bottom + 85, "Launch-to-exit wall time · log scale", 22, style.MUTED, "middle"),
+        text((x0 + x1) / 2, bottom + 85, "Launch-to-exit wall time · log scale", 22, benchlib.MUTED, "middle"),
         text(90, bottom + 130, "Box: middle 50% · center line: median · whiskers: 1.5× IQR · dots: sampled outliers", 22),
-        line(90, bottom + 155, 1910, bottom + 155, style.GRID),
+        line(90, bottom + 155, 1910, bottom + 155, benchlib.GRID),
         text(90, bottom + 195, f"{result['cpu']} · {result['runs']} runs per terminal · {result['warmup']} warmups · shuffled rounds", 22),
         text(1910, bottom + 195, result["date"][:10], 22, anchor="end"),
         text(90, bottom + 235, "Existing user configs · warm caches · includes shutdown and harness overhead · not time to first frame", 22),
@@ -231,36 +221,15 @@ def chart(result):
     return "\n".join(out)
 
 
-def positive_int(value):
-    number = int(value)
-    if number <= 0:
-        raise argparse.ArgumentTypeError("must be a positive integer")
-    return number
-
-
-def nonnegative_int(value):
-    number = int(value)
-    if number < 0:
-        raise argparse.ArgumentTypeError("must be a nonnegative integer")
-    return number
-
-
-def positive_float(value):
-    number = float(value)
-    if not math.isfinite(number) or number <= 0:
-        raise argparse.ArgumentTypeError("must be finite and positive")
-    return number
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     for key in SERIES:
         parser.add_argument(f"--{key}", default=key, help=f"{key} executable (default: PATH)")
-    parser.add_argument("--runs", type=positive_int, default=100)
-    parser.add_argument("--warmup", type=nonnegative_int, default=5, help="excluded warmup rounds per terminal (default: 5)")
-    parser.add_argument("--timeout", type=positive_float, default=10, help="seconds per launch (default: 10)")
+    parser.add_argument("--runs", type=benchlib.positive_int, default=100)
+    parser.add_argument("--warmup", type=benchlib.nonnegative_int, default=5, help="excluded warmup rounds per terminal (default: 5)")
+    parser.add_argument("--timeout", type=benchlib.positive_float, default=10, help="seconds per launch (default: 10)")
     parser.add_argument("--seed", type=int, default=0, help="round-order random seed (default: 0)")
-    parser.add_argument("--out", type=Path, default=ROOT / "bench" / "startup")
+    parser.add_argument("--out", type=Path, default=benchlib.BENCH_DIR / "startup")
     parser.add_argument("--chart-only", action="store_true", help="redraw OUT/results.json without launching terminals")
     args = parser.parse_args(argv)
     try:
@@ -277,12 +246,7 @@ def main(argv=None):
             print(f"wrote {args.out / 'results.json'}")
         (args.out / "chart.svg").write_text(svg)
         print(f"wrote {args.out / 'chart.svg'}")
-        if shutil.which("rsvg-convert"):
-            subprocess.run(["rsvg-convert", "-o", str(args.out / "chart.png"),
-                            str(args.out / "chart.svg")], check=True)
-            print(f"wrote {args.out / 'chart.png'}")
-        else:
-            print("PNG skipped: rsvg-convert not found", file=sys.stderr)
+        benchlib.write_png(args.out / "chart.svg", args.out / "chart.png")
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as error:
         parser.exit(1, f"error: {error}\n")
     return 0

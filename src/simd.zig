@@ -8,13 +8,12 @@ comptime {
     std.debug.assert(vec_len <= 64);
 }
 
-pub const ScanOp = enum {
+const ScanOp = enum {
     less_than,
     greater_than,
-    equal,
     equal_either,
-    in_range,  // inclusive
-    out_range, // exclusive
+    /// Outside [threshold, secondary].
+    out_range,
 };
 
 pub inline fn skipToLowerThan(slice: []const u8, threshold: u8) u32 {
@@ -25,23 +24,15 @@ pub inline fn skipToGreaterThan(slice: []const u8, threshold: u8) u32 {
     return skipUntil(.greater_than, slice, threshold, 0);
 }
 
-pub inline fn skipEqual(slice: []const u8, target: u8) u32 {
-    return skipUntil(.equal, slice, target, 0);
-}
-
 pub inline fn skipEqualEither(slice: []const u8, target_a: u8, target_b: u8) u32 {
     return skipUntil(.equal_either, slice, target_a, target_b);
-}
-
-pub inline fn skipInRange(slice: []const u8, min: u8, max: u8) u32 {
-    return skipUntil(.in_range, slice, min, max);
 }
 
 pub inline fn skipOutRange(slice: []const u8, min: u8, max: u8) u32 {
     return skipUntil(.out_range, slice, min, max);
 }
 
-pub inline fn skipUntil(
+inline fn skipUntil(
     comptime op: ScanOp,
     slice: []const u8,
     threshold: u8,
@@ -59,9 +50,7 @@ pub inline fn skipUntil(
         const matches: @Vector(vec_len, bool) = switch (op) {
             .less_than => chunk < target_vec,
             .greater_than => chunk > target_vec,
-            .equal => chunk == target_vec,
             .equal_either => (chunk == target_vec) | (chunk == sec_vec),
-            .in_range => (chunk >= target_vec) & (chunk <= sec_vec),
             .out_range => (chunk < target_vec) | (chunk > sec_vec),
         };
 
@@ -78,9 +67,7 @@ pub inline fn skipUntil(
         const matched = switch (op) {
             .less_than => b < threshold,
             .greater_than => b > threshold,
-            .equal => b == threshold,
             .equal_either => b == threshold or b == secondary_threshold,
-            .in_range => b >= threshold and b <= secondary_threshold,
             .out_range => b < threshold or b > secondary_threshold,
         };
 
@@ -92,7 +79,7 @@ pub inline fn skipUntil(
 }
 
 /// Index of the first byte that equals any of `set` (or `slice.len`).
-pub inline fn skipToAny(slice: []const u8, comptime set: []const u8) u32 {
+inline fn skipToAny(slice: []const u8, comptime set: []const u8) u32 {
     var offset: u32 = 0;
     const slice_len: u32 = @intCast(slice.len);
     while (offset + vec_len <= slice_len) {
@@ -265,7 +252,7 @@ inline fn endsRun(comptime mode: Utf8Mode, b: u8) bool {
 
 /// The scalar reference for `decodeUtf8Run` (same contract, without the
 /// early end before printable ASCII).
-pub fn decodeUtf8RunScalar(comptime mode: Utf8Mode, src: []const u8, dst: []u32) Utf8Run {
+fn decodeUtf8RunScalar(comptime mode: Utf8Mode, src: []const u8, dst: []u32) Utf8Run {
     var i: usize = 0;
     var n: usize = 0;
     while (true) {
@@ -550,4 +537,12 @@ test "utf8 run decoder: every truncation and every flipped byte" {
         buf[flip] ^= 0x40;
         try expectSameRuns(buf[0..cut], 512);
     };
+}
+
+test "inline UTF-8 decode matches std" {
+    const cases = [_][]const u8{ "\xc3\xa9", "\xe6\x97\xa6", "\xf0\x9f\x98\x80", "\xc0\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80", "\xe6\x97\x41" };
+    for (cases) |c| {
+        const want: ?u21 = std.unicode.utf8Decode(c) catch null;
+        try std.testing.expectEqual(want, decodeUtf8Seq(c));
+    }
 }

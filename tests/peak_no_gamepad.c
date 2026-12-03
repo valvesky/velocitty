@@ -1,7 +1,12 @@
-/* cc -Ivendor/godstack/Peak tests/peak_no_gamepad.c -o /tmp/velocitty-peak-no-gamepad -ldl -lpthread -lm */
+/* Peak built with PEAK_NO_GAMEPAD never opens joystick devices or synthesizes clicks. */
+static int tracked_open(const char *path, int flags, ...);
+#define open tracked_open
+#define PEAK_NO_GAMEPAD
+#include "../vendor/godstack/Peak/peak.c"
+#undef open
+/* Checks call the code under test inside assert(): keep them in every build mode. */
+#undef NDEBUG
 #include <assert.h>
-#include <errno.h>
-#include <fcntl.h>
 
 static int opens;
 
@@ -14,11 +19,6 @@ tracked_open(const char *path, int flags, ...)
 	errno = ENOENT;
 	return -1;
 }
-
-#define open tracked_open
-#define PEAK_NO_GAMEPAD
-#include "../vendor/godstack/Peak/peak.c"
-#undef open
 
 int
 main(void)

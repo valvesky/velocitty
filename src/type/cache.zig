@@ -60,12 +60,6 @@ pub fn Lru(comptime K: type, comptime V: type) type {
             return &self.nodes[i].value;
         }
 
-        /// Hit only. Does not move the LRU (vt fill peek).
-        pub fn peek(self: *const Self, key: K) ?*V {
-            const i = self.map.get(key) orelse return null;
-            return &self.nodes[i].value;
-        }
-
         pub fn put(self: *Self, key: K, value: V) void {
             if (self.map.get(key)) |i| {
                 self.nodes[i].value = value;
@@ -129,20 +123,6 @@ test "lru evicts least recently used" {
 
     cache.put(1, 10);
     cache.put(2, 20);
-    cache.put(3, 30);
-    try std.testing.expect(cache.get(1) == null);
-    try std.testing.expectEqual(@as(u32, 20), cache.get(2).?.*);
-    try std.testing.expectEqual(@as(u32, 30), cache.get(3).?.*);
-}
-
-test "lru peek does not refresh recency" {
-    const gpa = std.testing.allocator;
-    var cache = try Lru(u32, u32).init(gpa, 2);
-    defer cache.deinit();
-
-    cache.put(1, 10);
-    cache.put(2, 20);
-    try std.testing.expectEqual(@as(u32, 10), cache.peek(1).?.*);
     cache.put(3, 30);
     try std.testing.expect(cache.get(1) == null);
     try std.testing.expectEqual(@as(u32, 20), cache.get(2).?.*);

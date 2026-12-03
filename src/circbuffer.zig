@@ -11,24 +11,82 @@ extern fn peak_mirror_map(size: usize) ?[*]u8;
 extern fn peak_mirror_unmap(ptr: [*]u8, size: usize) void;
 
 const Preparse = @import("preparser.zig");
+const Csi = @import("csiparse.zig");
 const stEnd = Preparse.stringEnd;
 
 pub const Run = Preparse.Run;
 pub const Role = Preparse.Role;
 pub const View = Preparse.View;
 
-/// Receives the runs of a drain, in byte order. `stream` backs runs with
-/// `Run.Flags.stream` set; `owner` is the buffer they come from, for
-/// `takeStream` (valid only during the call). Return the number of runs
-/// consumed; with `retain_live` the consumer may stop before a live text/LF.
+/// Receives the runs of a drain, in byte order, as a `Batch` (valid only
+/// during the call). Returns the number of runs consumed: all of them, or
+/// the index where `Batch.step` said to stop.
 pub const Sink = struct {
     ctx: *anyopaque,
-    feed: *const fn (ctx: *anyopaque, runs: []const Run, stream: []const u8, owner: *CircBuffer) usize,
+    feed: *const fn (ctx: *anyopaque, batch: *Batch) usize,
     view: *const fn (ctx: *anyopaque) View,
 };
 
-/// Default stream cap (as kitty's largest image); a longer string is
-/// discarded through its terminator.
+/// One drain's runs and what the ring knows about them.
+pub const Batch = struct {
+    ring: *CircBuffer,
+    runs: []const Run,
+    /// A run before the current one had obsolete painting.
+    obsolete_prefix: bool = false,
+
+    /// The bytes of a run: from the ring, or the stream buffer.
+    pub fn bytes(self: *const Batch, run: Run) []const u8 {
+        const src = if (run.flags.stream) self.ring.stream.items else self.ring.storage;
+        return src[run.off..][0..run.len];
+    }
+
+    /// Call for each run in order before consuming it: null to stop before
+    /// it (a pressure drain keeps live text as lookahead; the ring keeps
+    /// this run and the rest), else whether its painting is proven obsolete.
+    pub fn step(self: *Batch, index: usize) ?bool {
+        const ring = self.ring;
+        const run = self.runs[index];
+        const ghost = ring.preparser.isSpanObsolete(index, null);
+        if (ring.retain_live) {
+            if (!ghost and (run.kind == .text or run.role == .lf) and
+                (self.obsolete_prefix or ring.canPauseBefore(run))) return null;
+            self.obsolete_prefix = self.obsolete_prefix or ghost;
+        }
+        return ghost;
+    }
+
+    /// A pressure drain keeping the live suffix, where long text runs may
+    /// prove overwritten prefixes.
+    pub fn retainsLive(self: *const Batch) bool {
+        return self.ring.retain_live;
+    }
+
+    /// `CircBuffer.takeStream` for a stream run of this batch.
+    pub fn takeStream(self: *const Batch, allocator: std.mem.Allocator, run: Run) ?[]u8 {
+        if (!run.flags.stream) return null;
+        return self.ring.takeStream(allocator, run.off, run.len);
+    }
+
+    /// Whether `query` proves a prefix of text run `index` overwritten.
+    pub fn overwritten(self: *const Batch, index: usize, query: Preparse.Preparser.Overwrite) bool {
+        return self.ring.preparser.isSpanObsolete(index, query);
+    }
+
+    /// The scanner's parse of the `k`-th CSI run, when it kept them all.
+    pub fn csi(self: *const Batch, k: usize) ?Csi.Seq {
+        const p = &self.ring.preparser;
+        return if (p.csi_ok) p.csiAt(k) else null;
+    }
+
+    /// How many CSIs the scanner parsed, when it kept them all.
+    pub fn csiCount(self: *const Batch) ?usize {
+        const p = &self.ring.preparser;
+        return if (p.csi_ok) p.csis.items.len else null;
+    }
+};
+
+/// `max_stream`'s default: a longer string is discarded through its
+/// terminator.
 pub const default_max_stream: usize = 320 * 1024 * 1024;
 /// Stream capacity kept between strings; larger buffers are freed.
 const stream_keep: usize = 1024 * 1024;
@@ -71,7 +129,6 @@ pub const CircBuffer = struct {
     stream: std.ArrayListUnmanaged(u8) = .empty,
     max_stream: usize = default_max_stream,
     open: ?StreamState = null,
-    /// Create circular buffer
     pub fn create(allocator: std.mem.Allocator, capacity: usize) std.mem.Allocator.Error!CircBuffer {
         assert(capacity > 0);
         assert(std.math.isPowerOfTwo(capacity));
@@ -99,7 +156,6 @@ pub const CircBuffer = struct {
         };
     }
 
-    /// Destroy circular buffer.
     pub fn destroy(self: *CircBuffer) void {
         if (self.mapped) {
             switch (builtin.os.tag) {
@@ -122,50 +178,46 @@ pub const CircBuffer = struct {
         return true;
     }
 
-    /// The circular buffer read directly from the PTY using
-    /// it's very particular logic.
-    ///
-    /// 1. Bytes are never overwritten before they are consumed. Below a
-    /// quarter free, `drain(sink, true)` consumes complete spans. Only painting
-    /// proven obsolete by `preparser.isSpanObsolete` may be omitted during
-    /// consumption. State and graphics stay ordered.
-    /// Without a sink reading stops under pressure.
-    ///
-    /// 2. So as to not completely freeze the program, we will
-    /// return on EAGAIN IF AND ONLY IF 1/hz has passed. By default
-    /// hz should be 30.
+    /// Window events to service while `readSource` waits for input:
+    /// `tick(ctx)` runs whenever they wake the wait.
     pub const Pump = struct {
-        fd: c_int,
         ctx: *anyopaque,
         tick: *const fn (*anyopaque) void,
+        /// The events arrive on a pollable descriptor, which a flood of
+        /// them (pointer motion) can keep readable.
+        floods: bool,
     };
 
-    pub fn readPTY(self: *CircBuffer, pty: posix.fd_t, hz: u32, sink: ?Sink) error{Hangup}!void {
-        return self.readPTYPump(pty, hz, null, sink);
-    }
+    pub const ReadOptions = struct {
+        /// Frames per second: an idle read returns once 1/hz has passed.
+        hz: u32,
+        pump: ?Pump = null,
+        /// Return as soon as the first burst after an idle wait is read
+        /// (continuous output stays frame-paced).
+        interactive: bool = false,
 
-    /// Same return rules as `readPTY`. `pump` is ticked when its fd wakes during the EAGAIN wait
-    /// so window events are not frozen for 1/hz.
-    pub fn readPTYPump(self: *CircBuffer, pty: posix.fd_t, hz: u32, pump: ?Pump, sink: ?Sink) error{Hangup}!void {
-        return self.readSource(FdSource{ .fd = pty }, hz, pump, sink);
-    }
+        /// Read until the source runs dry, with no frame to pace.
+        pub const unpaced: ReadOptions = .{ .hz = 1_000_000_000 };
+    };
 
-    /// Source read contract.
-    pub fn readSource(self: *CircBuffer, source: anytype, hz: u32, pump: ?Pump, sink: ?Sink) error{Hangup}!void {
-        return self.readSourceImpl(source, hz, pump, sink, false);
-    }
-
-    /// Flush the first burst after an idle wait promptly; continuous output
-    /// remains frame-paced and still uses pressure draining.
-    pub fn readSourceInteractive(self: *CircBuffer, source: anytype, hz: u32, pump: ?Pump, sink: ?Sink) error{Hangup}!void {
-        return self.readSourceImpl(source, hz, pump, sink, true);
+    /// Read from `source` (`read(dest) !usize` that may fail WouldBlock,
+    /// `wait(window_events, timeout_ms)`) until a frame period passes.
+    ///
+    /// Bytes are never overwritten before they are consumed: under
+    /// pressure (`underPressure`) `drain(sink, .pressure)` consumes complete
+    /// spans, omitting only painting `preparser.isSpanObsolete` proves
+    /// obsolete, so state and graphics stay ordered. Without a sink reading
+    /// stops under pressure.
+    pub fn readSource(self: *CircBuffer, source: anytype, options: ReadOptions, sink: ?Sink) error{Hangup}!void {
+        return if (options.interactive)
+            self.readSourceImpl(source, options.hz, options.pump, sink, true)
+        else
+            self.readSourceImpl(source, options.hz, options.pump, sink, false);
     }
 
     fn readSourceImpl(self: *CircBuffer, source: anytype, hz: u32, pump: ?Pump, sink: ?Sink, comptime interactive: bool) error{Hangup}!void {
-        const rate: u32 = if (hz == 0) 30 else hz;
-        const period_ns: i128 = @divTrunc(1_000_000_000, rate);
+        const period_ns: i128 = @divTrunc(1_000_000_000, hz);
         const start_ns = nowNs();
-        const mask = self.capacity - 1;
         var idle = false;
         var read_any = false;
         var read_after_idle = false;
@@ -176,25 +228,17 @@ pub const CircBuffer = struct {
             // the oldest roughly quarter-buffer, judging obsolete painting
             // with the newer runs as lookahead. Keep those newer runs queued;
             // an immediate full drain here would defeat the dead-zone trim.
-            if (self.capacity - (self.head - self.tail) < self.capacity / 4) {
+            if (self.underPressure()) {
                 const s = sink orelse return;
 
-                self.drain(s, true);
+                self.drain(s, .pressure);
             }
 
             // A string left open by the drain takes the read directly (the
             // ring is empty then).
             const direct = self.directDest();
-            var off: usize = 0;
-            var dest: []u8 = undefined;
-            if (direct) |d| {
-                dest = d;
-            } else {
-                const free: usize = @intCast(self.capacity - (self.head - self.tail));
-                if (free == 0) return;
-                off = @intCast(self.head & mask);
-                dest = self.storage[off..][0..free];
-            }
+            const dest = direct orelse self.readDest();
+            if (dest.len == 0) return;
             const n = source.read(dest) catch |err| switch (err) {
                 error.WouldBlock => {
                     if (interactive and read_after_idle) return;
@@ -206,20 +250,20 @@ pub const CircBuffer = struct {
                     const timeout_ms: i32 = @intCast(@min(@max(@divTrunc(remaining_ns + 999_999, 1_000_000), 1), 1000));
                     if (pump) |p| {
                         const t0 = nowNs();
-                        source.wait(p.fd, timeout_ms);
+                        source.wait(true, timeout_ms);
                         p.tick(p.ctx);
                         // Motion/XI floods keep the X fd readable so poll returns
                         // immediately. Sleep on the PTY only for the rest of the
                         // frame instead of spinning at 100% CPU.
-                        if ((builtin.os.tag != .macos or p.fd >= 0) and nowNs() - t0 < 200_000) {
+                        if (p.floods and nowNs() - t0 < 200_000) {
                             const elapsed2 = nowNs() - start_ns;
                             if (elapsed2 >= period_ns) return;
                             const rest = period_ns - elapsed2;
                             const rest_ms: i32 = @intCast(@min(@max(@divTrunc(rest + 999_999, 1_000_000), 1), 1000));
-                            source.wait(null, rest_ms);
+                            source.wait(false, rest_ms);
                         }
                     } else {
-                        source.wait(null, timeout_ms);
+                        source.wait(false, timeout_ms);
                     }
                     continue;
                 },
@@ -232,9 +276,22 @@ pub const CircBuffer = struct {
                 self.streamRead(n);
                 continue;
             }
-            self.syncMirror(off, n);
-            self.head += n;
+            self.commitRead(n);
         }
+    }
+
+    /// Where the next read goes: all free space, from `head` on (the
+    /// mirrored half makes it one slice).
+    pub fn readDest(self: *CircBuffer) []u8 {
+        const off: usize = @intCast(self.head & (self.capacity - 1));
+        return self.storage[off..][0..self.freeSpace()];
+    }
+
+    /// Publish `n` bytes a read put into `readDest()`.
+    pub fn commitRead(self: *CircBuffer, n: usize) void {
+        assert(n <= self.freeSpace());
+        self.syncMirror(@intCast(self.head & (self.capacity - 1)), n);
+        self.head += n;
     }
 
     /// Spare capacity of the open string's stream buffer to read into, or null
@@ -320,22 +377,30 @@ pub const CircBuffer = struct {
         }
     }
 
-    /// Pressure drains retain the live suffix as lookahead; normal frame
-    /// drains consume it. Metadata is a bounded, reused workset in both cases.
+    pub const Drain = enum {
+        /// The ring filled up: drop output proven obsolete and keep the live
+        /// suffix as lookahead.
+        pressure,
+        /// Before drawing: feed everything.
+        frame,
+    };
+
+    /// Metadata is a bounded, reused workset in both kinds of drain.
     /// Unprovable input still makes progress rather than filling the ring.
-    pub fn drain(self: *CircBuffer, sink: Sink, skipText: bool) void {
+    pub fn drain(self: *CircBuffer, sink: Sink, kind: Drain) void {
         assert(self.tail <= self.head);
-        self.retain_live = skipText and !self.exact and self.underPressure();
+        self.retain_live = kind == .pressure and !self.exact and self.underPressure();
         self.pause_tail = self.tail + self.capacity / 4;
         defer {
             self.retain_live = false;
             self.pause_tail = 0;
         }
         while (self.pending()) {
-            const result = self.scan(sink.view(sink.ctx), skipText);
+            const result = self.scan(sink.view(sink.ctx), kind);
             const runs = self.preparser.runs.items;
             if (runs.len != 0) {
-                const consumed = sink.feed(sink.ctx, runs, self.stream.items, self);
+                var batch: Batch = .{ .ring = self, .runs = runs };
+                const consumed = sink.feed(sink.ctx, &batch);
                 assert(consumed <= runs.len);
                 self.fed = self.fed or consumed != 0;
                 if (consumed < runs.len) {
@@ -371,15 +436,41 @@ pub const CircBuffer = struct {
     /// after releasing a quarter-ring? Unprovable cell work before that point
     /// is consumed normally in the same pass. This hysteresis avoids repeated
     /// lookahead scans on each small PTY read just above the pressure trigger.
-    pub fn canPauseBefore(self: *const CircBuffer, run: Run) bool {
+    fn canPauseBefore(self: *const CircBuffer, run: Run) bool {
         assert(!run.flags.stream);
         const start: usize = @intCast(self.tail & (self.capacity - 1));
         const before = (@as(usize, run.off) -% start) & (self.capacity - 1);
         return self.tail + @as(u64, before) >= self.pause_tail;
     }
 
-    fn underPressure(self: *const CircBuffer) bool {
-        return self.capacity - (self.head - self.tail) < self.capacity / 4;
+    /// Less than a quarter of the ring is free: reads drain before going on.
+    pub fn underPressure(self: *const CircBuffer) bool {
+        return self.freeSpace() < self.capacity / 4;
+    }
+
+    pub fn freeSpace(self: *const CircBuffer) usize {
+        return @intCast(self.capacity - (self.head - self.tail));
+    }
+
+    /// Write `src` (it must fit: `freeSpace`) as a read would, without draining.
+    pub fn append(self: *CircBuffer, src: []const u8) void {
+        assert(src.len <= self.freeSpace());
+        @memcpy(self.readDest()[0..src.len], src);
+        self.commitRead(src.len);
+    }
+
+    /// Deliver `bytes` the way PTY reads do: write what fits, drain under
+    /// pressure, then drain the rest as a frame would.
+    pub fn feedAll(self: *CircBuffer, sink: Sink, bytes: []const u8) void {
+        var rest = bytes;
+        while (rest.len != 0) {
+            if (self.freeSpace() == 0) self.drain(sink, .pressure);
+            const n = @min(self.freeSpace(), rest.len);
+            self.append(rest[0..n]);
+            rest = rest[n..];
+            if (self.underPressure()) self.drain(sink, .pressure);
+        }
+        self.drain(sink, .frame);
     }
 
     fn tidyStream(self: *CircBuffer) void {
@@ -403,7 +494,7 @@ pub const CircBuffer = struct {
     }
 
     /// Frame input, completing any earlier stream string before ring spans.
-    fn scan(self: *CircBuffer, view: View, skipText: bool) Preparse.Result {
+    fn scan(self: *CircBuffer, view: View, kind: Drain) Preparse.Result {
         const to_read: u32 = @intCast(self.head - self.tail);
         const start: u32 = @intCast(self.tail & (self.capacity - 1));
         const slice = self.storage[start..][0..to_read];
@@ -411,7 +502,7 @@ pub const CircBuffer = struct {
         // Continuation bytes are now owned by stream storage (or discarded),
         // even if consumption stops before the first remaining ring span.
         self.tail += previous.consumed;
-        return self.preparser.prepare(slice[previous.consumed..], start + previous.consumed, view, self.exact or !skipText, previous.initial);
+        return self.preparser.prepare(slice[previous.consumed..], start + previous.consumed, view, kind == .pressure and !self.exact, previous.initial);
     }
 
     const StreamResult = struct {
@@ -514,31 +605,6 @@ fn nowNs() i128 {
     return @intCast(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).nanoseconds);
 }
 
-const FdSource = struct {
-    fd: posix.fd_t,
-    pub fn read(self: FdSource, dest: []u8) !usize {
-        return posix.read(self.fd, dest);
-    }
-    pub fn wait(self: FdSource, event_fd: ?c_int, timeout_ms: c_int) void {
-        if (event_fd) |fd| waitReadable2(self.fd, fd, timeout_ms) else waitReadable(self.fd, timeout_ms);
-    }
-};
-
-fn waitReadable(fd: posix.fd_t, timeout_ms: i32) void {
-    var fds = [_]posix.pollfd{
-        .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
-    };
-    _ = posix.poll(&fds, timeout_ms) catch {};
-}
-
-fn waitReadable2(a: posix.fd_t, b: posix.fd_t, timeout_ms: i32) void {
-    var fds = [_]posix.pollfd{
-        .{ .fd = a, .events = posix.POLL.IN, .revents = 0 },
-        .{ .fd = b, .events = posix.POLL.IN, .revents = 0 },
-    };
-    _ = posix.poll(&fds, timeout_ms) catch {};
-}
-
 // ------------------------------------------------------------------ tests
 
 /// Records the runs a drain feeds and the bytes it paints (ghost text is
@@ -548,47 +614,32 @@ const TestSink = struct {
     view_: View,
     bytes: std.ArrayListUnmanaged(u8) = .empty,
     runs: std.ArrayListUnmanaged(Run) = .empty,
-    storage: []const u8,
+    /// Per run: proven obsolete (`Batch.step`).
+    ghosts: std.ArrayListUnmanaged(bool) = .empty,
 
     fn deinit(self: *TestSink) void {
         self.bytes.deinit(self.gpa);
         self.runs.deinit(self.gpa);
+        self.ghosts.deinit(self.gpa);
     }
     fn sink(self: *TestSink) Sink {
         return .{ .ctx = self, .feed = feed, .view = view };
     }
-    fn feed(ctx: *anyopaque, runs: []const Run, stream: []const u8, owner: *CircBuffer) usize {
+    fn feed(ctx: *anyopaque, batch: *Batch) usize {
         const self: *TestSink = @ptrCast(@alignCast(ctx));
-        var obsolete_prefix = false;
-        for (runs, 0..) |input, index| {
-            var r = input;
-            r.flags.ghost = owner.preparser.isSpanObsolete(index, null);
-            if (owner.retain_live) {
-                if (!r.flags.ghost and (r.kind == .text or r.role == .lf) and
-                    (obsolete_prefix or owner.canPauseBefore(r))) return index;
-                obsolete_prefix = obsolete_prefix or r.flags.ghost;
-            }
-            const src = if (r.flags.stream) stream else self.storage;
-            if (!(r.flags.ghost and r.kind == .text)) self.bytes.appendSlice(self.gpa, src[r.off..][0..r.len]) catch unreachable;
+        for (batch.runs, 0..) |r, index| {
+            const ghost = batch.step(index) orelse return index;
+            if (!(ghost and r.kind == .text)) self.bytes.appendSlice(self.gpa, batch.bytes(r)) catch unreachable;
             self.runs.append(self.gpa, r) catch unreachable;
+            self.ghosts.append(self.gpa, ghost) catch unreachable;
         }
-        return runs.len;
+        return batch.runs.len;
     }
     fn view(ctx: *anyopaque) View {
         const self: *TestSink = @ptrCast(@alignCast(ctx));
         return self.view_;
     }
 };
-
-/// Test input helper: use the same mirror synchronization as PTY reads.
-pub fn append(buf: *CircBuffer, src: []const u8) void {
-    const cap = buf.capacity;
-    const off: usize = @intCast(buf.head & (cap - 1));
-    assert(src.len <= cap - (buf.head - buf.tail));
-    @memcpy(buf.storage[off..][0..src.len], src);
-    buf.syncMirror(off, src.len);
-    buf.head += src.len;
-}
 
 test "test input wraps in an allocator-backed ring" {
     const gpa = std.testing.allocator;
@@ -607,7 +658,7 @@ test "test input wraps in an allocator-backed ring" {
             @memset(buf.storage, 0);
             buf.head = off;
             buf.tail = off;
-            append(&buf, bytes[0..len]);
+            buf.append(bytes[0..len]);
             try std.testing.expectEqual(off + len, buf.head);
             try std.testing.expectEqualStrings(bytes[0..len], buf.storage[off..][0..len]);
             for (bytes[0..len], 0..) |byte, i| {
@@ -623,16 +674,16 @@ test "framing defers obsolescence to span consumption" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, 4096);
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false } };
     defer ts.deinit();
     const bytes = "a\x1b[31mb\x1b[32mc\x1b[33md\x1b[34me\x1b[35mf\x1b[36mg\x1b[37mh\x1b[0mi\x1b[2JX";
-    append(&buf, bytes);
-    _ = buf.scan(ts.view_, true);
-    for (buf.preparser.runs.items) |run| try std.testing.expect(!run.flags.ghost);
+    buf.append(bytes);
+    _ = buf.scan(ts.view_, .pressure);
     try std.testing.expect(!buf.preparser.visibility_ready);
     try std.testing.expectEqual(@as(usize, 0), ts.bytes.items.len);
     const sink = ts.sink();
-    _ = sink.feed(sink.ctx, buf.preparser.runs.items, buf.stream.items, &buf);
+    var batch: Batch = .{ .ring = &buf, .runs = buf.preparser.runs.items };
+    _ = sink.feed(sink.ctx, &batch);
     try std.testing.expect(buf.preparser.visibility_ready);
     try std.testing.expect(std.mem.indexOf(u8, ts.bytes.items, "a") == null);
     try std.testing.expect(std.mem.endsWith(u8, ts.bytes.items, "\x1b[2JX"));
@@ -643,19 +694,19 @@ test "held input and open stream strings survive until complete spans can be con
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, 4096);
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
-    append(&buf, "A\x1b[3");
-    buf.drain(ts.sink(), true);
+    buf.append("A\x1b[3");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expect(!buf.pending());
-    append(&buf, "1mB");
-    buf.drain(ts.sink(), true);
+    buf.append("1mB");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings("A\x1b[31mB", ts.bytes.items);
-    append(&buf, "\x1b]0;open");
-    buf.drain(ts.sink(), true);
+    buf.append("\x1b]0;open");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expect(buf.open != null);
-    append(&buf, "\x07END");
-    buf.drain(ts.sink(), true);
+    buf.append("\x07END");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expect(buf.open == null);
     try std.testing.expectEqualStrings("A\x1b[31mB\x1b]0;open\x07END", ts.bytes.items);
 }
@@ -664,23 +715,23 @@ test "exact consumption writes all text and obsolete checks retain visible text"
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, 4096);
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     const cleared = "a\x1b[31mb\x1b[2JX";
     buf.exact = true;
-    append(&buf, cleared);
-    buf.drain(ts.sink(), true);
+    buf.append(cleared);
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings(cleared, ts.bytes.items);
     ts.bytes.clearRetainingCapacity();
     buf.exact = false;
-    append(&buf, cleared);
-    buf.drain(ts.sink(), false); // Normal frame consumption keeps all writes.
+    buf.append(cleared);
+    buf.drain(ts.sink(), .frame); // Normal frame consumption keeps all writes.
     try std.testing.expectEqualStrings(cleared, ts.bytes.items);
     try std.testing.expect(!buf.preparser.visibility_ready);
     ts.bytes.clearRetainingCapacity();
     const visible = "a\x1b[31mb\x1b[32mc";
-    append(&buf, visible);
-    buf.drain(ts.sink(), true);
+    buf.append(visible);
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings(visible, ts.bytes.items);
 }
 
@@ -690,13 +741,13 @@ test "metadata allocation failure never drops runs during pressure consumption" 
     var buf = try CircBuffer.create(failing.allocator(), 4096);
     defer buf.destroy();
     buf.exact = true;
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     failing.fail_index = failing.alloc_index;
     var input: [4096]u8 = undefined;
     @memset(&input, '\n');
-    append(&buf, &input);
-    buf.drain(ts.sink(), true);
+    buf.append(&input);
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings(&input, ts.bytes.items);
     try std.testing.expectEqual(buf.head, buf.tail);
 }
@@ -709,34 +760,34 @@ test "text that scrolls off is fed as ghost text" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, std.heap.pageSize());
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 3, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 3, .alt = false } };
     defer ts.deinit();
     // Four LFs could leave a line on a 3-row screen (from the top row they
     // scroll only twice); 2 * 3 - 1 = 5 scroll everything out.
-    append(&buf, "a\r\nb\r\nc\r\nd\r\ne");
-    buf.drain(ts.sink(), true);
+    buf.append("a\r\nb\r\nc\r\nd\r\ne");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings("a\r\nb\r\nc\r\nd\r\ne", ts.bytes.items);
     ts.bytes.clearRetainingCapacity();
     ts.runs.clearRetainingCapacity();
-    append(&buf, "a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng");
-    buf.drain(ts.sink(), true);
+    ts.ghosts.clearRetainingCapacity();
+    buf.append("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng");
+    buf.drain(ts.sink(), .pressure);
     // a and b only move the cursor; every LF is still fed.
     try std.testing.expectEqualStrings("\n\nc\r\nd\r\ne\r\nf\r\ng", ts.bytes.items);
-    try std.testing.expect(ts.runs.items[0].flags.ghost);
-    try std.testing.expect(!ts.runs.items[ts.runs.items.len - 1].flags.ghost);
+    try std.testing.expect(ts.ghosts.items[0]);
+    try std.testing.expect(!ts.ghosts.items[ts.ghosts.items.len - 1]);
     try std.testing.expect(!buf.pending());
 }
 
 fn drainAll(buf: *CircBuffer, ts: *TestSink, bytes: []const u8) void {
     var off: usize = 0;
     while (off < bytes.len) {
-        const free: usize = @intCast(buf.capacity - (buf.head - buf.tail));
-        const n = @min(free, bytes.len - off);
-        append(buf, bytes[off..][0..n]);
+        const n = @min(buf.freeSpace(), bytes.len - off);
+        buf.append(bytes[off..][0..n]);
         off += n;
-        if (buf.capacity - (buf.head - buf.tail) < buf.capacity / 4) buf.drain(ts.sink(), true);
+        if (buf.underPressure()) buf.drain(ts.sink(), .pressure);
     }
-    buf.drain(ts.sink(), true);
+    buf.drain(ts.sink(), .pressure);
 }
 
 fn lines(gpa: std.mem.Allocator, n: usize) ![]u8 {
@@ -749,10 +800,10 @@ test "a dead region feeds every run but text" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, std.heap.pageSize());
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false } };
     defer ts.deinit();
-    append(&buf, "\x1b[?2004hA\r\n\x1b[cB\x1b[1mC\x1b[?2004l\x1b]2;one\x07\x1b]2;two\x07D\r\nE\r\nF\r\nG");
-    buf.drain(ts.sink(), true);
+    buf.append("\x1b[?2004hA\r\n\x1b[cB\x1b[1mC\x1b[?2004l\x1b]2;one\x07\x1b]2;two\x07D\r\nE\r\nF\r\nG");
+    buf.drain(ts.sink(), .pressure);
     const got = ts.bytes.items;
     // Text before the cut paints nothing; every escape is still parsed.
     try std.testing.expect(std.mem.indexOfScalar(u8, got, 'A') == null);
@@ -767,22 +818,22 @@ test "clear is a barrier; upward motion keeps earlier lines" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, std.heap.pageSize());
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false } };
     defer ts.deinit();
-    append(&buf, "old\r\nold\x1b[H\x1b[2Jnew");
-    buf.drain(ts.sink(), true);
+    buf.append("old\r\nold\x1b[H\x1b[2Jnew");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings("\n\x1b[H\x1b[2Jnew", ts.bytes.items);
 
     ts.bytes.clearRetainingCapacity();
-    append(&buf, "a\r\nb\r\nc\x1b[3Ad");
-    buf.drain(ts.sink(), true);
+    buf.append("a\r\nb\r\nc\x1b[3Ad");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings("a\r\nb\r\nc\x1b[3Ad", ts.bytes.items);
 
     // ED 3 only clears the scrollback; under DECOM home is the region's top.
     for ([_][]const u8{ "keep\x1b[3J", "keep\x1b[2;3r\x1b[?6h\x1b[H\x1b[J\x1b[?6l" }) |in| {
         ts.bytes.clearRetainingCapacity();
-        append(&buf, in);
-        buf.drain(ts.sink(), true);
+        buf.append(in);
+        buf.drain(ts.sink(), .pressure);
         try std.testing.expectEqualStrings(in, ts.bytes.items);
     }
 }
@@ -791,18 +842,18 @@ test "only entering 1049 from the primary screen clears the alt screen" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, std.heap.pageSize());
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false } };
     defer ts.deinit();
     // Leaving keeps the alt screen; 47 and 1047 never clear it.
     for ([_][]const u8{ "prompt\x1b[?1049hTUI\x1b[?1049lback", "\x1b[?1049hA\x1b[?1049l\x1b[?47hB\x1b[?47l", "\x1b[?1047hA\x1b[?1047l\x1b[?1047hB\x1b[?1047l" }) |in| {
         ts.bytes.clearRetainingCapacity();
-        append(&buf, in);
-        buf.drain(ts.sink(), true);
+        buf.append(in);
+        buf.drain(ts.sink(), .pressure);
         try std.testing.expectEqualStrings(in, ts.bytes.items);
     }
     ts.bytes.clearRetainingCapacity();
-    append(&buf, "\x1b[?1049hA\x1b[?1049l\x1b[?1049hB");
-    buf.drain(ts.sink(), true);
+    buf.append("\x1b[?1049hA\x1b[?1049l\x1b[?1049hB");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings("\x1b[?1049h\x1b[?1049l\x1b[?1049hB", ts.bytes.items);
 }
 
@@ -810,7 +861,7 @@ test "strings longer than the ring arrive whole through the stream buffer" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, std.heap.pageSize());
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     var osc: std.ArrayListUnmanaged(u8) = .empty;
     defer osc.deinit(gpa);
@@ -826,39 +877,43 @@ test "strings longer than the ring arrive whole through the stream buffer" {
     try std.testing.expect(buf.open == null);
 }
 
-/// A nonblocking source that hands out `data` in odd-sized reads, never
-/// crossing a `cuts` offset (reads end exactly there), and counts the reads
-/// that landed outside the ring.
-const PieceSource = struct {
-    data: []const u8,
-    cuts: []const usize = &.{},
-    ring: []const u8,
-    pos: usize = 0,
-    step: usize = 0,
-    direct: usize = 0,
+/// Test sources for `readSource`.
+pub const testing = struct {
+    /// Reads `data` in uneven pieces (never across a `cuts` offset) and
+    /// counts the reads that went straight into the stream buffer, outside
+    /// `ring`.
+    pub const PieceSource = struct {
+        data: []const u8,
+        cuts: []const usize = &.{},
+        ring: []const u8,
+        pos: usize = 0,
+        step: usize = 0,
+        direct: usize = 0,
 
-    pub fn read(self: *PieceSource, dest: []u8) error{ WouldBlock, Unused }!usize {
-        if (self.pos >= self.data.len) return error.WouldBlock;
-        const sizes = [_]usize{ 1, 7, 4093, 13, 509, 3001, 65 };
-        var n = @min(@min(dest.len, self.data.len - self.pos), sizes[self.step % sizes.len]);
-        self.step += 1;
-        for (self.cuts) |c| if (c > self.pos and c < self.pos + n) {
-            n = c - self.pos;
-        };
-        const d = @intFromPtr(dest.ptr);
-        const r = @intFromPtr(self.ring.ptr);
-        if (d < r or d >= r + self.ring.len) self.direct += 1;
-        @memcpy(dest[0..n], self.data[self.pos..][0..n]);
-        self.pos += n;
-        return n;
-    }
+        pub fn read(self: *@This(), dest: []u8) error{ WouldBlock, Unused }!usize {
+            if (self.pos >= self.data.len) return error.WouldBlock;
+            const sizes = [_]usize{ 1, 7, 4093, 13, 509, 3001, 65 };
+            var n = @min(@min(dest.len, self.data.len - self.pos), sizes[self.step % sizes.len]);
+            self.step += 1;
+            for (self.cuts) |c| if (c > self.pos and c < self.pos + n) {
+                n = c - self.pos;
+            };
+            const d = @intFromPtr(dest.ptr);
+            const r = @intFromPtr(self.ring.ptr);
+            if (d < r or d >= r + self.ring.len) self.direct += 1;
+            @memcpy(dest[0..n], self.data[self.pos..][0..n]);
+            self.pos += n;
+            return n;
+        }
 
-    pub fn wait(self: *PieceSource, event_fd: ?c_int, timeout_ms: c_int) void {
-        _ = self;
-        _ = event_fd;
-        _ = timeout_ms;
-    }
+        pub fn wait(self: *@This(), window_events: bool, timeout_ms: c_int) void {
+            _ = self;
+            _ = window_events;
+            _ = timeout_ms;
+        }
+    };
 };
+const PieceSource = testing.PieceSource;
 
 fn expectSameRuns(a: []const Run, b: []const Run) !void {
     try std.testing.expectEqual(a.len, b.len);
@@ -882,7 +937,7 @@ test "interactive source flushes the first burst after an idle wait" {
             return 5;
         }
 
-        pub fn wait(s: *@This(), _: ?c_int, _: c_int) void {
+        pub fn wait(s: *@This(), _: bool, _: c_int) void {
             s.waits += 1;
             s.step = 1;
         }
@@ -890,7 +945,7 @@ test "interactive source flushes the first burst after an idle wait" {
     var buffer = try CircBuffer.create(std.testing.allocator, 1024);
     defer buffer.destroy();
     var source: Source = .{};
-    try buffer.readSourceInteractive(&source, 1, null, null);
+    try buffer.readSource(&source, .{ .hz = 1, .interactive = true }, null);
     try std.testing.expectEqual(@as(u32, 1), source.waits);
     try std.testing.expectEqualStrings("hello", buffer.storage[0..5]);
     try std.testing.expect(buffer.pending());
@@ -909,7 +964,7 @@ test "interactive source keeps already active output frame-paced" {
             return 1;
         }
 
-        pub fn wait(s: *@This(), _: ?c_int, _: c_int) void {
+        pub fn wait(s: *@This(), _: bool, _: c_int) void {
             s.waits += 1;
             if (s.step == 1) {
                 s.step = 2;
@@ -921,7 +976,7 @@ test "interactive source keeps already active output frame-paced" {
     var buffer = try CircBuffer.create(std.testing.allocator, 1024);
     defer buffer.destroy();
     var source: Source = .{ .until = nowNs() + 60_000_000 };
-    try buffer.readSourceInteractive(&source, 20, null, null);
+    try buffer.readSource(&source, .{ .hz = 20, .interactive = true }, null);
     try std.testing.expect(source.waits >= 2);
     try std.testing.expectEqualStrings("ab", buffer.storage[0..2]);
 }
@@ -930,18 +985,18 @@ test "readSource pressure leaves the final input for normal span consumption" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, 4096);
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     var input: [8315]u8 = undefined;
     @memset(&input, 'x');
     var src = PieceSource{ .data = &input, .cuts = &.{}, .ring = buf.storage };
-    try buf.readSource(&src, 1_000_000_000, null, ts.sink());
+    try buf.readSource(&src, .unpaced, ts.sink());
     try std.testing.expectEqual(input.len, src.pos);
-    try std.testing.expect(!buf.preparser.exact);
+    try std.testing.expect(buf.preparser.prune);
     const remaining = buf.head - buf.tail;
     try std.testing.expect(remaining > 0 and remaining <= buf.capacity - buf.capacity / 4);
     try std.testing.expectEqual(@as(u64, input.len), ts.bytes.items.len + remaining);
-    buf.drain(ts.sink(), true);
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings(&input, ts.bytes.items);
     try std.testing.expectEqual(buf.head, buf.tail);
 }
@@ -952,9 +1007,9 @@ test "readSource reads open strings straight into the stream buffer" {
     defer ref.destroy();
     var buf = try CircBuffer.create(gpa, std.heap.pageSize());
     defer buf.destroy();
-    var ts_ref = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = ref.storage };
+    var ts_ref = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts_ref.deinit();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
 
     var input: std.ArrayListUnmanaged(u8) = .empty;
@@ -979,12 +1034,13 @@ test "readSource reads open strings straight into the stream buffer" {
 
     drainAll(&ref, &ts_ref, input.items);
     var src = PieceSource{ .data = input.items, .cuts = cuts.items, .ring = buf.storage };
-    while (src.pos < input.items.len) try buf.readSource(&src, 1_000_000_000, null, ts.sink());
-    buf.drain(ts.sink(), true);
+    while (src.pos < input.items.len) try buf.readSource(&src, .unpaced, ts.sink());
+    buf.drain(ts.sink(), .pressure);
 
     try std.testing.expectEqualStrings(input.items, ts.bytes.items);
     try std.testing.expectEqualStrings(ts_ref.bytes.items, ts.bytes.items);
     try expectSameRuns(ts_ref.runs.items, ts.runs.items);
+    try std.testing.expectEqualSlices(bool, ts_ref.ghosts.items, ts.ghosts.items);
     // The bulk of the strings went straight to the stream buffer.
     try std.testing.expect(src.direct > 4);
     try std.testing.expect(buf.open == null);
@@ -995,7 +1051,7 @@ test "readSource: stream over the cap is discarded, also when read directly" {
     var buf = try CircBuffer.create(gpa, 64 * 1024);
     defer buf.destroy();
     buf.max_stream = 1024 * 1024;
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     const big = try gpa.alloc(u8, buf.max_stream + 100_000);
     defer gpa.free(big);
@@ -1003,8 +1059,8 @@ test "readSource: stream over the cap is discarded, also when read directly" {
     @memcpy(big[0..4], "\x1bPq#");
     @memcpy(big[big.len - 6 ..], "\x1b\\done");
     var src = PieceSource{ .data = big, .ring = buf.storage };
-    while (src.pos < big.len) try buf.readSource(&src, 1_000_000_000, null, ts.sink());
-    buf.drain(ts.sink(), true);
+    while (src.pos < big.len) try buf.readSource(&src, .unpaced, ts.sink());
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings("done", ts.bytes.items);
     try std.testing.expect(buf.open == null);
     try std.testing.expect(buf.stream.capacity <= stream_keep);
@@ -1022,17 +1078,16 @@ test "takeStream hands over a buffer that ends in the run, once" {
         fn sink(self: *@This()) Sink {
             return .{ .ctx = self, .feed = feed, .view = view };
         }
-        fn feed(ctx: *anyopaque, runs: []const Run, stream: []const u8, owner: *CircBuffer) usize {
-            _ = stream;
+        fn feed(ctx: *anyopaque, batch: *Batch) usize {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            for (runs) |r| if (r.flags.stream) {
+            for (batch.runs) |r| if (r.flags.stream) {
                 self.off = r.off;
                 self.len = r.len;
-                self.taken = owner.takeStream(self.gpa, r.off, r.len);
+                self.taken = batch.takeStream(self.gpa, r);
                 // Nothing is left to take.
-                std.debug.assert(owner.takeStream(self.gpa, r.off, r.len) == null);
+                std.debug.assert(batch.takeStream(self.gpa, r) == null);
             };
-            return runs.len;
+            return batch.runs.len;
         }
         fn view(ctx: *anyopaque) View {
             _ = ctx;
@@ -1046,8 +1101,8 @@ test "takeStream hands over a buffer that ends in the run, once" {
     try input.appendNTimes(gpa, 'Q', 4 * std.heap.pageSize());
     try input.appendSlice(gpa, "\x1b\\");
     var src = PieceSource{ .data = input.items, .ring = buf.storage };
-    while (src.pos < input.items.len) try buf.readSource(&src, 1_000_000_000, null, tk.sink());
-    buf.drain(tk.sink(), true);
+    while (src.pos < input.items.len) try buf.readSource(&src, .unpaced, tk.sink());
+    buf.drain(tk.sink(), .pressure);
     const taken = tk.taken orelse return error.NotTaken;
     defer gpa.free(taken);
     try std.testing.expectEqualStrings(input.items, taken[tk.off..][0..tk.len]);
@@ -1059,7 +1114,7 @@ test "stream over the cap is discarded through its terminator" {
     var buf = try CircBuffer.create(gpa, 64 * 1024);
     defer buf.destroy();
     buf.max_stream = 4 * 1024 * 1024;
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     const big = try gpa.alloc(u8, buf.max_stream + 1024);
     defer gpa.free(big);
@@ -1075,17 +1130,17 @@ test "incomplete CSI and UTF-8 are held until the rest arrives" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, std.heap.pageSize());
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
-    append(&buf, "x\x1b[3");
-    buf.drain(ts.sink(), true);
+    buf.append("x\x1b[3");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings("x", ts.bytes.items);
     try std.testing.expect(!buf.pending());
-    append(&buf, "1my\xc3");
-    buf.drain(ts.sink(), true);
+    buf.append("1my\xc3");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings("x\x1b[31my", ts.bytes.items);
-    append(&buf, "\xa9");
-    buf.drain(ts.sink(), true);
+    buf.append("\xa9");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqualStrings("x\x1b[31my\xc3\xa9", ts.bytes.items);
 }
 
@@ -1093,14 +1148,14 @@ test "dead kitty transfers are fed" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, std.heap.pageSize());
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false } };
     defer ts.deinit();
     // A dead placement still moves the cursor, replaces ids and is freed
     // with its line, so every graphics command reaches the VT.
     const in = "\x1b_Ga=T,i=5,m=1;AAAA\x1b\\\x1b_Ga=q,i=6;AAAA\x1b\\\x1b_Gm=0;AAAA\x1b\\" ++
         "\x1b_Ga=T,i=9;AAAA\x1b\\\x1b_Ga=T;AAAA\x1b\\\r\n\r\n\r\n\x1b_Ga=t,i=9;BBBB\x1b\\";
-    append(&buf, in);
-    buf.drain(ts.sink(), true);
+    buf.append(in);
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, ts.bytes.items, "\x1b_G"));
 }
 
@@ -1108,15 +1163,15 @@ test "text pruning always applies SGRs in order including before resets and pen 
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, std.heap.pageSize());
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 2, .alt = false } };
     defer ts.deinit();
-    append(&buf, "\x1b[1m\x1b[31m\x1b[0m\x1b[32mA\r\nB\r\nC\r\nD");
-    buf.drain(ts.sink(), true);
+    buf.append("\x1b[1m\x1b[31m\x1b[0m\x1b[32mA\r\nB\r\nC\r\nD");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expect(std.mem.startsWith(u8, ts.bytes.items, "\x1b[1m\x1b[31m\x1b[0m\x1b[32m"));
 
     ts.bytes.clearRetainingCapacity();
-    append(&buf, "\x1b[1m\x1b[31m\x1b7\x1b[m\x1b[32mA\r\nB\r\nC\r\nD");
-    buf.drain(ts.sink(), true);
+    buf.append("\x1b[1m\x1b[31m\x1b7\x1b[m\x1b[32mA\r\nB\r\nC\r\nD");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expect(std.mem.startsWith(u8, ts.bytes.items, "\x1b[1m\x1b[31m\x1b7\x1b[m\x1b[32m"));
 }
 
@@ -1124,14 +1179,14 @@ test "the scanner's CSI parse is what the VT applies" {
     var buf = try CircBuffer.create(std.testing.allocator, 4096);
     defer buf.destroy();
     // Bytes a CSI cannot hold make the VT ignore it: not a clear.
-    append(&buf, "\x1b[2\x01Jx\x1b[2J\x1b[38:2:1:2:3;1m\x1b[1;2");
-    const result = buf.scan(.{ .rows = 4, .alt = false }, true);
+    buf.append("\x1b[2\x01Jx\x1b[2J\x1b[38:2:1:2:3;1m\x1b[1;2");
+    const result = buf.scan(.{ .rows = 4, .alt = false }, .pressure);
     try std.testing.expectEqual(@as(u32, 5), result.held);
     const runs = buf.preparser.runs.items;
     try std.testing.expectEqual(@as(usize, 4), runs.len);
-    try std.testing.expectEqual(Role.ordered, runs[0].role);
+    try std.testing.expectEqual(Role.other, runs[0].role);
     try std.testing.expectEqual(Role.barrier, runs[2].role);
-    try std.testing.expectEqual(Role.sgr, runs[3].role);
+    try std.testing.expectEqual(Role.other, runs[3].role);
     try std.testing.expectEqual(@as(usize, 3), buf.preparser.csis.items.len);
     try std.testing.expectEqual(@as(u8, 0), buf.preparser.csiAt(0).final);
     try std.testing.expectEqual(@as(u8, 'J'), buf.preparser.csiAt(1).final);
@@ -1151,9 +1206,9 @@ test "cached long CSI sequences preserve the last retained parameter" {
         break :blk text;
     };
     const seq = "\x1b[" ++ params ++ "4;7;9:5:6;31m";
-    for (0..100) |_| append(&buf, seq);
-    append(&buf, "\x1b[31m");
-    const result = buf.scan(.{ .rows = 4, .alt = false }, false);
+    for (0..100) |_| buf.append(seq);
+    buf.append("\x1b[31m");
+    const result = buf.scan(.{ .rows = 4, .alt = false }, .frame);
     try std.testing.expectEqual(@as(u32, 0), result.held);
     try std.testing.expectEqual(@as(usize, 101), buf.preparser.csis.items.len);
     for (0..100) |i| {
@@ -1169,12 +1224,12 @@ test "pressure retains live lookahead across reads instead of painting each suff
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, 4096);
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     var input: [3900]u8 = undefined;
     for (0..650) |i| @memcpy(input[i * 6 ..][0..6], "line\r\n");
-    append(&buf, &input);
-    buf.drain(ts.sink(), true);
+    buf.append(&input);
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expect(buf.pending());
     try std.testing.expect(!buf.retain_live);
     try std.testing.expect(buf.head - buf.tail > 0 and buf.head - buf.tail <= 48);
@@ -1182,14 +1237,14 @@ test "pressure retains live lookahead across reads instead of painting each suff
     const saved = try gpa.dupe(u8, buf.storage[at..][0..@intCast(buf.head - buf.tail)]);
     defer gpa.free(saved);
     for (0..650) |i| @memcpy(input[i * 6 ..][0..6], "next\r\n");
-    append(&buf, &input);
+    buf.append(&input);
     try std.testing.expectEqualStrings(saved, buf.storage[at..][0..saved.len]);
-    buf.drain(ts.sink(), true);
-    for (ts.runs.items) |run| {
-        if (run.kind == .text) try std.testing.expect(run.flags.ghost);
+    buf.drain(ts.sink(), .pressure);
+    for (ts.runs.items, ts.ghosts.items) |run, ghost| {
+        if (run.kind == .text) try std.testing.expect(ghost);
     }
     try std.testing.expect(buf.head - buf.tail > 0 and buf.head - buf.tail <= 48);
-    buf.drain(ts.sink(), false);
+    buf.drain(ts.sink(), .frame);
     try std.testing.expectEqual(buf.head, buf.tail);
     try std.testing.expect(std.mem.endsWith(u8, ts.bytes.items, "next\r\n"));
 }
@@ -1198,12 +1253,12 @@ test "pressure without an obsolete prefix makes progress" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, 4096);
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     var input: [4096]u8 = undefined;
     @memset(&input, 'x');
-    append(&buf, &input);
-    buf.drain(ts.sink(), true);
+    buf.append(&input);
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expectEqual(buf.head, buf.tail);
     try std.testing.expectEqualStrings(&input, ts.bytes.items);
     try std.testing.expect(!buf.retain_live);
@@ -1213,20 +1268,20 @@ test "a future open string stays behind retained live text" {
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, 4096);
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     var input: [3600]u8 = undefined;
     for (0..600) |i| @memcpy(input[i * 6 ..][0..6], "line\r\n");
-    append(&buf, &input);
-    append(&buf, "visible\x1b]0;unfinished");
-    buf.drain(ts.sink(), true);
+    buf.append(&input);
+    buf.append("visible\x1b]0;unfinished");
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expect(buf.pending());
     try std.testing.expect(buf.open == null);
-    buf.drain(ts.sink(), false);
+    buf.drain(ts.sink(), .frame);
     try std.testing.expect(buf.open != null);
     try std.testing.expectEqual(buf.head, buf.tail);
-    append(&buf, "\x07after");
-    buf.drain(ts.sink(), false);
+    buf.append("\x07after");
+    buf.drain(ts.sink(), .frame);
     try std.testing.expect(buf.open == null);
     try std.testing.expect(std.mem.endsWith(u8, ts.bytes.items, "visible\x1b]0;unfinished\x07after"));
 }
@@ -1235,23 +1290,23 @@ test "stream completion across the mirror survives partial pressure consumption"
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, 4096);
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     buf.head = 4090;
     buf.tail = 4090;
-    append(&buf, "\x1b]0;");
-    buf.drain(ts.sink(), false);
+    buf.append("\x1b]0;");
+    buf.drain(ts.sink(), .frame);
     try std.testing.expect(buf.open != null);
-    append(&buf, "payload\x07");
+    buf.append("payload\x07");
     var input: [3600]u8 = undefined;
     for (0..600) |i| @memcpy(input[i * 6 ..][0..6], "line\r\n");
-    append(&buf, &input);
-    buf.drain(ts.sink(), true);
+    buf.append(&input);
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expect(buf.open == null);
     try std.testing.expect(buf.tail <= buf.head);
     try std.testing.expect(buf.head - buf.tail > 0 and buf.head - buf.tail <= 48);
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, ts.bytes.items, "\x1b]0;payload\x07"));
-    buf.drain(ts.sink(), false);
+    buf.drain(ts.sink(), .frame);
     try std.testing.expectEqual(buf.head, buf.tail);
 }
 
@@ -1259,17 +1314,17 @@ test "unprovable pressure has quarter-ring hysteresis rather than one-read resca
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, 4096);
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     var input: [3200]u8 = undefined;
     for (0..800) |i| @memcpy(input[i * 4 ..][0..4], "\x1b[mX");
-    append(&buf, &input);
-    buf.drain(ts.sink(), true);
+    buf.append(&input);
+    buf.drain(ts.sink(), .pressure);
     try std.testing.expect(buf.tail >= buf.capacity / 4);
     try std.testing.expect(buf.pending());
-    append(&buf, "Y");
+    buf.append("Y");
     try std.testing.expect(!buf.underPressure());
-    buf.drain(ts.sink(), false);
+    buf.drain(ts.sink(), .frame);
     try std.testing.expectEqualStrings(&input, ts.bytes.items[0..input.len]);
     try std.testing.expectEqual(@as(u8, 'Y'), ts.bytes.items[input.len]);
 }
@@ -1278,16 +1333,16 @@ test "dense obsolete lines keep lookahead across metadata windows before the pro
     const gpa = std.testing.allocator;
     var buf = try CircBuffer.create(gpa, 64 * 1024);
     defer buf.destroy();
-    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false }, .storage = buf.storage };
+    var ts = TestSink{ .gpa = gpa, .view_ = .{ .rows = 4, .alt = false } };
     defer ts.deinit();
     var input: [60000]u8 = undefined;
     for (0..30000) |i| @memcpy(input[i * 2 ..][0..2], "X\n");
-    append(&buf, &input);
-    buf.drain(ts.sink(), true);
-    for (ts.runs.items) |run| {
-        if (run.kind == .text) try std.testing.expect(run.flags.ghost);
+    buf.append(&input);
+    buf.drain(ts.sink(), .pressure);
+    for (ts.runs.items, ts.ghosts.items) |run, ghost| {
+        if (run.kind == .text) try std.testing.expect(ghost);
     }
     try std.testing.expect(buf.head - buf.tail > 0 and buf.head - buf.tail <= 16);
-    buf.drain(ts.sink(), false);
+    buf.drain(ts.sink(), .frame);
     try std.testing.expectEqual(buf.head, buf.tail);
 }

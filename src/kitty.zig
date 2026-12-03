@@ -2,19 +2,18 @@
 
 const std = @import("std");
 const Sixel = @import("sixel.zig");
+const CtlString = @import("ctlstring.zig");
 
-const c = struct {
-    extern fn zt_image_load_rgba(data: [*]const u8, len: c_int, w: *c_int, h: *c_int, out: *?[*]u8) callconv(.c) c_int;
-    extern fn zt_image_free(p: [*]u8) callconv(.c) void;
-    extern fn zt_image_info(data: [*]const u8, len: usize, closed: c_int, w: *c_int, h: *c_int) callconv(.c) c_int;
-};
+const ImageCodec = @import("image.zig");
+const Anchor = @import("grid.zig").Grid.Anchor;
 
-/// Largest image side and payload/pixel size of one image (kitty's limits).
+/// Largest raw (f=24/32) image side and payload/pixel size of one image
+/// (kitty's limits). Encoded images (PNG, JPEG, GIF) are limited by the
+/// decoder, `ImageCodec.max_dimension`.
 const max_dim: u32 = 10000;
-const max_bytes: usize = 320 * 1024 * 1024;
+pub const max_bytes: usize = 320 * 1024 * 1024;
 const max_images: usize = 64;
 pub const max_placements: usize = 64;
-const max_header: usize = 256;
 
 /// Kitty Unicode placeholder: a cell that shows one cell of a virtual
 /// placement (`U=1`). Its foreground color names the image (low 24 bits,
@@ -65,13 +64,12 @@ pub fn diacriticValue(cp: u32) ?u32 {
 }
 
 /// A buffer holding the APC string being fed that the owner can give away
-/// (see `Store.feedDonor`): `take` returns the whole allocation (made with
-/// the allocator passed) that holds the string at `off..off + len`, or null.
+/// (see `Store.FeedOptions.donor`): `take` returns the whole allocation,
+/// made with the allocator passed, that holds the string at `off`; or null.
 pub const Donor = struct {
     ctx: *anyopaque,
     off: usize,
-    len: usize,
-    take: *const fn (ctx: *anyopaque, off: usize, len: usize, allocator: std.mem.Allocator) ?[]u8,
+    take: *const fn (ctx: *anyopaque, allocator: std.mem.Allocator) ?[]u8,
 };
 
 pub const Command = struct {
@@ -100,11 +98,7 @@ pub const Command = struct {
     payload: []const u8 = &.{},
 };
 
-pub const Bitmap = struct {
-    width: u32,
-    height: u32,
-    rgba: []u8,
-};
+const Bitmap = ImageCodec.Bitmap;
 
 pub const Image = struct {
     id: u32,
@@ -143,8 +137,8 @@ pub const Pending = struct {
     compression: u8 = 0,
     /// Inflated size (`S=`) of a still-compressed encoded image.
     data_size: u32 = 0,
-    /// Set for a sixel body (decoded with the default palette).
-    sixel: ?SixelParams = null,
+    /// Set for a sixel body (decoded with a private default palette).
+    sixel: ?Sixel.Params = null,
 
     pub fn free(self: Pending, allocator: std.mem.Allocator) void {
         allocator.free(if (self.owned.len != 0) self.owned else self.data);
@@ -155,19 +149,9 @@ pub const Pending = struct {
 /// it. Pure apart from the allocator, so it can run on a worker thread.
 fn decodePending(allocator: std.mem.Allocator, pend: Pending, width: u32, height: u32) error{InvalidImage}!Bitmap {
     defer pend.free(allocator);
-    if (pend.sixel) |sp| {
-        var pal = Sixel.defaultPalette();
-        const b = Sixel.decode(allocator, pend.data, .{
-            .transparent = sp.transparent,
-            .max_w = sp.max_w,
-            .max_h = sp.max_h,
-            .palette = &pal,
-            .registers = sp.registers,
-        }) catch return error.InvalidImage;
-        return .{ .width = b.width, .height = b.height, .rgba = b.rgba };
-    }
+    if (pend.sixel) |params| return Sixel.decode(allocator, pend.data, params) catch error.InvalidImage;
     const raw = if (pend.b64)
-        try decodeB64(allocator, pend.data)
+        CtlString.decodeBase64(allocator, pend.data) orelse return error.InvalidImage
     else
         allocator.dupe(u8, pend.data) catch return error.InvalidImage;
     return decodeLoaded(allocator, raw, .{ .format = pend.format, .width = width, .height = height, .compression = pend.compression, .data_size = pend.data_size });
@@ -204,12 +188,24 @@ const DecodeJob = struct {
     }
 };
 
-pub const SixelParams = struct {
-    transparent: bool,
-    max_w: u32,
-    max_h: u32,
-    registers: u16,
-};
+/// A sixel image (owned). With the shared palette (`params.palette` set)
+/// it is decoded now, since decoding updates that palette in order; with a
+/// private palette only its size is needed now and the pixels wait until it
+/// is drawn.
+pub fn sixelImage(allocator: std.mem.Allocator, body: []const u8, params: Sixel.Params) ?Image {
+    if (params.palette == null) {
+        const size = Sixel.measure(body, params);
+        const data = allocator.dupe(u8, body) catch return null;
+        return .{ .id = 0, .width = size.width, .height = size.height, .rgba = &.{}, .pending = .{ .data = data, .sixel = params } };
+    }
+    const b = Sixel.decode(allocator, body, params) catch return null;
+    return .{ .id = 0, .width = b.width, .height = b.height, .rgba = b.rgba };
+}
+
+/// Cells (at least one) that `pixels` cover at `cell` pixels each.
+fn cellsFor(pixels: u64, cell: u32) u32 {
+    return @intCast(@min(std.math.maxInt(u32), @max(1, (pixels -| 1) / @max(cell, 1) + 1)));
+}
 
 pub const Placement = struct {
     image_id: u32,
@@ -228,11 +224,39 @@ pub const Placement = struct {
     span_rows: u32 = 1,
     span_cols: u32 = 1,
 
-    pub fn pixelSize(self: Placement, img: Image, cell_w: u32, cell_h: u32) struct { width: u64, height: u64 } {
+    /// Where `cmd` puts its image with the cursor at `cursor`.
+    fn of(cmd: Command, cursor: Cursor, which: u1) Placement {
+        return .{
+            .image_id = cmd.id,
+            .place_id = cmd.place_id,
+            .col = cursor.col,
+            .row = cursor.base + cursor.row,
+            .columns = cmd.columns,
+            .rows = cmd.rows,
+            .src_x = cmd.src_x,
+            .src_y = cmd.src_y,
+            .src_w = cmd.src_w,
+            .src_h = cmd.src_h,
+            .screen = which,
+        };
+    }
+
+    /// The part of the image it shows (src_*), clamped to the image.
+    pub fn crop(self: Placement, img: Image) struct { x: u32, y: u32, w: u32, h: u32 } {
         const x = @min(self.src_x, img.width);
         const y = @min(self.src_y, img.height);
-        const w = if (self.src_w == 0) img.width - x else @min(self.src_w, img.width - x);
-        const h = if (self.src_h == 0) img.height - y else @min(self.src_h, img.height - y);
+        return .{
+            .x = x,
+            .y = y,
+            .w = if (self.src_w == 0) img.width - x else @min(self.src_w, img.width - x),
+            .h = if (self.src_h == 0) img.height - y else @min(self.src_h, img.height - y),
+        };
+    }
+
+    pub fn pixelSize(self: Placement, img: Image, cell_w: u32, cell_h: u32) struct { width: u64, height: u64 } {
+        const src = self.crop(img);
+        const w = src.w;
+        const h = src.h;
         if (w == 0 or h == 0) return .{ .width = 0, .height = 0 };
         var width: u64 = if (self.columns != 0) @as(u64, self.columns) * cell_w else w;
         var height: u64 = if (self.rows != 0) @as(u64, self.rows) * cell_h else h;
@@ -243,9 +267,21 @@ pub const Placement = struct {
         return .{ .width = width, .height = height };
     }
 
+    /// Cover as many cells as the image's pixels take at this cell size.
+    fn setSpan(self: *Placement, img: Image, cell_w: u32, cell_h: u32) void {
+        const size = self.pixelSize(img, @max(cell_w, 1), @max(cell_h, 1));
+        self.span_rows = cellsFor(size.height, cell_h);
+        self.span_cols = cellsFor(size.width, cell_w);
+    }
+
     /// One past the last absolute line the placement covers.
-    fn end(self: Placement) i64 {
+    pub fn end(self: Placement) i64 {
         return self.row + @max(self.rows, self.span_rows);
+    }
+
+    /// Whether it shows on the `rows` lines from absolute line `base`.
+    pub fn visible(self: Placement, base: i64, rows: u16) bool {
+        return self.row < base + rows and self.end() > base;
     }
 };
 
@@ -257,21 +293,14 @@ pub const Virtual = struct {
     columns: u32,
     rows: u32,
 
-    /// The placement's size in cells (natural size where unset).
+    /// The placement's size in cells (natural size where unset), by the
+    /// rule a placement on the grid follows.
     pub fn cells(self: Virtual, img: Image, cell_w: u32, cell_h: u32) struct { cols: u32, rows: u32 } {
         const cw = @max(cell_w, 1);
         const ch = @max(cell_h, 1);
-        var nc = self.columns;
-        var nr = self.rows;
-        if (nc == 0 and nr == 0) {
-            nc = (img.width + cw - 1) / cw;
-            nr = (img.height + ch - 1) / ch;
-        } else if (nc == 0 and img.height != 0) {
-            nc = @intCast(@min(max_dim, (@as(u64, nr) * ch * img.width / img.height + cw - 1) / cw));
-        } else if (nr == 0 and img.width != 0) {
-            nr = @intCast(@min(max_dim, (@as(u64, nc) * cw * img.height / img.width + ch - 1) / ch));
-        }
-        return .{ .cols = @max(nc, 1), .rows = @max(nr, 1) };
+        const p: Placement = .{ .image_id = self.image_id, .place_id = self.place_id, .col = 0, .row = 0, .columns = self.columns, .rows = self.rows, .screen = 0 };
+        const size = p.pixelSize(img, cw, ch);
+        return .{ .cols = cellsFor(size.width, cw), .rows = cellsFor(size.height, ch) };
     }
 };
 
@@ -280,9 +309,10 @@ pub const Cursor = struct {
     col: u16 = 0,
     /// Absolute line of screen row 0 (`Grid.base`).
     base: i64 = 0,
-    cell_w: u16 = 1,
-    cell_h: u16 = 1,
 };
+
+/// A placement's size in cells.
+pub const Span = struct { cols: u32, rows: u32 };
 
 pub fn isPrefix(s: []const u8) bool {
     return s.len >= 3 and s[0] == 0x1b and s[1] == '_' and s[2] == 'G';
@@ -342,8 +372,6 @@ pub fn parse(bytes: []const u8) ?Command {
     return cmd;
 }
 
-const Stream = enum { idle, header, payload };
-
 pub const Store = struct {
     allocator: std.mem.Allocator,
     images: std.ArrayList(Image) = .empty,
@@ -351,12 +379,10 @@ pub const Store = struct {
     /// `U=1` placements (at most `max_placements`).
     virtuals: std.ArrayList(Virtual) = .empty,
     chunks: std.ArrayList(u8) = .empty,
-    header: std.ArrayList(u8) = .empty,
     assembling: bool = false,
     discarding: bool = false,
     pending: Command = .{},
     next_id: u32 = 1,
-    stream: Stream = .idle,
     /// Largest transfer (base64 or path) accepted.
     max_transfer: usize = max_bytes,
     /// Logical image-cache budget, excluding decode scratch/allocation slack.
@@ -390,16 +416,11 @@ pub const Store = struct {
         }
         self.jobs.deinit(self.allocator);
         self.clear();
-        self.header.deinit(self.allocator);
         self.chunks.deinit(self.allocator);
         self.placements.deinit(self.allocator);
         self.virtuals.deinit(self.allocator);
         self.images.deinit(self.allocator);
         self.* = undefined;
-    }
-
-    pub fn streaming(self: *const Store) bool {
-        return self.stream != .idle;
     }
 
     pub fn clear(self: *Store) void {
@@ -409,11 +430,9 @@ pub const Store = struct {
         self.virtuals.clearRetainingCapacity();
         self.min_end = @splat(std.math.maxInt(i64));
         self.chunks.clearRetainingCapacity();
-        self.header.clearRetainingCapacity();
         self.assembling = false;
         self.discarding = false;
         self.pending = .{};
-        self.stream = .idle;
         self.chunks.clearAndFree(self.allocator);
     }
 
@@ -465,20 +484,22 @@ pub const Store = struct {
         return null;
     }
 
-    fn placeVirtual(self: *Store, cmd: Command) void {
+    /// False when the placement could not be stored (out of memory).
+    fn placeVirtual(self: *Store, cmd: Command) bool {
         const v = Virtual{ .image_id = cmd.id, .place_id = cmd.place_id, .columns = cmd.columns, .rows = cmd.rows };
         for (self.virtuals.items) |*old| {
             if (old.image_id == cmd.id and old.place_id == cmd.place_id) {
                 old.* = v;
                 self.dirty = true;
-                return;
+                return true;
             }
         }
         if (self.virtuals.items.len >= max_placements) _ = self.virtuals.orderedRemove(0);
-        self.virtuals.append(self.allocator, v) catch return;
+        self.virtuals.append(self.allocator, v) catch return false;
         if (self.findMut(cmd.id)) |img| img.placed = true;
         self.gcUnplaced();
         self.dirty = true;
+        return true;
     }
 
     /// History scrolled: drops placements whose last line is older than
@@ -526,23 +547,53 @@ pub const Store = struct {
 
     /// Reflow changes anchor line numbers; font/DPI changes can change the
     /// cell coverage of natural-size placements. Neither discards pixels.
-    pub fn placementsChanged(self: *Store, cell_w: u32, cell_h: u32) void {
-        self.cell_w = @max(cell_w, 1);
-        self.cell_h = @max(cell_h, 1);
+    pub fn placementsChanged(self: *Store) void {
         self.min_end = @splat(std.math.maxInt(i64));
         for (self.placements.items) |*p| {
             const img = self.find(p.image_id) orelse continue;
-            const size = p.pixelSize(img.*, self.cell_w, self.cell_h);
-            p.span_rows = @intCast(@min(std.math.maxInt(u32), @max(1, (size.height -| 1) / self.cell_h + 1)));
-            p.span_cols = @intCast(@min(std.math.maxInt(u32), @max(1, (size.width -| 1) / self.cell_w + 1)));
+            p.setSpan(img.*, self.cell_w, self.cell_h);
             self.min_end[p.screen] = @min(self.min_end[p.screen], p.end());
         }
         self.dirty = true;
     }
 
+    /// Where screen `which`'s placements sit, for a reflow to move; at most
+    /// `max_placements`. `moveTo` takes them back in the same order.
+    pub fn anchors(self: *const Store, which: u1, out: *[max_placements]Anchor) []Anchor {
+        var n: usize = 0;
+        for (self.placements.items) |p| {
+            if (p.screen != which) continue;
+            out[n] = .{ .row = p.row, .col = p.col };
+            n += 1;
+        }
+        return out[0..n];
+    }
+
+    pub fn moveTo(self: *Store, which: u1, moved: []const Anchor) void {
+        var i: usize = 0;
+        for (self.placements.items) |*p| {
+            if (p.screen != which) continue;
+            p.row = moved[i].row;
+            p.col = moved[i].col;
+            i += 1;
+        }
+        self.placementsChanged();
+    }
+
+    pub fn hasPlacements(self: *const Store) bool {
+        return self.placements.items.len != 0;
+    }
+
     pub fn setCellSize(self: *Store, cell_w: u32, cell_h: u32) void {
         if (self.cell_w == @max(cell_w, 1) and self.cell_h == @max(cell_h, 1)) return;
-        self.placementsChanged(cell_w, cell_h);
+        self.cell_w = @max(cell_w, 1);
+        self.cell_h = @max(cell_h, 1);
+        self.placementsChanged();
+    }
+
+    /// The cells `width` x `height` pixels cover at the current cell size.
+    pub fn spanOf(self: *const Store, width: u64, height: u64) Span {
+        return .{ .cols = cellsFor(width, self.cell_w), .rows = cellsFor(height, self.cell_h) };
     }
 
     pub fn find(self: *const Store, id: u32) ?*const Image {
@@ -552,26 +603,33 @@ pub const Store = struct {
         return null;
     }
 
-    /// Returns an updated cursor when the command moves it.
-    /// Reply for icat/query is in `reply`/`reply_len` (APC `i=…[,p=…];OK`).
-    pub fn feed(self: *Store, bytes: []const u8, cursor: Cursor, cols: u16, rows: u16, which: u1) ?Cursor {
-        return self.feedPlace(bytes, cursor, cols, rows, which, true);
-    }
+    pub const FeedOptions = struct {
+        /// `bytes` are the run `donor.off..+len` of a buffer the donor can
+        /// hand over: a complete direct transmission then keeps that buffer
+        /// (its base64 stays where read(2) wrote it) instead of copying the
+        /// payload into `chunks`. `bytes` must not be used after.
+        donor: ?Donor = null,
+    };
 
-    /// `place == false` turns a=T into a=t: the transfer is kept for later
-    /// a=p, but its own placement already scrolled away.
-    pub fn feedPlace(self: *Store, bytes: []const u8, cursor: Cursor, cols: u16, rows: u16, which: u1, placing: bool) ?Cursor {
-        return self.feedDonor(bytes, cursor, cols, rows, which, placing, null);
-    }
+    pub const Fed = struct {
+        /// Where the command moved the cursor.
+        cursor: ?Cursor = null,
+        /// The reply owed (APC `i=…[,p=…];OK`); valid until the next feed.
+        reply: []const u8 = "",
+        /// Images or placements changed, so the screen needs drawing.
+        changed: bool = false,
+    };
 
-    /// `feedPlace` for `bytes` that are the run `donor.off..+len` of a buffer
-    /// the donor can hand over: a complete direct transmission then keeps
-    /// that buffer (its base64 stays where read(2) wrote it) instead of
-    /// copying the payload into `chunks`. `bytes` must not be used after.
-    pub fn feedDonor(self: *Store, bytes: []const u8, cursor: Cursor, cols: u16, rows: u16, which: u1, placing: bool, donor: ?Donor) ?Cursor {
+    /// Apply one APC G command.
+    pub fn feed(self: *Store, bytes: []const u8, cursor: Cursor, cols: u16, rows: u16, which: u1, options: FeedOptions) Fed {
         self.reply_len = 0;
-        var cmd = parse(bytes) orelse return null;
-        if (!placing and cmd.action == 'T') cmd.action = 't';
+        self.dirty = false;
+        const moved = self.apply(bytes, cursor, cols, rows, which, options.donor);
+        return .{ .cursor = moved, .reply = self.reply[0..self.reply_len], .changed = self.dirty };
+    }
+
+    fn apply(self: *Store, bytes: []const u8, cursor: Cursor, cols: u16, rows: u16, which: u1, donor: ?Donor) ?Cursor {
+        const cmd = parse(bytes) orelse return null;
         if (cmd.action == 'q') {
             self.query(cmd);
             return null;
@@ -587,11 +645,13 @@ pub const Store = struct {
                 return null;
             }
             if (cmd.virtual) {
-                self.placeVirtual(cmd);
-                self.ok(cmd);
+                if (self.placeVirtual(cmd)) self.ok(cmd) else self.fail(cmd, "ENOMEM:out of memory");
                 return null;
             }
-            self.place(cmd, cursor, which);
+            if (!self.place(cmd, cursor, which)) {
+                self.fail(cmd, "ENOMEM:out of memory");
+                return null;
+            }
             self.ok(cmd);
             self.dirty = true;
             return self.movedCursor(cmd, cursor, cols, rows);
@@ -623,7 +683,7 @@ pub const Store = struct {
         if (donor) |d| if (!self.assembling and !cmd.more and cmd.transmission == 'd' and cmd.payload.len != 0) {
             const at = @intFromPtr(cmd.payload.ptr) -% @intFromPtr(bytes.ptr);
             if (at <= bytes.len and cmd.payload.len <= bytes.len - at) {
-                if (d.take(d.ctx, d.off, d.len, self.allocator)) |buf| {
+                if (d.take(d.ctx, self.allocator)) |buf| {
                     var done = cmd;
                     done.payload = buf[d.off + at ..][0..cmd.payload.len];
                     return self.finish(done, buf, cursor, cols, rows, which);
@@ -708,13 +768,13 @@ pub const Store = struct {
         var placed = cmd;
         placed.id = id;
         self.dirty = true;
-        self.ok(placed);
-        if (cmd.action == 'T' and cmd.virtual) {
-            self.placeVirtual(placed);
-        } else if (cmd.action == 'T') {
-            self.place(placed, cursor, which);
-            return self.movedCursor(placed, cursor, cols, rows);
+        const shown = if (cmd.action != 'T') true else if (cmd.virtual) self.placeVirtual(placed) else self.place(placed, cursor, which);
+        if (!shown) {
+            self.fail(placed, "ENOMEM:out of memory");
+            return null;
         }
+        self.ok(placed);
+        if (cmd.action == 'T' and !cmd.virtual) return self.movedCursor(placed, cursor, cols, rows);
         return null;
     }
 
@@ -758,7 +818,7 @@ pub const Store = struct {
                     pend.data_size = cmd.data_size;
                 } else {
                     // Another format inside zlib: inflate it whole.
-                    const compressed = if (b64) try decodeB64(allocator, data) else allocator.dupe(u8, data) catch return error.InvalidImage;
+                    const compressed = if (b64) CtlString.decodeBase64(allocator, data) orelse return error.InvalidImage else allocator.dupe(u8, data) catch return error.InvalidImage;
                     const raw = try inflatePayload(allocator, compressed, cmd);
                     pend.free(allocator);
                     pend = .{ .data = raw, .format = cmd.format };
@@ -774,8 +834,7 @@ pub const Store = struct {
 
     /// Decode the images of placements visible on `which`'s view: rows
     /// `0..rows` counted from absolute line `base`.
-    pub fn decodeVisible(self: *Store, which: u1, base: i64, rows: u16, cell_h: u32) void {
-        self.setCellSize(self.cell_w, cell_h);
+    pub fn decodeVisible(self: *Store, which: u1, base: i64, rows: u16) void {
         var ids: [2 * max_placements]u32 = undefined;
         var n: usize = 0;
         // Placeholder cells may show a virtual placement anywhere.
@@ -789,10 +848,7 @@ pub const Store = struct {
         for (self.placements.items) |p| {
             if (p.screen != which) continue;
             const img = self.find(p.image_id) orelse continue;
-            if (img.pending == null) continue;
-            const span: i64 = @max(p.rows, p.span_rows);
-            const row = p.row - base;
-            if (row >= rows or row + @max(span, 1) <= 0) continue;
+            if (img.pending == null or !p.visible(base, rows)) continue;
             if (std.mem.indexOfScalar(u32, ids[0..n], p.image_id) != null) continue;
             ids[n] = p.image_id;
             n += 1;
@@ -819,7 +875,7 @@ pub const Store = struct {
             img.pending = null;
             installed = self.install(id, img.serial, decodePending(self.allocator, pend, img.width, img.height)) or installed;
         }
-        if (installed) self.placementsChanged(self.cell_w, cell_h);
+        if (installed) self.placementsChanged();
     }
 
     /// Installs finished background decodes. True when any job finished:
@@ -841,7 +897,7 @@ pub const Store = struct {
             installed = self.install(job.id, job.serial, job.result) or installed;
             self.allocator.destroy(job);
         }
-        if (installed) self.placementsChanged(self.cell_w, self.cell_h);
+        if (installed) self.placementsChanged();
         return collected;
     }
 
@@ -952,32 +1008,18 @@ pub const Store = struct {
         self.images.appendAssumeCapacity(cached);
     }
 
-    fn place(self: *Store, cmd: Command, cursor: Cursor, which: u1) void {
-        const img = self.findMut(cmd.id) orelse return;
-        self.setCellSize(cursor.cell_w, cursor.cell_h);
-        var p = Placement{
-            .image_id = cmd.id,
-            .place_id = cmd.place_id,
-            .col = cursor.col,
-            .row = cursor.base + cursor.row,
-            .columns = cmd.columns,
-            .rows = cmd.rows,
-            .src_x = cmd.src_x,
-            .src_y = cmd.src_y,
-            .src_w = cmd.src_w,
-            .src_h = cmd.src_h,
-            .screen = which,
-        };
-        const size = p.pixelSize(img.*, @max(cursor.cell_w, 1), @max(cursor.cell_h, 1));
-        p.span_rows = @intCast(@min(std.math.maxInt(u32), @max(1, (size.height -| 1) / @max(cursor.cell_h, 1) + 1)));
-        p.span_cols = @intCast(@min(std.math.maxInt(u32), @max(1, (size.width -| 1) / @max(cursor.cell_w, 1) + 1)));
+    /// False when the placement could not be stored (out of memory).
+    fn place(self: *Store, cmd: Command, cursor: Cursor, which: u1) bool {
+        const img = self.findMut(cmd.id) orelse return false;
+        var p = Placement.of(cmd, cursor, which);
+        p.setSpan(img.*, self.cell_w, self.cell_h);
         if (cmd.place_id != 0) {
             for (self.placements.items) |*old| {
                 if (old.image_id == cmd.id and old.place_id == cmd.place_id) {
                     old.* = p;
                     img.placed = true;
                     self.min_end[which] = @min(self.min_end[which], p.end());
-                    return;
+                    return true;
                 }
             }
         }
@@ -985,23 +1027,21 @@ pub const Store = struct {
             _ = self.placements.orderedRemove(0);
             self.gcUnplaced();
         }
-        self.placements.append(self.allocator, p) catch return;
+        self.placements.append(self.allocator, p) catch return false;
         // Eviction can compact the image array, so reacquire instead of
         // retaining img across gcUnplaced. New anonymous data is protected
         // as never-placed until its first placement actually exists.
         if (self.findMut(cmd.id)) |placed| placed.placed = true;
         self.min_end[which] = @min(self.min_end[which], p.end());
+        return true;
     }
 
     fn delete(self: *Store, cmd: Command, cursor: Cursor, which: u1, cols: u16, rows: u16) void {
-        self.setCellSize(cursor.cell_w, cursor.cell_h);
         // Any graphics deletion cancels a pending multipart upload.
         self.assembling = false;
         self.discarding = false;
         self.pending = .{};
-        self.stream = .idle;
         self.chunks.clearAndFree(self.allocator);
-        self.header.clearRetainingCapacity();
         const placements_before = self.placements.items.len;
         const virtuals_before = self.virtuals.items.len;
         const images_before = self.images.items.len;
@@ -1015,7 +1055,7 @@ pub const Store = struct {
         const free_data = cmd.delete >= 'A' and cmd.delete <= 'Z';
         const kind: u8 = if (free_data) cmd.delete + ('a' - 'A') else cmd.delete;
         switch (kind) {
-            'a' => self.dropVisible(which, cursor.base, rows, cursor.cell_h),
+            'a' => self.dropVisible(which, cursor.base, rows),
             'i' => self.removePlacement(cmd.id, cmd.place_id),
             'p' => {
                 if (cmd.src_x == 0 or cmd.src_y == 0 or cmd.src_x > cols or cmd.src_y > rows) return;
@@ -1034,21 +1074,18 @@ pub const Store = struct {
         self.gcUnplaced();
         if (self.placements.items.len == placements_before and self.virtuals.items.len == virtuals_before and
             self.images.items.len == images_before) return;
-        self.placementsChanged(cursor.cell_w, cursor.cell_h);
+        self.placementsChanged();
     }
 
     /// The screen was cleared: drop placements that cover any of its rows
     /// (absolute lines `base..base + rows`).
-    pub fn dropVisible(self: *Store, which: u1, base: i64, rows: u16, cell_h: u32) void {
-        self.setCellSize(self.cell_w, cell_h);
+    pub fn dropVisible(self: *Store, which: u1, base: i64, rows: u16) void {
         var i: usize = self.placements.items.len;
         var any = false;
         while (i > 0) {
             i -= 1;
             const p = self.placements.items[i];
-            if (p.screen != which) continue;
-            const span: i64 = @max(p.rows, p.span_rows);
-            if (p.row >= base + rows or p.row + @max(span, 1) <= base) continue;
+            if (p.screen != which or !p.visible(base, rows)) continue;
             _ = self.placements.orderedRemove(i);
             any = true;
         }
@@ -1118,19 +1155,6 @@ pub const Store = struct {
         }
     }
 
-    pub fn placeBitmap(
-        self: *Store,
-        rgba: []u8,
-        width: u32,
-        height: u32,
-        cursor: Cursor,
-        which: u1,
-        columns: u32,
-        rows: u32,
-    ) void {
-        self.placeImage(.{ .id = 0, .width = width, .height = height, .rgba = rgba }, cursor, which, columns, rows);
-    }
-
     fn takeId(self: *Store) u32 {
         // Named and anonymous images share the protocol's nonzero id space.
         // At most max_images ids are occupied, so a free one is always nearby.
@@ -1142,38 +1166,30 @@ pub const Store = struct {
         }
     }
 
-    /// Store `img` (owned) under a fresh id and place it at `cursor`.
-    pub fn placeImage(self: *Store, img: Image, cursor: Cursor, which: u1, columns: u32, rows: u32) void {
+    /// Store `img` (owned) under a fresh id and place it at `cursor`, at its
+    /// natural size.
+    /// False when it could not be stored (out of memory).
+    pub fn placeImage(self: *Store, img: Image, cursor: Cursor, which: u1) bool {
         const id = self.takeId();
         var stored = img;
         stored.id = id;
         stored.assigned = true;
         self.upsertImage(stored) catch {
             self.release(stored);
-            return;
+            return false;
         };
-        self.place(.{
-            .id = id,
-            .columns = columns,
-            .rows = rows,
-            .cursor_move = false,
-        }, cursor, which);
         self.dirty = true;
-    }
-
-    /// History clear must not remove the visible tail of a tall placement.
-    pub fn dropHistory(self: *Store, which: u1, base: i64) void {
-        self.expire(which, base);
+        return self.place(.{ .id = id, .cursor_move = false }, cursor, which);
     }
 
     fn movedCursor(self: *const Store, cmd: Command, cursor: Cursor, cols: u16, rows: u16) ?Cursor {
         if (!cmd.cursor_move or cols == 0 or rows == 0) return null;
         const img = self.find(cmd.id) orelse return null;
-        const p = Placement{ .image_id = cmd.id, .place_id = cmd.place_id, .col = cursor.col, .row = cursor.base + cursor.row, .columns = cmd.columns, .rows = cmd.rows, .src_x = cmd.src_x, .src_y = cmd.src_y, .src_w = cmd.src_w, .src_h = cmd.src_h, .screen = 0 };
-        const size = p.pixelSize(img.*, @max(cursor.cell_w, 1), @max(cursor.cell_h, 1));
+        const size = Placement.of(cmd, cursor, 0).pixelSize(img.*, self.cell_w, self.cell_h);
         if (size.width == 0 or size.height == 0) return null;
-        const dc: u16 = @intCast(@min(std.math.maxInt(u16), (size.width - 1) / @max(cursor.cell_w, 1) + 1));
-        const dr: u16 = @intCast(@min(std.math.maxInt(u16), (size.height - 1) / @max(cursor.cell_h, 1) + 1));
+        const span = self.spanOf(size.width, size.height);
+        const dc: u16 = @intCast(@min(std.math.maxInt(u16), span.cols));
+        const dr: u16 = @intCast(@min(std.math.maxInt(u16), span.rows));
         var next = cursor;
         next.row = @min(rows - 1, cursor.row +| dr);
         next.col = @min(cols - 1, cursor.col +| dc);
@@ -1228,7 +1244,7 @@ fn probeB64Prefix(allocator: std.mem.Allocator, data: []const u8, w: *u32, h: *u
     while (true) {
         // Whitespace shifts quanta; just decode everything then.
         const whole = data.len <= limit or std.mem.indexOfAny(u8, data[0..limit], " \n\r\t") != null;
-        const bytes = decodeB64(allocator, if (whole) data else data[0..limit]) catch return false;
+        const bytes = CtlString.decodeBase64(allocator, if (whole) data else data[0..limit]) orelse return false;
         defer allocator.free(bytes);
         const r = probe(bytes, whole, w, h);
         if (r != -1 or whole) return r == 1;
@@ -1236,22 +1252,12 @@ fn probeB64Prefix(allocator: std.mem.Allocator, data: []const u8, w: *u32, h: *u
     }
 }
 
-fn infoProbe(bytes: []const u8, whole: bool, w: *u32, h: *u32) i32 {
-    var cw: c_int = 0;
-    var ch: c_int = 0;
-    const r = c.zt_image_info(bytes.ptr, bytes.len, @intFromBool(whole), &cw, &ch);
-    if (r == 1) {
-        w.* = @intCast(cw);
-        h.* = @intCast(ch);
-    }
-    return r;
-}
 
 /// Width and height of an encoded image (PNG incl. Apple CgBI, JPEG, GIF)
 /// from its header alone.
 fn encodedSize(allocator: std.mem.Allocator, data: []const u8, b64: bool, w: *u32, h: *u32) bool {
-    if (!b64) return infoProbe(data, true, w, h) == 1;
-    return probeB64Prefix(allocator, data, w, h, infoProbe);
+    if (!b64) return ImageCodec.info(data, true, w, h) == 1;
+    return probeB64Prefix(allocator, data, w, h, ImageCodec.info);
 }
 
 fn inflatedPngProbe(bytes: []const u8, whole: bool, w: *u32, h: *u32) i32 {
@@ -1282,7 +1288,7 @@ fn pngSize(data: []const u8, b64: bool, w: *u32, h: *u32) bool {
     if (bytes.len < 24 or !std.mem.eql(u8, bytes[0..8], "\x89PNG\r\n\x1a\n") or !std.mem.eql(u8, bytes[12..16], "IHDR")) return false;
     const pw = std.mem.readInt(u32, bytes[16..20], .big);
     const ph = std.mem.readInt(u32, bytes[20..24], .big);
-    if (pw == 0 or ph == 0 or pw > max_dim or ph > max_dim) return false;
+    if (pw == 0 or ph == 0 or pw > ImageCodec.max_dimension or ph > ImageCodec.max_dimension) return false;
     w.* = pw;
     h.* = ph;
     return true;
@@ -1293,7 +1299,7 @@ fn decodeLoaded(allocator: std.mem.Allocator, payload: []u8, cmd: Command) error
     const raw = try inflatePayload(allocator, payload, cmd);
     errdefer allocator.free(raw);
     if (raw.len == 0 or raw.len > max_bytes) return error.InvalidImage;
-    if (isEncodedImage(raw) or cmd.format == 100) {
+    if (ImageCodec.isEncoded(raw) or cmd.format == 100) {
         const bmp = decodeEncoded(allocator, raw) catch return error.InvalidImage;
         allocator.free(raw);
         return bmp;
@@ -1323,34 +1329,6 @@ fn decodeLoaded(allocator: std.mem.Allocator, payload: []u8, cmd: Command) error
     }
 }
 
-fn decodeB64(allocator: std.mem.Allocator, src: []const u8) error{InvalidImage}![]u8 {
-    const dec = std.base64.standard.Decoder;
-    if (src.len != 0 and src.len % 4 == 0 and std.mem.indexOfAny(u8, src, " \n\r\t") == null) {
-        const n = dec.calcSizeForSlice(src) catch return error.InvalidImage;
-        const out = allocator.alloc(u8, n) catch return error.InvalidImage;
-        errdefer allocator.free(out);
-        dec.decode(out, src) catch return error.InvalidImage;
-        return out;
-    }
-    var clean: std.ArrayList(u8) = .empty;
-    defer clean.deinit(allocator);
-    clean.ensureTotalCapacity(allocator, src.len + 3) catch return error.InvalidImage;
-    for (src) |ch| {
-        switch (ch) {
-            ' ', '\n', '\r', '\t' => {},
-            else => clean.appendAssumeCapacity(ch),
-        }
-    }
-    if (clean.items.len == 0) return error.InvalidImage;
-    const rem = clean.items.len % 4;
-    if (rem != 0) clean.appendNTimesAssumeCapacity('=', 4 - rem);
-    const n = dec.calcSizeForSlice(clean.items) catch return error.InvalidImage;
-    const out = allocator.alloc(u8, n) catch return error.InvalidImage;
-    errdefer allocator.free(out);
-    dec.decode(out, clean.items) catch return error.InvalidImage;
-    return out;
-}
-
 // Temporary files are unlinked only in trusted, directly named temporary
 // directories and only when their basename contains the protocol marker.
 // Restricting this to a single path component also rules out traversal and
@@ -1375,7 +1353,7 @@ fn tempName(path: []const u8) ?TempName {
     for ([_][]const u8{ "/tmp", "/var/tmp", "/dev/shm" }) |dir| {
         if (tempInDir(path, dir)) |result| return result;
     }
-    if (std.c.getenv("TMPDIR")) |dir| return tempInDir(path, std.mem.span(dir));
+    if (@import("env.zig").get("TMPDIR")) |dir| return tempInDir(path, dir);
     return null;
 }
 
@@ -1422,10 +1400,10 @@ fn openRegular(path: []const u8, nofollow: bool) ?i32 {
 
 fn loadPayload(allocator: std.mem.Allocator, cmd: Command) error{InvalidImage}![]u8 {
     switch (cmd.transmission) {
-        'd' => return decodeB64(allocator, cmd.payload),
+        'd' => return CtlString.decodeBase64(allocator, cmd.payload) orelse error.InvalidImage,
         'f', 't' => {
             if (@import("builtin").os.tag != .linux) return error.InvalidImage;
-            const path_raw = decodeB64(allocator, cmd.payload) catch return error.InvalidImage;
+            const path_raw = CtlString.decodeBase64(allocator, cmd.payload) orelse return error.InvalidImage;
             defer allocator.free(path_raw);
             const path = std.mem.trim(u8, path_raw, " \t\r\n");
             if (cmd.transmission == 't') {
@@ -1464,7 +1442,7 @@ fn loadPayload(allocator: std.mem.Allocator, cmd: Command) error{InvalidImage}![
 
 fn payloadPathExists(allocator: std.mem.Allocator, payload: []const u8) bool {
     if (@import("builtin").os.tag != .linux) return false;
-    const path_raw = decodeB64(allocator, payload) catch return false;
+    const path_raw = CtlString.decodeBase64(allocator, payload) orelse return false;
     defer allocator.free(path_raw);
     const path = std.mem.trim(u8, path_raw, " \t\r\n");
     const fd = openRegular(path, false) orelse return false;
@@ -1500,37 +1478,11 @@ fn rgbToRgba(allocator: std.mem.Allocator, rgb: []const u8, w: u32, h: u32) erro
     return rgba;
 }
 
-fn isPng(data: []const u8) bool {
-    const mag = [_]u8{ 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a };
-    return data.len >= mag.len and std.mem.eql(u8, data[0..mag.len], &mag);
-}
-
-fn isJpeg(data: []const u8) bool {
-    return data.len >= 3 and data[0] == 0xff and data[1] == 0xd8 and data[2] == 0xff;
-}
-
-fn isGif(data: []const u8) bool {
-    return data.len >= 6 and (std.mem.eql(u8, data[0..6], "GIF87a") or std.mem.eql(u8, data[0..6], "GIF89a"));
-}
-
-fn isEncodedImage(data: []const u8) bool {
-    return isPng(data) or isJpeg(data) or isGif(data);
-}
-
 fn decodeEncoded(allocator: std.mem.Allocator, data: []const u8) error{InvalidImage}!Bitmap {
-    var w: c_int = 0;
-    var h: c_int = 0;
-    var ptr: ?[*]u8 = null;
-    if (c.zt_image_load_rgba(data.ptr, @intCast(data.len), &w, &h, &ptr) == 0) return error.InvalidImage;
-    const src = ptr orelse return error.InvalidImage;
-    defer c.zt_image_free(src);
-    if (w <= 0 or h <= 0) return error.InvalidImage;
-    const uw: u32 = @intCast(w);
-    const uh: u32 = @intCast(h);
-    if (uw > max_dim or uh > max_dim) return error.InvalidImage;
-    const n = @as(usize, uw) * @as(usize, uh) * 4;
-    const rgba = allocator.dupe(u8, src[0..n]) catch return error.InvalidImage;
-    return .{ .width = uw, .height = uh, .rgba = rgba };
+    const decoded = ImageCodec.decode(data) orelse return error.InvalidImage;
+    defer decoded.deinit();
+    const rgba = allocator.dupe(u8, decoded.rgba) catch return error.InvalidImage;
+    return .{ .width = decoded.width, .height = decoded.height, .rgba = rgba };
 }
 
 test "parse transmit" {
@@ -1576,7 +1528,7 @@ test "wuffs decodes png jpeg and gif to rgba" {
         .{ .b64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQA2/pLvAAAAAElFTkSuQmCC", .w = 1, .rgb = .{ 255, 0, 0 } },
     };
     for (cases) |case| {
-        const raw = try decodeB64(gpa, case.b64);
+        const raw = CtlString.decodeBase64(gpa, case.b64) orelse return error.TestUnexpectedResult;
         defer gpa.free(raw);
         const bmp = try decodeEncoded(gpa, raw);
         defer gpa.free(bmp.rgba);
@@ -1590,7 +1542,7 @@ test "wuffs decodes png jpeg and gif to rgba" {
     }
     try std.testing.expectError(error.InvalidImage, decodeEncoded(gpa, "not an image"));
     // 2x1 GIF whose 1x1 red frame leaves the green background showing.
-    const raw = try decodeB64(gpa, "R0lGODlhAgABAIABAP8AAAD/ACwAAAAAAQABAAACAkQBADs=");
+    const raw = CtlString.decodeBase64(gpa, "R0lGODlhAgABAIABAP8AAAD/ACwAAAAAAQABAAACAkQBADs=") orelse return error.TestUnexpectedResult;
     defer gpa.free(raw);
     const bmp = try decodeEncoded(gpa, raw);
     defer gpa.free(bmp.rgba);
@@ -1599,12 +1551,12 @@ test "wuffs decodes png jpeg and gif to rgba" {
 
 test "wuffs decodes apple cgbi pngs and jpegs missing their end marker" {
     const gpa = std.testing.allocator;
-    const cgbi = try decodeB64(gpa, cgbi_2x1_b64);
+    const cgbi = CtlString.decodeBase64(gpa, cgbi_2x1_b64) orelse return error.TestUnexpectedResult;
     defer gpa.free(cgbi);
     const a = try decodeEncoded(gpa, cgbi);
     defer gpa.free(a.rgba);
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255, 0, 255, 0, 128 }, a.rgba);
-    const jpeg = try decodeB64(gpa, jpeg_2x1_b64);
+    const jpeg = CtlString.decodeBase64(gpa, jpeg_2x1_b64) orelse return error.TestUnexpectedResult;
     defer gpa.free(jpeg);
     try std.testing.expect(std.mem.endsWith(u8, jpeg, "\xff\xd9"));
     const b = try decodeEncoded(gpa, jpeg[0 .. jpeg.len - 2]);
@@ -1616,7 +1568,7 @@ test "wuffs decodes apple cgbi pngs and jpegs missing their end marker" {
 test "encoded uploads read only their header; pixels wait for the first draw" {
     const gpa = std.testing.allocator;
     // A JPEG whose SOF sits past the first base64 probe (big COM segment).
-    const jpeg = try decodeB64(gpa, jpeg_2x1_b64);
+    const jpeg = CtlString.decodeBase64(gpa, jpeg_2x1_b64) orelse return error.TestUnexpectedResult;
     defer gpa.free(jpeg);
     const padded = try gpa.alloc(u8, jpeg.len + 4 + 12000);
     defer gpa.free(padded);
@@ -1641,7 +1593,7 @@ test "encoded uploads read only their header; pixels wait for the first draw" {
         big_seq,
         "\x1b_Ga=T,f=100,o=z,S=69,i=5,q=2;" ++ zlib_png_b64 ++ "\x1b\\",
     };
-    for (seqs, 0..) |seq, k| _ = store.feed(seq, .{ .row = @intCast(k) }, 8, 8, 0);
+    for (seqs, 0..) |seq, k| _ = store.feed(seq, .{ .row = @intCast(k) }, 8, 8, 0, .{});
     for (1..6) |id| {
         const img = store.find(@intCast(id)).?;
         // Dimensions known, nothing decoded or inflated yet.
@@ -1651,7 +1603,7 @@ test "encoded uploads read only their header; pixels wait for the first draw" {
     }
     try std.testing.expectEqual(@as(u8, 'z'), store.find(5).?.pending.?.compression);
     try std.testing.expectEqual(@as(u32, 2), store.find(4).?.width);
-    store.decodeVisible(0, 0, 8, 1);
+    store.decodeVisible(0, 0, 8);
     for (1..6) |id| {
         const img = store.find(@intCast(id)).?;
         try std.testing.expect(img.pending == null);
@@ -1695,7 +1647,7 @@ test "zlib dynamic blocks decode beyond the DEFLATE history window" {
 
 test "zlib compression rejects corrupt truncated oversized and unsupported data" {
     const gpa = std.testing.allocator;
-    const valid = try decodeB64(gpa, zlib_rgba_b64);
+    const valid = CtlString.decodeBase64(gpa, zlib_rgba_b64) orelse return error.TestUnexpectedResult;
     defer gpa.free(valid);
     const cmd: Command = .{ .compression = 'z', .width = 1, .height = 1 };
     for (0..valid.len) |len| {
@@ -1742,11 +1694,11 @@ test "async decode installs the same pixels as sync decode" {
     defer async_store.deinit();
     async_store.async_decode = true;
     for (seqs, 0..) |seq, row| {
-        _ = sync.feed(seq, .{ .row = @intCast(row) }, 8, 4, 0);
-        _ = async_store.feed(seq, .{ .row = @intCast(row) }, 8, 4, 0);
+        _ = sync.feed(seq, .{ .row = @intCast(row) }, 8, 4, 0, .{});
+        _ = async_store.feed(seq, .{ .row = @intCast(row) }, 8, 4, 0, .{});
     }
-    sync.decodeVisible(0, 0, 4, 1);
-    async_store.decodeVisible(0, 0, 4, 1);
+    sync.decodeVisible(0, 0, 4);
+    async_store.decodeVisible(0, 0, 4);
     for (async_store.images.items) |img| {
         // Nothing drawable until collected; never decoded twice.
         try std.testing.expect(img.pending == null);
@@ -1768,44 +1720,44 @@ test "async decode results for deleted or replaced images are discarded" {
     defer store.deinit();
     store.async_decode = true;
     // Deleted while decoding: the result is dropped (and freed).
-    _ = store.feed("\x1b_Ga=T,f=100,i=5,q=2;" ++ png_1x1_b64 ++ "\x1b\\", .{}, 8, 4, 0);
-    store.decodeVisible(0, 0, 4, 1);
-    _ = store.feed("\x1b_Ga=d,d=I,i=5,q=2;\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=100,i=5,q=2;" ++ png_1x1_b64 ++ "\x1b\\", .{}, 8, 4, 0, .{});
+    store.decodeVisible(0, 0, 4);
+    _ = store.feed("\x1b_Ga=d,d=I,i=5,q=2;\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expect(store.find(5) == null);
     // Still reports the finished job: its slot is free for pending images.
     try std.testing.expect(store.finishDecodes());
     try std.testing.expect(store.find(5) == null);
     // Replaced while decoding: the old pixels never land on the new image.
-    _ = store.feed("\x1b_Ga=T,f=24,s=1,v=1,i=6,q=2;/wAA\x1b\\", .{}, 8, 4, 0);
-    store.decodeVisible(0, 0, 4, 1);
-    _ = store.feed("\x1b_Ga=T,f=24,s=1,v=1,i=6,q=2;AP8A\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=24,s=1,v=1,i=6,q=2;/wAA\x1b\\", .{}, 8, 4, 0, .{});
+    store.decodeVisible(0, 0, 4);
+    _ = store.feed("\x1b_Ga=T,f=24,s=1,v=1,i=6,q=2;AP8A\x1b\\", .{}, 8, 4, 0, .{});
     _ = store.finishDecodes();
-    store.decodeVisible(0, 0, 4, 1);
+    store.decodeVisible(0, 0, 4);
     _ = store.finishDecodes();
     const img = store.find(6).?;
     try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, img.rgba);
     // Undecodable data removes the image once its decode finishes.
-    _ = store.feed("\x1b_Ga=T,f=100,i=7,q=2;" ++ png_1x1_b64[0..40] ++ "\x1b\\", .{}, 8, 4, 0);
-    store.decodeVisible(0, 0, 4, 1);
+    _ = store.feed("\x1b_Ga=T,f=100,i=7,q=2;" ++ png_1x1_b64[0..40] ++ "\x1b\\", .{}, 8, 4, 0, .{});
+    store.decodeVisible(0, 0, 4);
     _ = store.finishDecodes();
     try std.testing.expect(store.find(7) == null);
     // All slots busy with images that are then deleted: the image left
     // pending still gets a redraw request, and decodes on the next pass.
-    _ = store.feed("\x1b_Ga=d,d=A,q=2;\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=d,d=A,q=2;\x1b\\", .{}, 8, 4, 0, .{});
     for (0..Store.max_jobs + 1) |k| {
         var seq_buf: [96]u8 = undefined;
         const seq = try std.fmt.bufPrint(&seq_buf, "\x1b_Ga=T,f=24,s=1,v=1,i={d},q=2;/wAA\x1b\\", .{20 + k});
-        _ = store.feed(seq, .{ .row = @intCast(k % 4) }, 8, 4, 0);
+        _ = store.feed(seq, .{ .row = @intCast(k % 4) }, 8, 4, 0, .{});
     }
-    store.decodeVisible(0, 0, 4, 1);
+    store.decodeVisible(0, 0, 4);
     const last: u32 = 20 + Store.max_jobs;
     try std.testing.expect(store.find(last).?.pending != null);
     for (0..Store.max_jobs) |k| {
         var seq_buf: [64]u8 = undefined;
-        _ = store.feed(try std.fmt.bufPrint(&seq_buf, "\x1b_Ga=d,d=I,i={d},q=2;\x1b\\", .{20 + k}), .{}, 8, 4, 0);
+        _ = store.feed(try std.fmt.bufPrint(&seq_buf, "\x1b_Ga=d,d=I,i={d},q=2;\x1b\\", .{20 + k}), .{}, 8, 4, 0, .{});
     }
     try std.testing.expect(store.finishDecodes());
-    store.decodeVisible(0, 0, 4, 1);
+    store.decodeVisible(0, 0, 4);
     _ = store.finishDecodes();
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, store.find(last).?.rgba);
 }
@@ -1822,10 +1774,10 @@ test "chunked zlib transfers retain compression and defer pixel decoding" {
             defer store.deinit();
             var buf: [256]u8 = undefined;
             const first = try std.fmt.bufPrint(&buf, "a=T,{s},o=z,i=7,p=3,m=1;{s}", .{ fixture.header, fixture.payload[0..split] });
-            _ = store.feed(first, .{}, 8, 8, 0);
+            _ = store.feed(first, .{}, 8, 8, 0, .{});
             try std.testing.expect(store.assembling);
             const last = try std.fmt.bufPrint(&buf, "m=0;{s}", .{fixture.payload[split..]});
-            _ = store.feed(last, .{}, 8, 8, 0);
+            _ = store.feed(last, .{}, 8, 8, 0, .{});
             try std.testing.expect(!store.assembling);
             try std.testing.expectEqualStrings("\x1b_Gi=7,p=3;OK\x1b\\", store.reply[0..store.reply_len]);
             const img = store.find(7).?;
@@ -1833,9 +1785,9 @@ test "chunked zlib transfers retain compression and defer pixel decoding" {
             try std.testing.expectEqual(@as(u32, 1), img.height);
             try std.testing.expect(img.pending != null and img.rgba.len == 0);
             const cost = store.cacheBytes();
-            store.decodeVisible(0, -10, 4, 1);
+            store.decodeVisible(0, -10, 4);
             try std.testing.expect(store.find(7).?.pending != null);
-            store.decodeVisible(0, 0, 4, 1);
+            store.decodeVisible(0, 0, 4);
             try std.testing.expect(store.find(7).?.pending == null);
             try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, if (std.mem.startsWith(u8, fixture.header, "f=32")) 128 else 255 }, store.find(7).?.rgba);
             try std.testing.expectEqual(cost, store.cacheBytes());
@@ -1857,14 +1809,14 @@ test "invalid zlib uploads release owned buffers and recover" {
         const owned = try gpa.dupe(u8, seq);
         try std.testing.expectError(error.InvalidImage, store.load(parse(owned).?, owned));
     }
-    _ = store.feed("a=T,f=32,s=1,v=1,o=z,i=7;AAAA", .{}, 8, 8, 0);
-    store.decodeVisible(0, 0, 4, 1);
+    _ = store.feed("a=T,f=32,s=1,v=1,o=z,i=7;AAAA", .{}, 8, 8, 0, .{});
+    store.decodeVisible(0, 0, 4);
     try std.testing.expect(store.find(7) == null);
     try std.testing.expectEqual(@as(usize, 0), store.placements.items.len);
-    _ = store.feed("a=T,f=32,s=1,v=1,o=z,i=7;" ++ zlib_rgba_b64, .{}, 8, 8, 0);
-    store.decodeVisible(0, 0, 4, 1);
+    _ = store.feed("a=T,f=32,s=1,v=1,o=z,i=7;" ++ zlib_rgba_b64, .{}, 8, 8, 0, .{});
+    store.decodeVisible(0, 0, 4);
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 128 }, store.find(7).?.rgba);
-    _ = store.feed("a=q,o=x,i=8;", .{}, 8, 8, 0);
+    _ = store.feed("a=q,o=x,i=8;", .{}, 8, 8, 0, .{});
     try std.testing.expectEqualStrings("\x1b_Gi=8;EINVAL:unsupported compression\x1b\\", store.reply[0..store.reply_len]);
 }
 
@@ -1923,17 +1875,18 @@ test "natural-size graphics move the cursor from image and cell dimensions" {
     _ = std.base64.standard.Encoder.encode(&b64, &rgba);
     var buf: [256]u8 = undefined;
     const seq = try std.fmt.bufPrint(&buf, "\x1b_Ga=T,f=32,s=4,v=2,i=7,q=2;{s}\x1b\\", .{b64});
-    const cursor = Cursor{ .row = 1, .col = 2, .cell_w = 2, .cell_h = 1 };
-    const next = store.feed(seq, cursor, 20, 20, 0).?;
+    store.setCellSize(2, 1);
+    const cursor = Cursor{ .row = 1, .col = 2 };
+    const next = store.feed(seq, cursor, 20, 20, 0, .{}).cursor.?;
     try std.testing.expectEqual(@as(u16, 3), next.row);
     try std.testing.expectEqual(@as(u16, 4), next.col);
     try std.testing.expect(store.find(7).?.pending != null); // No decode required to move.
-    try std.testing.expect(store.feed("\x1b_Ga=p,i=7,C=1,c=3,r=2;\x1b\\", cursor, 20, 20, 0) == null);
-    const scaled = store.feed("\x1b_Ga=p,i=7,c=3;\x1b\\", cursor, 20, 20, 0).?;
+    try std.testing.expect(store.feed("\x1b_Ga=p,i=7,C=1,c=3,r=2;\x1b\\", cursor, 20, 20, 0, .{}).cursor == null);
+    const scaled = store.feed("\x1b_Ga=p,i=7,c=3;\x1b\\", cursor, 20, 20, 0, .{}).cursor.?;
     try std.testing.expectEqual(@as(u16, 4), scaled.row); // 6 x 3 pixels, three rows.
     try std.testing.expectEqual(@as(u16, 5), scaled.col);
     const transmit = try std.fmt.bufPrint(&buf, "\x1b_Ga=t,f=32,s=4,v=2,i=8,q=2;{s}\x1b\\", .{b64});
-    try std.testing.expect(store.feed(transmit, cursor, 20, 20, 0) == null);
+    try std.testing.expect(store.feed(transmit, cursor, 20, 20, 0, .{}).cursor == null);
 }
 
 test "natural-size image lifetime uses its entire height" {
@@ -1942,7 +1895,8 @@ test "natural-size image lifetime uses its entire height" {
     defer store.deinit();
     const pixels = try gpa.alloc(u8, 24);
     @memset(pixels, 255);
-    store.placeBitmap(pixels, 1, 6, .{ .cell_w = 1, .cell_h = 2 }, 0, 0, 0);
+    store.setCellSize(1, 2);
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 6, .rgba = pixels }, .{}, 0));
     try std.testing.expectEqual(@as(u32, 3), store.placements.items[0].span_rows);
     store.expire(0, 1);
     store.expire(0, 2);
@@ -1956,12 +1910,12 @@ test "history clear keeps image pixels that still extend onto the screen" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    const pixels = try gpa.alloc(u8, 4);
+    const pixels = try gpa.alloc(u8, 12);
     @memset(pixels, 255);
-    store.placeBitmap(pixels, 1, 1, .{ .base = 99 }, 0, 1, 3);
-    store.dropHistory(0, 100);
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 3, .rgba = pixels }, .{ .base = 99 }, 0));
+    store.expire(0, 100);
     try std.testing.expectEqual(@as(usize, 1), store.placements.items.len);
-    store.dropHistory(0, 102);
+    store.expire(0, 102);
     try std.testing.expectEqual(@as(usize, 0), store.placements.items.len);
     try std.testing.expectEqual(@as(usize, 0), store.images.items.len);
 }
@@ -1972,7 +1926,8 @@ test "font metric changes update natural placement expiry bounds" {
     defer store.deinit();
     const pixels = try gpa.alloc(u8, 24);
     @memset(pixels, 255);
-    store.placeBitmap(pixels, 1, 6, .{ .cell_w = 1, .cell_h = 2 }, 0, 0, 0);
+    store.setCellSize(1, 2);
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 6, .rgba = pixels }, .{}, 0));
     store.setCellSize(1, 1);
     try std.testing.expectEqual(@as(u32, 6), store.placements.items[0].span_rows);
     store.expire(0, 3);
@@ -2000,20 +1955,20 @@ test "image cache has a byte quota and evicts unplaced data first" {
     var store = Store.init(gpa);
     defer store.deinit();
     store.max_cache_bytes = 24;
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0, .{});
     var buf: [128]u8 = undefined;
     for (2..5) |id| {
         const seq = try std.fmt.bufPrint(&buf, "\x1b_Ga=t,f=32,s=1,v=1,i={d},q=2;/wAA/w==\x1b\\", .{id});
-        _ = store.feed(seq, .{}, 8, 4, 0);
+        _ = store.feed(seq, .{}, 8, 4, 0, .{});
         try std.testing.expect(store.cacheBytes() <= store.max_cache_bytes);
     }
     try std.testing.expect(store.find(1) != null); // Still has a placement.
     try std.testing.expect(store.find(2) == null); // Oldest unplaced cache entry.
     try std.testing.expect(store.find(3) != null and store.find(4) != null);
-    store.decodeVisible(0, 0, 4, 1);
+    store.decodeVisible(0, 0, 4);
     try std.testing.expect(store.cacheBytes() <= store.max_cache_bytes);
     try std.testing.expectEqual(@as(u8, 255), store.find(1).?.rgba[0]);
-    _ = store.feed("\x1b_Ga=p,i=2;\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=p,i=2;\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expect(std.mem.indexOf(u8, store.reply[0..store.reply_len], "ENOENT") != null);
 }
 
@@ -2021,13 +1976,13 @@ test "a full placement table does not free a newly placed anonymous transmission
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0, .{});
     const anonymous = store.images.items[0].id;
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0);
-    for (1..max_placements) |_| _ = store.feed("\x1b_Ga=p,i=7,C=1,q=2;\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0, .{});
+    for (1..max_placements) |_| _ = store.feed("\x1b_Ga=p,i=7,C=1,q=2;\x1b\\", .{}, 8, 4, 0, .{});
     var buf: [128]u8 = undefined;
     const seq = try std.fmt.bufPrint(&buf, "\x1b_Ga=p,i={d},C=1,q=2;\x1b\\", .{anonymous});
-    _ = store.feed(seq, .{}, 8, 4, 0);
+    _ = store.feed(seq, .{}, 8, 4, 0, .{});
     try std.testing.expect(store.find(anonymous) != null);
     try std.testing.expectEqual(max_placements, store.placements.items.len);
     try std.testing.expectEqual(anonymous, store.placements.items[max_placements - 1].image_id);
@@ -2042,10 +1997,10 @@ test "cache quota is independent of whether earlier frames decoded the data" {
     for (1..6) |id| {
         for (&stores, 0..) |*store, version| {
             const image = try std.fmt.bufPrint(&buf, "\x1b_Ga=T,f=32,s=1,v=1,i={d},C=1,q=2;/wAA/w==\x1b\\", .{id});
-            _ = store.feed(image, .{}, 8, 4, 0);
-            if (version == 0) store.decodeVisible(0, 0, 4, 1);
+            _ = store.feed(image, .{}, 8, 4, 0, .{});
+            if (version == 0) store.decodeVisible(0, 0, 4);
             const del = try std.fmt.bufPrint(&buf, "\x1b_Ga=d,d=i,i={d},q=2;\x1b\\", .{id});
-            _ = store.feed(del, .{}, 8, 4, 0);
+            _ = store.feed(del, .{}, 8, 4, 0, .{});
             try std.testing.expect(store.cacheBytes() <= store.max_cache_bytes);
         }
     }
@@ -2058,13 +2013,13 @@ test "delete all visible preserves history alternate-screen placements and named
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\", .{ .row = 1, .base = 100 }, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=2,C=1,q=2;/wAA/w==\x1b\\", .{ .base = 90 }, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=3,C=1,q=2;/wAA/w==\x1b\\", .{ .base = 100 }, 8, 4, 1);
-    _ = store.feed("\x1b_Ga=d,d=a,q=2;\x1b\\", .{ .base = 100 }, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\", .{ .row = 1, .base = 100 }, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=2,C=1,q=2;/wAA/w==\x1b\\", .{ .base = 90 }, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=3,C=1,q=2;/wAA/w==\x1b\\", .{ .base = 100 }, 8, 4, 1, .{});
+    _ = store.feed("\x1b_Ga=d,d=a,q=2;\x1b\\", .{ .base = 100 }, 8, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 2), store.placements.items.len);
     try std.testing.expectEqual(@as(usize, 3), store.images.items.len);
-    _ = store.feed("\x1b_Ga=p,i=1,C=1,q=2;\x1b\\", .{ .base = 100 }, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=p,i=1,C=1,q=2;\x1b\\", .{ .base = 100 }, 8, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 3), store.placements.items.len);
 }
 
@@ -2072,14 +2027,14 @@ test "uppercase placement deletion keeps data while another placement references
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,p=11,C=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=p,i=7,p=22,C=1,q=2;\x1b\\", .{}, 8, 4, 1);
-    _ = store.feed("\x1b_Ga=d,d=I,i=7,p=11,q=2;\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,p=11,C=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=p,i=7,p=22,C=1,q=2;\x1b\\", .{}, 8, 4, 1, .{});
+    _ = store.feed("\x1b_Ga=d,d=I,i=7,p=11,q=2;\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expect(store.find(7) != null);
     try std.testing.expectEqual(@as(usize, 1), store.placements.items.len);
-    _ = store.feed("\x1b_Ga=d,d=i,i=7,p=22,q=2;\x1b\\", .{}, 8, 4, 1);
+    _ = store.feed("\x1b_Ga=d,d=i,i=7,p=22,q=2;\x1b\\", .{}, 8, 4, 1, .{});
     try std.testing.expect(store.find(7) != null);
-    _ = store.feed("\x1b_Ga=d,d=I,i=7,q=2;\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=d,d=I,i=7,q=2;\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expect(store.find(7) == null);
 }
 
@@ -2087,14 +2042,14 @@ test "point deletion intersects the image and unknown selectors are non-destruct
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,c=3,r=2,C=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=d,d=?,q=2;\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,c=3,r=2,C=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=d,d=?,q=2;\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 1), store.placements.items.len);
-    _ = store.feed("\x1b_Ga=d,d=c,q=2;\x1b\\", .{ .row = 1, .col = 2 }, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=d,d=c,q=2;\x1b\\", .{ .row = 1, .col = 2 }, 8, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 0), store.placements.items.len);
     try std.testing.expect(store.find(7) != null);
-    _ = store.feed("\x1b_Ga=p,i=7,c=3,r=2,C=1,q=2;\x1b\\", .{}, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=d,d=p,x=3,y=2,q=2;\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=p,i=7,c=3,r=2,C=1,q=2;\x1b\\", .{}, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=d,d=p,x=3,y=2,q=2;\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 0), store.placements.items.len);
 }
 
@@ -2102,9 +2057,9 @@ test "graphics deletion cancels an unfinished upload" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1,q=2;/wAA\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1,q=2;/wAA\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expect(store.assembling);
-    _ = store.feed("\x1b_Ga=d,d=i,i=7,q=2;\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=d,d=i,i=7,q=2;\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expect(!store.assembling);
     try std.testing.expectEqual(@as(usize, 0), store.chunks.items.len);
 }
@@ -2116,9 +2071,9 @@ test "chunked png transmit places" {
     const mid = png_1x1_b64.len / 2;
     var buf: [256]u8 = undefined;
     const first = std.fmt.bufPrint(&buf, "\x1b_Ga=T,f=100,i=7,C=1,c=2,r=3,m=1;{s}\x1b\\", .{png_1x1_b64[0..mid]}) catch unreachable;
-    try std.testing.expect(store.feed(first, .{}, 8, 8, 0) == null);
+    try std.testing.expect(store.feed(first, .{}, 8, 8, 0, .{}).cursor == null);
     const second = std.fmt.bufPrint(&buf, "\x1b_Gm=0;{s}\x1b\\", .{png_1x1_b64[mid..]}) catch unreachable;
-    try std.testing.expect(store.feed(second, .{}, 8, 8, 0) == null);
+    try std.testing.expect(store.feed(second, .{}, 8, 8, 0, .{}).cursor == null);
     try std.testing.expectEqual(@as(usize, 1), store.images.items.len);
     try std.testing.expectEqual(@as(usize, 1), store.placements.items.len);
     try std.testing.expectEqual(@as(u32, 7), store.placements.items[0].image_id);
@@ -2131,18 +2086,18 @@ test "lowercase deletion retains named data and uppercase deletion frees it" {
     var store = Store.init(gpa);
     defer store.deinit();
     const seq = "\x1b_Ga=T,f=100,i=4,C=1;" ++ png_1x1_b64 ++ "\x1b\\";
-    _ = store.feed(seq, .{}, 8, 8, 0);
+    _ = store.feed(seq, .{}, 8, 8, 0, .{});
     try std.testing.expectEqual(@as(usize, 1), store.images.items.len);
     try std.testing.expectEqual(@as(usize, 1), store.placements.items.len);
-    _ = store.feed("\x1b_Ga=d,d=a,q=2\x1b\\", .{}, 8, 8, 0);
+    _ = store.feed("\x1b_Ga=d,d=a,q=2\x1b\\", .{}, 8, 8, 0, .{});
     try std.testing.expectEqual(@as(usize, 1), store.images.items.len);
     try std.testing.expectEqual(@as(usize, 0), store.placements.items.len);
-    _ = store.feed("\x1b_Ga=t,f=100,i=4,q=2;" ++ png_1x1_b64 ++ "\x1b\\", .{}, 8, 8, 0);
+    _ = store.feed("\x1b_Ga=t,f=100,i=4,q=2;" ++ png_1x1_b64 ++ "\x1b\\", .{}, 8, 8, 0, .{});
     try std.testing.expectEqual(@as(usize, 1), store.images.items.len);
-    _ = store.feed("\x1b_Ga=p,i=4,c=3,r=2,C=1\x1b\\", .{ .col = 1, .row = 1 }, 8, 8, 0);
+    _ = store.feed("\x1b_Ga=p,i=4,c=3,r=2,C=1\x1b\\", .{ .col = 1, .row = 1 }, 8, 8, 0, .{});
     try std.testing.expectEqual(@as(usize, 1), store.placements.items.len);
     try std.testing.expectEqual(@as(i32, 1), store.placements.items[0].col);
-    _ = store.feed("\x1b_Ga=d,d=A,q=2\x1b\\", .{}, 8, 8, 0);
+    _ = store.feed("\x1b_Ga=d,d=A,q=2\x1b\\", .{}, 8, 8, 0, .{});
     try std.testing.expectEqual(@as(usize, 0), store.images.items.len);
 }
 
@@ -2150,7 +2105,7 @@ test "query direct replies ok" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=q,t=d,i=31;AAAA\x1b\\", .{}, 8, 8, 0);
+    _ = store.feed("\x1b_Ga=q,t=d,i=31;AAAA\x1b\\", .{}, 8, 8, 0, .{});
     try std.testing.expectEqualStrings("\x1b_Gi=31;OK\x1b\\", store.reply[0..store.reply_len]);
     try std.testing.expect(!store.dirty);
 }
@@ -2159,7 +2114,7 @@ test "query unknown medium errors" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=q,t=s,i=2;AAAA\x1b\\", .{}, 8, 8, 0);
+    _ = store.feed("\x1b_Ga=q,t=s,i=2;AAAA\x1b\\", .{}, 8, 8, 0, .{});
     try std.testing.expect(std.mem.indexOf(u8, store.reply[0..store.reply_len], "EINVAL") != null);
 }
 
@@ -2168,21 +2123,21 @@ test "placement replies include the requested image and placement ids" {
     defer store.deinit();
 
     // tdf/kittage checks both ids for transmit-and-display and cached display.
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,p=1,C=1;/wAA/w==\x1b\\", .{}, 8, 8, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,p=1,C=1;/wAA/w==\x1b\\", .{}, 8, 8, 0, .{});
     try std.testing.expectEqualStrings("\x1b_Gi=7,p=1;OK\x1b\\", store.reply[0..store.reply_len]);
-    _ = store.feed("\x1b_Ga=p,i=7,p=2,C=1\x1b\\", .{}, 8, 8, 0);
+    _ = store.feed("\x1b_Ga=p,i=7,p=2,C=1\x1b\\", .{}, 8, 8, 0, .{});
     try std.testing.expectEqualStrings("\x1b_Gi=7,p=2;OK\x1b\\", store.reply[0..store.reply_len]);
     try std.testing.expectEqual(@as(usize, 2), store.placements.items.len);
 
     // Both success and error replies must retain the placement id.
-    _ = store.feed("\x1b_Ga=p,i=8,p=4294967295\x1b\\", .{}, 8, 8, 0);
+    _ = store.feed("\x1b_Ga=p,i=8,p=4294967295\x1b\\", .{}, 8, 8, 0, .{});
     try std.testing.expectEqualStrings("\x1b_Gi=8,p=4294967295;ENOENT:image not found\x1b\\", store.reply[0..store.reply_len]);
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=9,p=3;\x1b\\", .{}, 8, 8, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=9,p=3;\x1b\\", .{}, 8, 8, 0, .{});
     try std.testing.expectEqualStrings("\x1b_Gi=9,p=3;EINVAL:could not load image\x1b\\", store.reply[0..store.reply_len]);
 
     // Omitting p (or using p=0) keeps the image-only acknowledgement.
     for ([_][]const u8{ "a=p,i=7,C=1", "a=p,i=7,p=0,C=1" }) |seq| {
-        _ = store.feed(seq, .{}, 8, 8, 0);
+        _ = store.feed(seq, .{}, 8, 8, 0, .{});
         try std.testing.expectEqualStrings("\x1b_Gi=7;OK\x1b\\", store.reply[0..store.reply_len]);
     }
 }
@@ -2190,17 +2145,17 @@ test "placement replies include the requested image and placement ids" {
 test "chunked placement replies retain ids and respect quiet mode" {
     var store = Store.init(std.testing.allocator);
     defer store.deinit();
-    _ = store.feed("a=T,f=32,s=1,v=1,i=7,p=3,C=1,m=1;/wAA", .{}, 8, 8, 0);
+    _ = store.feed("a=T,f=32,s=1,v=1,i=7,p=3,C=1,m=1;/wAA", .{}, 8, 8, 0, .{});
     try std.testing.expectEqual(@as(usize, 0), store.reply_len);
-    _ = store.feed("m=0;/w==", .{}, 8, 8, 0);
+    _ = store.feed("m=0;/w==", .{}, 8, 8, 0, .{});
     try std.testing.expectEqualStrings("\x1b_Gi=7,p=3;OK\x1b\\", store.reply[0..store.reply_len]);
 
-    _ = store.feed("a=p,i=7,p=3,C=1,q=1", .{}, 8, 8, 0);
+    _ = store.feed("a=p,i=7,p=3,C=1,q=1", .{}, 8, 8, 0, .{});
     try std.testing.expectEqual(@as(usize, 0), store.reply_len);
-    _ = store.feed("a=p,i=8,p=3,q=1", .{}, 8, 8, 0);
+    _ = store.feed("a=p,i=8,p=3,q=1", .{}, 8, 8, 0, .{});
     try std.testing.expectEqualStrings("\x1b_Gi=8,p=3;ENOENT:image not found\x1b\\", store.reply[0..store.reply_len]);
     for ([_][]const u8{ "a=p,i=7,p=3,C=1,q=2", "a=p,i=8,p=3,q=2" }) |seq| {
-        _ = store.feed(seq, .{}, 8, 8, 0);
+        _ = store.feed(seq, .{}, 8, 8, 0, .{});
         try std.testing.expectEqual(@as(usize, 0), store.reply_len);
     }
 }
@@ -2208,7 +2163,7 @@ test "chunked placement replies retain ids and respect quiet mode" {
 test "file transmit places png" {
     if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    const raw = try decodeB64(gpa, png_1x1_b64);
+    const raw = CtlString.decodeBase64(gpa, png_1x1_b64) orelse return error.TestUnexpectedResult;
     defer gpa.free(raw);
     const path = "/tmp/velocitty-kitty-test.png";
     {
@@ -2230,7 +2185,7 @@ test "file transmit places png" {
 
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed(seq, .{}, 8, 8, 0);
+    _ = store.feed(seq, .{}, 8, 8, 0, .{});
     try std.testing.expectEqual(@as(usize, 1), store.images.items.len);
     try std.testing.expectEqual(@as(usize, 1), store.placements.items.len);
     try std.testing.expectEqualStrings("\x1b_Gi=9;OK\x1b\\", store.reply[0..store.reply_len]);
@@ -2248,7 +2203,7 @@ test "zlib file and temporary-file transfers decode image bytes rather than path
         .{ .header = "f=32,s=1,v=1", .payload = zlib_rgba_b64, .alpha = 128 },
         .{ .header = "f=100,S=69", .payload = zlib_png_b64, .alpha = 255 },
     }) |fixture| {
-        const raw = try decodeB64(gpa, fixture.payload);
+        const raw = CtlString.decodeBase64(gpa, fixture.payload) orelse return error.TestUnexpectedResult;
         defer gpa.free(raw);
         for ([_]u8{ 'f', 't' }) |medium| {
             const rc = std.os.linux.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, 0o600);
@@ -2262,10 +2217,10 @@ test "zlib file and temporary-file transfers decode image bytes rather than path
             defer store.deinit();
             var buf: [256]u8 = undefined;
             const seq = try std.fmt.bufPrint(&buf, "a=T,{s},o=z,t={c},i=9;{s}", .{ fixture.header, medium, path_b64 });
-            _ = store.feed(seq, .{}, 8, 8, 0);
+            _ = store.feed(seq, .{}, 8, 8, 0, .{});
             try std.testing.expectEqualStrings("\x1b_Gi=9;OK\x1b\\", store.reply[0..store.reply_len]);
             try std.testing.expect(store.find(9).?.pending != null);
-            store.decodeVisible(0, 0, 4, 1);
+            store.decodeVisible(0, 0, 4);
             try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, fixture.alpha }, store.find(9).?.rgba);
             const exists = payloadPathExists(gpa, &path_b64);
             try std.testing.expectEqual(medium == 'f', exists);
@@ -2283,15 +2238,15 @@ test "multipart transfer cap discards through final chunk and recovers" {
     @memset(payload, 'A');
     const first = try std.fmt.allocPrint(gpa, "a=t,i=42,m=1;{s}", .{payload});
     defer gpa.free(first);
-    _ = store.feed(first, .{}, 8, 8, 0);
+    _ = store.feed(first, .{}, 8, 8, 0, .{});
     try std.testing.expectEqual(store.max_transfer, store.chunks.items.len);
-    _ = store.feed("m=1;AAAA", .{}, 8, 8, 0);
+    _ = store.feed("m=1;AAAA", .{}, 8, 8, 0, .{});
     try std.testing.expect(!store.assembling and store.discarding);
     try std.testing.expectEqual(@as(usize, 0), store.chunks.items.len);
     try std.testing.expect(std.mem.indexOf(u8, store.reply[0..store.reply_len], "EINVAL") != null);
-    _ = store.feed("m=0;AAAA", .{}, 8, 8, 0);
+    _ = store.feed("m=0;AAAA", .{}, 8, 8, 0, .{});
     try std.testing.expect(!store.discarding);
-    _ = store.feed("a=T,f=100,i=4,C=1;" ++ png_1x1_b64, .{}, 8, 8, 0);
+    _ = store.feed("a=T,f=100,i=4,C=1;" ++ png_1x1_b64, .{}, 8, 8, 0, .{});
     try std.testing.expectEqual(@as(usize, 1), store.images.items.len);
 }
 
@@ -2401,8 +2356,8 @@ test "placements are anchored to absolute lines and expire with history" {
     var store = Store.init(gpa);
     defer store.deinit();
     // Screen row 1 when 100 lines were already in history: line 101..102.
-    store.placeBitmap(try gpa.alloc(u8, 4), 1, 1, .{ .row = 1, .base = 100 }, 0, 1, 2);
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=900,r=1,q=2;/wAA/w==\x1b\\", .{ .row = 3, .base = 100 }, 4, 4, 0);
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 2, .rgba = try gpa.alloc(u8, 8) }, .{ .row = 1, .base = 100 }, 0));
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=900,r=1,q=2;/wAA/w==\x1b\\", .{ .row = 3, .base = 100 }, 4, 4, 0, .{});
     try std.testing.expectEqual(@as(i64, 101), store.placements.items[0].row);
     try std.testing.expectEqual(@as(i64, 103), store.min_end[0]);
     store.expire(0, 102);
@@ -2411,10 +2366,10 @@ test "placements are anchored to absolute lines and expire with history" {
     try std.testing.expectEqual(@as(usize, 1), store.images.items.len);
     try std.testing.expectEqual(@as(u32, 900), store.images.items[0].id);
     try std.testing.expectEqual(@as(i64, 104), store.min_end[0]);
-    store.dropHistory(0, 104);
+    store.expire(0, 104);
     try std.testing.expectEqual(@as(usize, 0), store.placements.items.len);
     try std.testing.expect(store.find(900) != null);
-    _ = store.feed("\x1b_Ga=d,d=I,i=900,q=2\x1b\\", .{}, 4, 4, 0);
+    _ = store.feed("\x1b_Ga=d,d=I,i=900,q=2\x1b\\", .{}, 4, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 0), store.images.items.len);
 }
 
@@ -2422,8 +2377,8 @@ test "region scroll moves only placements inside the region" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    store.placeBitmap(try gpa.alloc(u8, 4), 1, 1, .{ .row = 0 }, 1, 1, 1);
-    store.placeBitmap(try gpa.alloc(u8, 4), 1, 1, .{ .row = 3 }, 1, 1, 2);
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 1, .rgba = try gpa.alloc(u8, 4) }, .{ .row = 0 }, 1));
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 2, .rgba = try gpa.alloc(u8, 8) }, .{ .row = 3 }, 1));
     store.scrollRegion(1, 0, 2, 5, 1);
     try std.testing.expectEqual(@as(i64, 0), store.placements.items[0].row);
     try std.testing.expectEqual(@as(i64, 2), store.placements.items[1].row);
@@ -2436,16 +2391,16 @@ test "images decode when first drawn, not when transmitted" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=T,f=100,i=1,q=2;" ++ png_1x1_b64 ++ "\x1b\\", .{ .row = 1 }, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=t,f=100,i=2,q=2;" ++ png_1x1_b64 ++ "\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=100,i=1,q=2;" ++ png_1x1_b64 ++ "\x1b\\", .{ .row = 1 }, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=t,f=100,i=2,q=2;" ++ png_1x1_b64 ++ "\x1b\\", .{}, 8, 4, 0, .{});
     const shown = store.find(1).?;
     // Size comes from the IHDR; pixels wait for a frame.
     try std.testing.expectEqual(@as(u32, 1), shown.width);
     try std.testing.expect(shown.pending != null and shown.rgba.len == 0);
     // Placed below the view: still not decoded.
-    store.decodeVisible(0, -10, 4, 16);
+    store.decodeVisible(0, -10, 4);
     try std.testing.expect(store.find(1).?.pending != null);
-    store.decodeVisible(0, 0, 4, 16);
+    store.decodeVisible(0, 0, 4);
     try std.testing.expect(store.find(1).?.pending == null);
     try std.testing.expectEqual(@as(u8, 255), store.find(1).?.rgba[0]);
     // Image 2 has no placement: never decoded, freed with the store.
@@ -2457,11 +2412,11 @@ test "screen clear removes placements but retains named image data" {
     var store = Store.init(gpa);
     defer store.deinit();
     // On screen (lines 100..103), above it, and an image with an explicit id.
-    store.placeBitmap(try gpa.alloc(u8, 4), 1, 1, .{ .row = 1, .base = 100 }, 0, 1, 1);
-    store.placeBitmap(try gpa.alloc(u8, 4), 1, 1, .{ .row = 0, .base = 90 }, 0, 1, 1);
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,q=2;/wAA/w==\x1b\\", .{ .row = 2, .base = 100 }, 4, 4, 0);
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 1, .rgba = try gpa.alloc(u8, 4) }, .{ .row = 1, .base = 100 }, 0));
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 1, .rgba = try gpa.alloc(u8, 4) }, .{ .row = 0, .base = 90 }, 0));
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=7,q=2;/wAA/w==\x1b\\", .{ .row = 2, .base = 100 }, 4, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 3), store.images.items.len);
-    store.dropVisible(0, 100, 4, 16);
+    store.dropVisible(0, 100, 4);
     // History stays; anonymous visible data is freed, named data is cached.
     try std.testing.expectEqual(@as(usize, 1), store.placements.items.len);
     try std.testing.expectEqual(@as(i64, 90), store.placements.items[0].row);
@@ -2473,23 +2428,23 @@ test "named data can be placed again after expiry deletion and screen drop" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", .{ .row = 0 }, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=3,q=2;/wAA/w==\x1b\\", .{ .row = 2 }, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=4,q=2;/wAA/w==\x1b\\", .{ .row = 3 }, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", .{ .row = 0 }, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=3,q=2;/wAA/w==\x1b\\", .{ .row = 2 }, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=4,q=2;/wAA/w==\x1b\\", .{ .row = 3 }, 8, 4, 0, .{});
     // History scroll: image 1 (line 0) expires.
     store.expire(0, 1);
     try std.testing.expect(store.find(1) != null);
     try std.testing.expect(store.find(2) != null);
     // Lowercase deletion removes only placements, not the named data.
-    _ = store.feed("\x1b_Ga=d,d=i,i=3\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=d,d=i,i=3\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expect(store.find(3) != null);
     // Image 2 is placed later; a screen drop still retains named data.
-    _ = store.feed("\x1b_Ga=p,i=2\x1b\\", .{ .row = 1 }, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=p,i=2\x1b\\", .{ .row = 1 }, 8, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 2), store.placements.items.len);
     store.dropScreen(0);
     try std.testing.expectEqual(@as(usize, 4), store.images.items.len);
-    _ = store.feed("\x1b_Ga=p,i=3,C=1,q=2\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=p,i=3,C=1,q=2\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 1), store.placements.items.len);
 }
 
@@ -2498,7 +2453,7 @@ test "a placement partly above the region keeps scrolling out" {
     var store = Store.init(gpa);
     defer store.deinit();
     // 3 rows tall at line 4; region 2..8.
-    store.placeBitmap(try gpa.alloc(u8, 4), 1, 1, .{ .row = 4 }, 1, 1, 3);
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 3, .rgba = try gpa.alloc(u8, 12) }, .{ .row = 4 }, 1));
     store.scrollRegion(1, 0, 2, 8, 3); // row 1, end 4: partly above lo=2
     try std.testing.expectEqual(@as(i64, 1), store.placements.items[0].row);
     store.scrollRegion(1, 0, 2, 8, 1); // row 0, end 3
@@ -2512,9 +2467,9 @@ test "failed lazy decode removes the image and its placements" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1;AAAA\x1b\\", .{ .row = 0 }, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1;AAAA\x1b\\", .{ .row = 0 }, 8, 4, 0, .{});
     try std.testing.expect(store.find(1) != null);
-    store.decodeVisible(0, 0, 4, 16);
+    store.decodeVisible(0, 0, 4);
     try std.testing.expect(store.find(1) == null);
     try std.testing.expectEqual(@as(usize, 0), store.placements.items.len);
 }
@@ -2523,8 +2478,8 @@ test "retransmitting an id drops the old placements" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", .{ .row = 0 }, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", .{ .row = 0 }, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 0), store.placements.items.len);
     try std.testing.expectEqual(@as(usize, 1), store.images.items.len);
 }
@@ -2533,15 +2488,15 @@ test "anonymous graphics preserve named images and placements" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0);
-    store.placeBitmap(try gpa.dupe(u8, &.{ 0, 255, 0, 255 }), 1, 1, .{ .row = 1 }, 0, 1, 1);
-    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,C=1,q=2;AAD//w==\x1b\\", .{ .row = 2 }, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0, .{});
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 1, .rgba = try gpa.dupe(u8, &.{ 0, 255, 0, 255 }) }, .{ .row = 1 }, 0));
+    _ = store.feed("\x1b_Ga=T,f=32,s=1,v=1,C=1,q=2;AAD//w==\x1b\\", .{ .row = 2 }, 8, 4, 0, .{});
     try std.testing.expectEqual(@as(usize, 3), store.images.items.len);
     try std.testing.expectEqual(@as(usize, 3), store.placements.items.len);
     try std.testing.expect(!store.find(1).?.assigned);
     try std.testing.expect(store.find(2).?.assigned);
     try std.testing.expect(store.find(3).?.assigned);
-    store.decodeVisible(0, 0, 4, 1);
+    store.decodeVisible(0, 0, 4);
     try std.testing.expectEqualSlices(u8, &.{ 255, 0, 0, 255 }, store.find(1).?.rgba);
     try std.testing.expectEqualSlices(u8, &.{ 0, 255, 0, 255 }, store.find(2).?.rgba);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 255, 255 }, store.find(3).?.rgba);
@@ -2551,12 +2506,29 @@ test "anonymous image ids wrap and skip occupied ids" {
     const gpa = std.testing.allocator;
     var store = Store.init(gpa);
     defer store.deinit();
-    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,i=4294967295,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0);
-    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0);
+    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,i=4294967295,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0, .{});
+    _ = store.feed("\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", .{}, 8, 4, 0, .{});
     store.next_id = std.math.maxInt(u32);
-    store.placeBitmap(try gpa.dupe(u8, &.{ 0, 255, 0, 255 }), 1, 1, .{}, 0, 1, 1);
+    try std.testing.expect(store.placeImage(.{ .id = 0, .width = 1, .height = 1, .rgba = try gpa.dupe(u8, &.{ 0, 255, 0, 255 }) }, .{}, 0));
     try std.testing.expectEqual(@as(usize, 3), store.images.items.len);
     try std.testing.expect(store.find(2).?.assigned);
     try std.testing.expect(!store.find(std.math.maxInt(u32)).?.assigned);
     try std.testing.expect(!store.find(1).?.assigned);
+}
+
+test "an encoded image larger than the decoder takes is refused at transmission" {
+    const gpa = std.testing.allocator;
+    var store = Store.init(gpa);
+    defer store.deinit();
+    var png: [33]u8 = undefined;
+    @memcpy(png[0..16], "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR");
+    std.mem.writeInt(u32, png[16..20], ImageCodec.max_dimension + 1, .big);
+    std.mem.writeInt(u32, png[20..24], 1, .big);
+    @memcpy(png[24..33], "\x08\x06\x00\x00\x00\x00\x00\x00\x00");
+    var b64: [44]u8 = undefined;
+    var seq_buf: [128]u8 = undefined;
+    const seq = try std.fmt.bufPrint(&seq_buf, "\x1b_Ga=T,f=100,i=9;{s}\x1b\\", .{std.base64.standard.Encoder.encode(&b64, &png)});
+    _ = store.feed(seq, .{}, 8, 8, 0, .{});
+    try std.testing.expect(std.mem.indexOf(u8, store.reply[0..store.reply_len], "EINVAL") != null);
+    try std.testing.expect(store.find(9) == null);
 }

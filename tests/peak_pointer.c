@@ -1,7 +1,7 @@
-/* Headless regression tests for Peak's Wayland click routing.
- * cc -Ivendor/godstack/Peak tests/peak_pointer.c -o /tmp/peak-pointer -ldl -lpthread -lm
- */
+/* Headless regression tests for Peak's Wayland click routing. */
 #include "../vendor/godstack/Peak/peak.c"
+/* Checks call the code under test inside assert(): keep them in every build mode. */
+#undef NDEBUG
 #include <assert.h>
 
 static int geometry, input, destroyed;

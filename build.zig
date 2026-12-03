@@ -24,33 +24,40 @@ pub fn build(b: *std.Build) void {
         b.installFile("assets/icon.png", "share/icons/hicolor/512x512/apps/velocitty.png");
         b.installFile("velocitty.1", "share/man/man1/velocitty.1");
     }
-    const tests_mod = appModule(b, target, optimize, "src/port_test.zig", macos_sdk);
-    const tests = b.addTest(.{ .root_module = tests_mod });
-    if (target.result.os.tag == .windows) tests.win32_manifest = b.path("assets/velocitty.manifest");
-    const test_run = b.addRunArtifact(tests);
-    const test_step = b.step("test", "Run inline and portable Peak regressions");
-    test_step.dependOn(&test_run.step);
-    const native_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
-    addPeakSource(native_mod, b, target, "tests/peak_native.c");
-    addMacSdk(native_mod, b, target, macos_sdk);
-    const native_tests = b.addExecutable(.{ .name = "peak-native-test", .root_module = native_mod });
-    if (target.result.os.tag == .windows) native_tests.win32_manifest = b.path("assets/velocitty.manifest");
-    const native_run = b.addRunArtifact(native_tests);
-    test_step.dependOn(&native_run.step);
     const check_step = b.step("check", "Compile the app and tests without running them");
     check_step.dependOn(&exe.step);
-    check_step.dependOn(&tests.step);
-    check_step.dependOn(&native_tests.step);
+    const tests = TestSteps{
+        .run = b.step("test", "Run every Zig and Peak regression"),
+        .check = check_step,
+        .install = b.step("test-install", "Install the test executables to zig-out/tests"),
+    };
+    const zig_tests = b.addTest(.{ .name = "velocitty-test", .root_module = appModule(b, target, optimize, "src/tests.zig", macos_sdk) });
+    if (target.result.os.tag == .windows) zig_tests.win32_manifest = b.path("assets/velocitty.manifest");
+    tests.add(b, zig_tests);
+    // Peak regressions in C: each compiles Peak itself, as `#include "peak.c"`.
+    const c_tests: []const []const u8 = if (target.result.os.tag == .linux)
+        &.{ "tests/peak_native.c", "tests/peak_x11.c", "tests/peak_pointer.c", "tests/peak_present.c", "tests/peak_no_gamepad.c" }
+    else
+        &.{"tests/peak_native.c"};
+    for (c_tests) |source| {
+        const mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
+        addPeakSource(mod, b, target, source);
+        addMacSdk(mod, b, target, macos_sdk);
+        const c_test = b.addExecutable(.{ .name = std.fs.path.stem(source), .root_module = mod });
+        if (target.result.os.tag == .windows) c_test.win32_manifest = b.path("assets/velocitty.manifest");
+        tests.add(b, c_test);
+    }
+    // Zig tests of the platform wrapper over Peak internals driven from C.
     if (target.result.os.tag == .linux) {
-        const x11_mod = b.createModule(.{ .target = target, .optimize = optimize, .link_libc = true });
-        addPeakSource(x11_mod, b, target, "tests/peak_x11.c");
-        const x11_tests = b.addExecutable(.{ .name = "peak-x11-test", .root_module = x11_mod });
-        test_step.dependOn(&b.addRunArtifact(x11_tests).step);
-        check_step.dependOn(&x11_tests.step);
+        for ([_][]const u8{ "peak_keyboard", "pty_queue" }) |name| {
+            const platform = b.createModule(.{ .root_source_file = b.path("src/platform/platform.zig"), .target = target, .optimize = optimize, .link_libc = true });
+            const mod = b.createModule(.{ .root_source_file = b.path(b.fmt("tests/{s}.zig", .{name})), .target = target, .optimize = optimize, .link_libc = true });
+            mod.addImport("platform", platform);
+            addPeakSource(mod, b, target, b.fmt("tests/{s}.c", .{name}));
+            tests.add(b, b.addTest(.{ .name = name, .root_module = mod }));
+        }
     }
 
-
-    // Standard run step
     const run_cmd = b.addRunArtifact(exe);
     run_cmd.step.dependOn(b.getInstallStep());
     run_cmd.addPassthruArgs();
@@ -65,15 +72,11 @@ pub fn build(b: *std.Build) void {
         .link_libc = true,
     });
     addStbTrueType(bench_mod, b);
-    // The macOS ring uses Peak's shared-memory mirror in benchmarks as well.
-    if (target.result.os.tag == .macos) {
-        addPeak(bench_mod, b, target);
-        addMacSdk(bench_mod, b, target, macos_sdk);
-    }
     const bench_exe = b.addExecutable(.{
         .name = "velocitty-bench",
         .root_module = bench_mod,
     });
+    if (target.result.os.tag == .linux) check_step.dependOn(&bench_exe.step);
     const bench_run = b.addRunArtifact(bench_exe);
     bench_run.setCwd(b.path("."));
     bench_run.has_side_effects = true;
@@ -144,6 +147,21 @@ pub fn build(b: *std.Build) void {
     usr_step.dependOn(&usr_cmd.step);
 }
 
+const TestSteps = struct {
+    run: *std.Build.Step,
+    check: *std.Build.Step,
+    install: *std.Build.Step,
+
+    fn add(self: TestSteps, b: *std.Build, artifact: *std.Build.Step.Compile) void {
+        const run = b.addRunArtifact(artifact);
+        // Tests read the source tree (src/tests.zig lists every test file).
+        run.setCwd(b.path("."));
+        self.run.dependOn(&run.step);
+        self.check.dependOn(&artifact.step);
+        self.install.dependOn(&b.addInstallArtifact(artifact, .{ .dest_dir = .{ .override = .{ .custom = "tests" } } }).step);
+    }
+};
+
 fn canLinkReleaseTarget(target: std.Build.ResolvedTarget, macos_sdk: ?[]const u8) bool {
     const t = target.result;
     if (t.os.tag == .windows) return true;
@@ -180,7 +198,7 @@ fn appModule(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.buil
 
     addStbTrueType(exe_mod, b);
     exe_mod.addCSourceFile(.{ .file = b.path("src/platform/font.c"), .flags = &.{"-std=c99"} });
-    addPeak(exe_mod, b, target);
+    addPeakSource(exe_mod, b, target, "vendor/godstack/Peak/peak.c");
     addMacSdk(exe_mod, b, target, macos_sdk);
     return exe_mod;
 }
@@ -193,10 +211,6 @@ fn addMacSdk(mod: *std.Build.Module, b: *std.Build, target: std.Build.ResolvedTa
             mod.addLibraryPath(.{ .cwd_relative = b.fmt("{s}/usr/lib", .{sdk}) });
         }
     }
-}
-
-fn addPeak(mod: *std.Build.Module, b: *std.Build, target: std.Build.ResolvedTarget) void {
-    addPeakSource(mod, b, target, "vendor/godstack/Peak/peak.c");
 }
 
 fn addPeakSource(mod: *std.Build.Module, b: *std.Build, target: std.Build.ResolvedTarget, source: []const u8) void {

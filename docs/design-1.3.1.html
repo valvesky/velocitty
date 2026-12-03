@@ -31,8 +31,8 @@
             <h2 id="change">What's new!</h2>
 
             <p>Previously, on <a href="design-1.3.html">Velocitty 1.3.0</a>, we only looked
-            at how floods of text would scroll off rows and how that can be programatically checked
-            and skip painting while still preverving correct VT parsing. Now, we'll look at how text
+            at how floods of text would scroll off rows and how that can be programmatically checked
+            and skip painting while still preserving correct VT parsing. Now, we'll look at how text
             can be made obsolete within the same row.</p>
 
             <p>Because this is an extremely common pattern in a lot of small workloads, it is
@@ -41,15 +41,15 @@
             <p><b>The number of instructions on progress-bar workloads is down by 65%!</b></p>
 
 
-            <p>Given that a large amount of people currently user terminals for agent CLIs
-            and updating packagage managers, this is basically preventing the ice caps from melting.</p>
+            <p>Given that a large amount of people currently use terminals for agent CLIs
+            and updating package managers, this is basically preventing the ice caps from melting.</p>
 
             <h2 id="cr">CR Skip</h2>
 
             <p>Carriage return (CR) --- depicted as <code>'\r'</code> in most programming languages
             --- is one of many ways a cursor can be sent to the start of a line. It returns the
-            cursor to the beginning of a column. This means that if, for example, we
-            recieve a few dozen progress bar updates between frames, we are just rewritting the same
+            cursor to the beginning of the line. This means that if, for example, we
+            receive a few dozen progress bar updates between frames, we are just rewriting the same
             row over and over again. We can just write the final result.</p>
 
             <figure>
@@ -121,21 +121,95 @@ Display: xyCDE</code></pre>
             <a href="design-1.3.html#benchmarks">1.3 benchmarks</a>.</p>
 
             <h2 id="changelog">Changelog</h2>
-            <ul>
-                <li>Progress-bar redraws of 64 bytes or more are skipped when a later update
-                covers them.</li>
-                <li>Scrolling moves rows instead of copying cells.</li>
-                <li>Escape sequences with more than 32 parameters no longer corrupt the last one.</li>
-                <li>Kitty graphics supports zlib-compressed images (<code>o=z</code>), and replies
-                include both the image and placement ID.</li>
-                <li>Images are decoded with wuffs instead of stb_image: about twice as fast for PNG,
-                and Apple CgBI PNGs and JPEGs missing their end marker now load.</li>
-                <li>Images decode on worker threads when they first become visible; uploads read
-                only the header, so a large image no longer stalls a frame.</li>
-                <li>Images on screen are redrawn only when they change: typing next to a full-window
-                image costs 0.05 ms per frame instead of 2.6 ms.</li>
-                <li>Kitty commands that leave images unchanged no longer mark every line dirty.</li>
-            </ul>
+
+        <h3>Output handling</h3>
+        <ul>
+            <li>Progress-bar redraws of 64 bytes or more are skipped when a later update
+            covers them.</li>
+            <li>Scrolling moves rows instead of copying cells.</li>
+            <li>Escape sequences with more than 32 parameters no longer corrupt the last one.</li>
+        </ul>
+
+        <h3>Links</h3>
+        <ul>
+            <li>Plain-text <code>http://</code>, <code>https://</code> and <code>www.</code> URLs
+            are detected and underlined, across soft-wrapped rows, without trailing punctuation.
+            Only rows that changed are scanned again: a keystroke frame with 138 links on a 250x70
+            screen went from 32.8 us to 0.74 us.</li>
+            <li>OSC 8 hyperlinks keep their target per cell.</li>
+            <li>Ctrl+click (Ctrl+Shift+click while an application reports the mouse) opens the
+            OSC 8 target, else the detected URL, with <code>xdg-open</code> on Linux. The hand
+            pointer shows only over links a click would open: <code>http</code>, <code>https</code>,
+            <code>ftp</code>, <code>mailto</code>, and <code>file://</code> on this host that
+            exists and is not executable. A click on any other link selects text.</li>
+        </ul>
+
+        <h3>Graphics</h3>
+        <ul>
+            <li>Kitty graphics supports zlib-compressed images (<code>o=z</code>), and replies
+            include both the image and placement ID.</li>
+            <li>Kitty Unicode placeholders (<code>U=1</code> virtual placements). XTVERSION
+            answers "ghostty" so Claude Code enables kitty graphics.</li>
+            <li>Images are decoded with wuffs instead of stb_image: about twice as fast for PNG,
+            and Apple CgBI PNGs and JPEGs missing their end marker now load.</li>
+            <li>Images decode on worker threads when they first become visible; uploads read
+            only the header, so a large image no longer stalls a frame.</li>
+            <li>Images on screen are redrawn only when they change: typing next to a full-window
+            image costs 0.05 ms per frame instead of 2.6 ms.</li>
+            <li>Kitty commands that leave images unchanged no longer mark every line dirty.</li>
+            <li>Sixel images are drawn at their own pixel size instead of being stretched to whole
+            cells.</li>
+            <li>A sixel geometry set with XTSMGRAPHICS is held to the larger of the grid and
+            2048 px, so an application can no longer make the decoder allocate gigabytes.</li>
+            <li>PNG, JPEG and GIF images larger than the decoder takes (4096 px) are refused at
+            upload with <code>EINVAL</code>, instead of being acknowledged and then dropped.</li>
+        </ul>
+
+        <h3>Terminal correctness</h3>
+        <ul>
+            <li>Saving and restoring the cursor (DECSC/DECRC) keeps the underline color and an
+            indexed foreground color.</li>
+            <li>A terminal reset (RIS) still sends replies already owed and a title set just
+            before it, and restores the default pointer shape.</li>
+            <li>DECRQSS reports the foreground, background and underline colors.</li>
+            <li>The kitty keyboard protocol reports only the flags Velocitty implements
+            (disambiguate, report all keys), so applications don't wait for events that never
+            come.</li>
+            <li>Rectangle fills (DECFRA, DECALN) keep the underline color; DECFRA accepts
+            <code>~</code> and ignores characters above 255.</li>
+            <li>DECRARA toggles any underline shape off, and back on as a single underline.</li>
+            <li>Resetting the cursor color (OSC 112) repaints it right away.</li>
+        </ul>
+
+        <h3>Fonts</h3>
+        <ul>
+            <li>Fonts can be memory-mapped instead of copied.</li>
+            <li>Exact bold and italic lookups find their face, and family names containing
+            <code>-</code>, <code>:</code> or <code>,</code> reach fontconfig intact.</li>
+            <li>Any fontconfig change (configuration, installed fonts, caches) reloads the fonts,
+            without reloading the theme or resetting colors an application set.</li>
+            <li>The font cache file format changed; the old cache is rebuilt once.</li>
+        </ul>
+
+        <h3>Desktop</h3>
+        <ul>
+            <li>The vici desktop's theme is read and followed live; inside a vici session it wins
+            over Omarchy's.</li>
+            <li>On Linux, the frame rate follows the monitor the window is on.</li>
+            <li>Peak on Wayland loads the compose table and keymap lazily, for a faster start.</li>
+            <li>Environment values longer than 255 bytes (e.g. <code>TERM</code>,
+            <code>COLUMNS</code>) are no longer unset after the shell starts.</li>
+        </ul>
+
+        <h3>Packaging, benchmarks and code</h3>
+        <ul>
+            <li>AUR packages: <code>velocitty-bin</code> and <code>velocitty-git</code>.</li>
+            <li>Opt-in startup stage trace (<code>VELOCITTY_STARTUP_TRACE</code>) and a
+            first-key latency benchmark.</li>
+            <li>The code base was restructured so each concern has one owner, and tests check
+            behaviour through the terminal as an application drives it. The test build fails if a
+            source or test file is left out.</li>
+        </ul>
         </main>
     </div>
 </body>

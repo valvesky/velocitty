@@ -1,7 +1,7 @@
-/* Headless regression tests for Peak's Wayland partial present.
- * cc -Ivendor/godstack/Peak tests/peak_present.c -o /tmp/peak-present -ldl -lpthread -lm
- */
+/* Headless regression tests for Peak's Wayland partial present. */
 #include "../vendor/godstack/Peak/peak.c"
+/* Checks call the code under test inside assert(): keep them in every build mode. */
+#undef NDEBUG
 #include <assert.h>
 
 #define SURF ((struct wl_proxy *)9)

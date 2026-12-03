@@ -5,20 +5,62 @@ const Color = @import("grid.zig").Color;
 
 pub const max_dim: u32 = 2048;
 
-pub const Bitmap = struct {
-    width: u32,
-    height: u32,
-    rgba: []u8,
-};
+const Bitmap = @import("image.zig").Bitmap;
 
 pub const Params = struct {
     /// P2=1: unset sixel bits stay transparent.
     transparent: bool = false,
     max_w: u32 = max_dim,
     max_h: u32 = max_dim,
-    palette: *[256]Color,
+    /// The shared palette, which decoding updates; null: a private copy of
+    /// the default palette for this image.
+    palette: ?*[256]Color = null,
     registers: u16 = 256,
 };
+
+/// Sixel settings a terminal keeps between images (XTSMGRAPHICS, the shared
+/// color palette).
+pub const State = struct {
+    /// Color registers images may use.
+    registers: u16 = 256,
+    /// Largest image size (XTSMGRAPHICS); 0: the grid's area.
+    geo_w: u16 = 0,
+    geo_h: u16 = 0,
+    /// The shared palette, from the first image that uses it.
+    palette: ?[256]Color = null,
+};
+
+/// A sixel DCS header (`ESC P P1;P2;P3 q`): where its data starts and
+/// whether P2=1 keeps unset pixels transparent. Null for other DCS strings.
+pub const Header = struct { transparent: bool, body: usize };
+
+pub fn header(dcs: []const u8) ?Header {
+    var p2: u32 = 0;
+    var nparam: u8 = 0;
+    var val: u32 = 0;
+    var have = false;
+    var i: usize = 2;
+    while (i < dcs.len) : (i += 1) {
+        const c = dcs[i];
+        switch (c) {
+            '0'...'9' => {
+                have = true;
+                val = val *% 10 +% (c - '0');
+            },
+            ';', 'q' => {
+                if (nparam == 1) p2 = if (have) val else 0;
+                // Only the first three parameters have meaning. Keep the
+                // counter past them without wrapping back onto P2.
+                nparam +|= 1;
+                val = 0;
+                have = false;
+                if (c == 'q') return .{ .transparent = p2 == 1, .body = i + 1 };
+            },
+            else => return null,
+        }
+    }
+    return null;
+}
 
 pub fn decode(allocator: std.mem.Allocator, body: []const u8, params: Params) error{InvalidSixel}!Bitmap {
     return walk(true, allocator, body, params);
@@ -31,7 +73,7 @@ pub fn measure(body: []const u8, params: Params) Bitmap {
 }
 
 fn walk(comptime paint: bool, allocator: std.mem.Allocator, body: []const u8, params: Params) error{InvalidSixel}!Bitmap {
-    var pal = params.palette.*;
+    var pal = if (params.palette) |p| p.* else defaultPalette();
     var x: u32 = 0;
     var y: u32 = 0;
     var max_x: u32 = 0;
@@ -154,7 +196,7 @@ fn walk(comptime paint: bool, allocator: std.mem.Allocator, body: []const u8, pa
     const out_w = @max(1, @min(w, if (max_x == 0) w else max_x));
     const out_h = @max(1, @min(h, if (max_y == 0) h else max_y));
     if (!paint) return .{ .width = out_w, .height = out_h, .rgba = &.{} };
-    params.palette.* = pal;
+    if (params.palette) |p| p.* = pal;
     const rgba = allocator.alloc(u8, @as(usize, out_w) * out_h * 4) catch return error.InvalidSixel;
     var row: u32 = 0;
     while (row < out_h) : (row += 1) {

@@ -7,7 +7,8 @@ const Type = @import("type.zig");
 const Box = @import("draw/box.zig");
 const Select = @import("select.zig");
 const Debug = @import("debug.zig");
-const Grapheme = @import("type/grapheme.zig");
+const Hud = @import("draw/hud.zig");
+const Grapheme = @import("unicode/grapheme.zig");
 const Kitty = @import("kitty.zig");
 const Link = @import("link.zig");
 
@@ -36,7 +37,6 @@ fn drawnMark(cp: u21) bool {
     if (cp == 0x200C or cp == 0x200D) return false;
     if (cp >= 0xFE00 and cp <= 0xFE0F) return false;
     if (cp >= 0xE0000) return false;
-    if (cp >= 0x1160 and cp <= 0x11FF) return false;
     return switch (Grapheme.props(cp).class) {
         .extend, .extend_incb, .extend_linker, .spacing_mark, .linker_spacing => true,
         else => false,
@@ -51,51 +51,69 @@ fn drawnMark(cp: u21) bool {
 /// follow the base.
 noinline fn drawCluster(self: *Frame, cps: []const u32, st: Term.Style, x0: u32, y0: u32, cell_w: u32, cell_h: u32, type_ctx: ?*Type.Context, size: f32, baseline: f32, fg: u32, bg: u32, clip: Clip) void {
     const base = clusterBase(cps);
-    if (base >= 0x80 and Box.paint(self.pixels, self.width, self.height, @intCast(x0), @intCast(y0), cell_w, cell_h, fg, bg, .{ .x0 = clip.x0, .y0 = clip.y0, .x1 = clip.x1, .y1 = clip.y1 }, base, st.attrs.bold)) return;
-    const ctx = type_ctx orelse {
-        // No fonts: the box `blitLine` draws for any character.
-        if (clip.y0 <= @as(i32, @intCast(y0)) and clip.y1 >= @as(i32, @intCast(y0 + cell_h)) and cell_w > 2 and cell_h > 2) {
-            var y: u32 = 1;
-            while (y + 1 < cell_h) : (y += 1) @memset(self.pixels[(y0 + y) * self.width + x0 + 1 ..][0 .. cell_w - 2], fg);
-        }
-        return;
-    };
+    if (boxChar(self, base, st, x0, y0, cell_w, cell_h, fg, bg, clip)) return;
+    const ctx = type_ctx orelse return noFontBox(self, x0, y0, cell_w, cell_h, fg, clip);
     const face = Type.Style{ .bold = st.attrs.bold, .italic = st.attrs.italic };
     const fx0: f32 = @floatFromInt(x0);
-    const first = ctx.peekGlyphStyled(base, size, face) orelse (ctx.ensureGlyphStyled(base, size, face) catch return);
-    const oy0: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(y0)) + baseline - first.bearing_y));
-    const ox0: i32 = @intFromFloat(@round(fx0 + first.bearing_x));
-    if (first.color) {
-        blitColorGlyph(self, first, ctx.color_atlas.pixels, ctx.color_atlas.width, ox0, oy0, clip);
-        return;
-    }
-    if (base != ' ') @call(.never_inline, blitGlyph, .{ self, first, ctx.atlas.pixels, ctx.atlas.width, ox0, oy0, fg, bg, clip });
+    const first = ctx.glyphFor(base, size, face) orelse return;
+    if (first.color) return @call(.never_inline, blitAt, .{ self, ctx, first, fx0, y0, baseline, fg, bg, clip });
+    if (base != ' ') @call(.never_inline, blitAt, .{ self, ctx, first, fx0, y0, baseline, fg, bg, clip });
     var pen = fx0 + first.advance;
     for (cps[1..]) |v| {
         const cp: u21 = @intCast(v);
         if (!drawnMark(cp)) continue;
-        const glyph = ctx.peekGlyphStyled(cp, size, face) orelse (ctx.ensureGlyphStyled(cp, size, face) catch continue);
+        const glyph = ctx.glyphFor(cp, size, face) orelse continue;
         if (glyph.color) continue;
         const spacing = Grapheme.props(cp).width != 0;
-        const origin = if (spacing or glyph.bearing_x < 0) pen else fx0;
-        const ox: i32 = @intFromFloat(@round(origin + glyph.bearing_x));
-        const oy: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(y0)) + baseline - glyph.bearing_y));
-        @call(.never_inline, blitGlyph, .{ self, glyph, ctx.atlas.pixels, ctx.atlas.width, ox, oy, fg, bg, clip });
+        @call(.never_inline, blitAt, .{ self, ctx, glyph, if (spacing or glyph.bearing_x < 0) pen else fx0, y0, baseline, fg, bg, clip });
         if (spacing) pen += glyph.advance;
     }
 }
 
+/// A box-drawing, block or other character `Box` draws itself.
+inline fn boxChar(self: *Frame, cp: u21, st: Term.Style, x0: u32, y0: u32, cell_w: u32, cell_h: u32, fg: u32, bg: u32, clip: Clip) bool {
+    return cp >= 0x80 and Box.paint(self.pixels, self.width, self.height, @intCast(x0), @intCast(y0), cell_w, cell_h, fg, bg, clip, cp, st.attrs.bold);
+}
+
+/// Without fonts a cell with ink shows as a box inside its border.
+fn noFontBox(self: *Frame, x0: u32, y0: u32, cell_w: u32, cell_h: u32, fg: u32, clip: Clip) void {
+    if (clip.y0 > @as(i32, @intCast(y0)) or clip.y1 < @as(i32, @intCast(y0 + cell_h)) or cell_w <= 2 or cell_h <= 2) return;
+    var y: u32 = 1;
+    while (y + 1 < cell_h) : (y += 1) @memset(self.pixels[(y0 + y) * self.width + x0 + 1 ..][0 .. cell_w - 2], fg);
+}
+
+/// `glyph` with its origin at `x` on the baseline of the row at `y0`.
+fn blitAt(self: *Frame, ctx: *Type.Context, glyph: Type.Glyph, x: f32, y0: u32, baseline: f32, fg: u32, bg: u32, clip: Clip) void {
+    const ox: i32 = @intFromFloat(@round(x + glyph.bearing_x));
+    const oy: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(y0)) + baseline - glyph.bearing_y));
+    if (glyph.color) {
+        blitColorGlyph(self, glyph, ctx.color_atlas.pixels, ctx.color_atlas.width, ox, oy, clip);
+    } else blitGlyph(self, glyph, ctx.atlas.pixels, ctx.atlas.width, ox, oy, fg, bg, clip);
+}
+
 const vec_len = std.simd.suggestVectorLength(u32) orelse 4;
 
-const Clip = struct {
-    x0: i32,
-    y0: i32,
-    x1: i32,
-    y1: i32,
-};
+const Clip = Box.Clip;
 
 /// Per-row paint bookkeeping is stack/inline arrays; taller grids repaint fully.
 const max_rows = 512;
+
+/// What text is drawn with: the fonts (none: placeholder boxes) at
+/// `size_px`, and the baseline's offset from a cell's top.
+pub const Glyphs = struct {
+    fonts: ?*Type.Context = null,
+    size_px: f32,
+    baseline: f32,
+
+    /// The fonts' baseline at `size_px`; without fonts, 80% down the size.
+    pub fn of(fonts: ?*Type.Context, size_px: f32) Glyphs {
+        var baseline: f32 = @round(size_px * 0.8);
+        if (fonts) |ctx| if (ctx.cellMetrics(size_px)) |m| {
+            baseline = m.baseline;
+        };
+        return .{ .fonts = fonts, .size_px = size_px, .baseline = baseline };
+    }
+};
 
 pub const Frame = struct {
     allocator: std.mem.Allocator,
@@ -116,13 +134,11 @@ pub const Frame = struct {
     dirty_y: u32 = 0,
     dirty_h: u32 = 0,
     dirty_full: bool = true,
-    last_fill_ns: u64 = 0,
-    last_glyph_ns: u64 = 0,
     prev_sel: Select.State = .{},
     /// Rows that held kitty/sixel pixels last frame; repainted when the
     /// placements change.
     prev_img_rows: [max_rows]bool = @splat(false),
-    /// `Link.Set.rowSig` per row as last painted.
+    /// `Link.Set.rowSigs` per row as last painted.
     prev_link_rows: [max_rows]u32 = @splat(0),
     /// The URLs last painted, carried into the next frame (`Link.update`).
     prev_links: Link.Set = .{},
@@ -134,6 +150,11 @@ pub const Frame = struct {
     prev_img_sig: u64 = 0,
     prev_img_which: u1 = 0,
     prev_img_base: i64 = 0,
+
+    /// A frame the size of `term`'s grid at its cell size.
+    pub fn of(allocator: std.mem.Allocator, term: *const Term.VtState) std.mem.Allocator.Error!Frame {
+        return init(allocator, @as(u32, term.cols) * term.cell_px_w, @as(u32, term.rows) * term.cell_px_h);
+    }
 
     pub fn init(allocator: std.mem.Allocator, width: u32, height: u32) std.mem.Allocator.Error!Frame {
         assert(width > 0);
@@ -153,6 +174,11 @@ pub const Frame = struct {
         self.* = undefined;
     }
 
+    /// Size the frame to `term`'s grid at its cell size (`VtState.setPixelSize`).
+    pub fn fit(self: *Frame, term: *const Term.VtState) std.mem.Allocator.Error!void {
+        try self.resize(@as(u32, term.cols) * term.cell_px_w, @as(u32, term.rows) * term.cell_px_h);
+    }
+
     pub fn resize(self: *Frame, width: u32, height: u32) std.mem.Allocator.Error!void {
         assert(width > 0);
         assert(height > 0);
@@ -167,10 +193,17 @@ pub const Frame = struct {
     }
 
     pub fn damaged(self: *const Frame) bool {
-        return self.dirty_full or self.dirty_h != 0;
+        return self.damage() != null;
     }
 
-    /// Drop the retained cell snapshot so the next `render` paints every line.
+    /// The pixel rows the last render changed.
+    pub fn damage(self: *const Frame) ?struct { y: u32, h: u32 } {
+        if (self.dirty_full) return .{ .y = 0, .h = self.height };
+        if (self.dirty_h == 0) return null;
+        return .{ .y = self.dirty_y, .h = self.dirty_h };
+    }
+
+    /// Drop the retained cell snapshot so the next draw paints every line.
     pub fn invalidate(self: *Frame) void {
         self.prev_rows = 0;
         self.dirty_full = true;
@@ -185,23 +218,25 @@ pub const Frame = struct {
             color.b;
     }
 
-    pub fn render(self: *Frame, screen: *const Term.Screen, cell_w: u32, cell_h: u32, type_ctx: ?*Type.Context, size_px: f32) void {
-        self.renderSel(screen, cell_w, cell_h, type_ctx, size_px, .{});
+    /// One frame of `term` at its cell size (`VtState.setPixelSize`):
+    /// decode the images it shows, paint, and mark the terminal drawn.
+    pub fn draw(self: *Frame, term: *Term.VtState, glyphs: Glyphs, sel: Select.State) void {
+        term.prepareImages();
+        self.paint(term, glyphs, sel);
+        term.clearDirty();
     }
 
-    pub fn renderSel(self: *Frame, screen: *const Term.Screen, cell_w: u32, cell_h: u32, type_ctx: ?*Type.Context, size_px: f32, sel: Select.State) void {
+    fn paint(self: *Frame, screen: *const Term.VtState, glyphs: Glyphs, sel: Select.State) void {
+        const cell_w: u32 = screen.cell_px_w;
+        const cell_h: u32 = screen.cell_px_h;
+        const type_ctx = glyphs.fonts;
+        const size = glyphs.size_px;
+        const baseline = glyphs.baseline;
         assert(cell_w > 0);
         assert(cell_h > 0);
         assert(self.width == @as(u32, screen.cols) * cell_w);
         assert(self.height == @as(u32, screen.rows) * cell_h);
-        assert(size_px > 0);
-        const size: f32 = size_px;
-        var baseline: f32 = @round(size * 0.8);
-        if (type_ctx) |ctx| {
-            if (ctx.metrics(size)) |m| {
-                baseline = @round(m.ascender);
-            } else |_| {}
-        }
+        assert(size > 0);
 
         const cols = screen.cols;
         const rows = screen.rows;
@@ -214,9 +249,7 @@ pub const Frame = struct {
         }
         const have_prev = self.ensurePrev(cols, rows);
         const cur_on = screen.cursorVisible() and screen.scrollOffset() == 0;
-        var cur = screen.cursor();
-        if (cur.row >= rows) cur.row = rows - 1;
-        if (cur.col >= cols) cur.col = cols - 1;
+        const cur = screen.cursorCell();
         const style = screen.cursorStyle();
         const style_changed = style != self.prev_cursor_style;
 
@@ -228,8 +261,8 @@ pub const Frame = struct {
         // they cover now or covered last frame are forced only when the
         // placements changed; otherwise the framebuffer already holds them.
         var img_rows: [max_rows]bool = @splat(false);
-        imageRows(screen, cell_w, cell_h, rows, &img_rows);
-        const img_which: u1 = if (screen.altScreen()) 1 else 0;
+        imageRows(screen, rows, &img_rows);
+        const img_which = screen.which;
         const img_base = screen.imageBase();
         const img_sig = imageSignature(screen, img_which, cell_w, cell_h);
         var scroll: i32 = 0;
@@ -291,18 +324,13 @@ pub const Frame = struct {
         var link_rows: [max_rows]u32 = @splat(0);
         if (tracked and have_prev) {
             var dirty = changed;
-            for (0..rows) |i| {
-                if (wraps[i] == self.prev_wraps[i]) continue;
-                dirty[i] = true;
-                if (i + 1 < rows) dirty[i + 1] = true;
-            }
-            Link.update(screen, &self.prev_links, scroll, dirty[0..rows], &links);
+            Link.update(screen, &self.prev_links, scroll, dirty[0..rows], self.prev_wraps[0..rows], &links);
         } else {
             Link.scan(screen, &links);
         }
         links.rowSigs(cols, link_rows[0..@min(rows, max_rows)]);
         var paint_buf: [max_rows]bool = @splat(false);
-        const overlay_on = Debug.live and screen.debug_overlay.any();
+        const overlay_on = Debug.live and screen.debug.overlay.any();
         const paint_all = rows > max_rows or overlay_on;
         var r: u16 = 0;
         while (r < rows) : (r += 1) {
@@ -345,29 +373,24 @@ pub const Frame = struct {
             nruns += 1;
         }
 
-        var fill_ns: u64 = 0;
-        var glyph_ns: u64 = 0;
         var ri: u16 = 0;
         while (ri < nruns) : (ri += 1) {
             const run = run_buf[ri];
             const y0 = @as(u32, run.start) * cell_h;
-            const tf0 = nowNs();
             fillRun(self, screen, run.start, run.end, cell_w, cell_h, sel);
-            fill_ns += @intCast(nowNs() - tf0);
             const clip = Clip{
                 .x0 = 0,
                 .y0 = @intCast(y0),
                 .x1 = @intCast(self.width),
                 .y1 = @intCast(@as(u32, run.end) * cell_h),
             };
-            const tg0 = nowNs();
             var gr: i32 = @as(i32, run.start) - 1;
             const gr_last: i32 = run.end;
             while (gr <= gr_last) : (gr += 1) {
                 if (gr < 0 or gr >= rows) continue;
                 const rr: u16 = @intCast(gr);
                 const line = screen.rowCells(rr);
-                blitLine(self, screen, line, rr, 0, @intCast(line.len), cell_w, cell_h, type_ctx, size, baseline, clip, sel, &links);
+                blitLine(self, screen, line, rr, cell_w, cell_h, type_ctx, size, baseline, clip, sel, &links);
             }
             var rr: u16 = run.start;
             while (rr < run.end) : (rr += 1) {
@@ -379,7 +402,6 @@ pub const Frame = struct {
                 paintCursor(self, cur.col, cur.row, cell_w, cell_h, style);
             }
             if (img_sig != 0) blitKitty(self, screen, cell_w, cell_h, y0, @as(u32, run.end) * cell_h);
-            glyph_ns += @intCast(nowNs() - tg0);
         }
         if (overlay_on) {
             paintDebugOverlay(self, screen, cell_w, cell_h, cur);
@@ -387,8 +409,6 @@ pub const Frame = struct {
             self.dirty_y = 0;
             self.dirty_h = self.height;
         }
-        self.last_fill_ns = fill_ns;
-        self.last_glyph_ns = glyph_ns;
         self.prev_cursor = cur;
         self.prev_cursor_on = cur_on;
         self.prev_cursor_style = style;
@@ -443,7 +463,7 @@ pub const Frame = struct {
 
 fn fillRun(
     self: *Frame,
-    screen: *const Term.Screen,
+    screen: *const Term.VtState,
     start: u16,
     end: u16,
     cell_w: u32,
@@ -457,26 +477,26 @@ fn fillRun(
     } else {
         var rr: u16 = start;
         while (rr < end) : (rr += 1) {
-            paintBg(self, screen, screen.rowCells(rr), rr, cell_w, cell_h, sel, screen.cols);
+            paintBg(self, screen, screen.rowCells(rr), rr, cell_w, cell_h, sel);
         }
     }
     var rr: u16 = start;
     while (rr < end) : (rr += 1) markDirtyStrip(self, rr, cell_h);
 }
 
-fn runUniformBg(screen: *const Term.Screen, start: u16, end: u16) ?u32 {
+fn runUniformBg(screen: *const Term.VtState, start: u16, end: u16) ?u32 {
     if (start >= end) return null;
     const first = screen.rowCells(start);
     if (first.len == 0) return null;
     const rev = screen.flags.reverse;
     const styles = screen.styles;
     var id = first[0].style;
-    const bg = packColor(effectiveBg(styles.get(id), rev));
+    const bg = Frame.pack(effectiveBg(styles.get(id), rev));
     var r = start;
     while (r < end) : (r += 1) {
         for (screen.rowCells(r)) |cell| {
             if (cell.style == id) continue;
-            if (packColor(effectiveBg(styles.of(cell), rev)) != bg) return null;
+            if (Frame.pack(effectiveBg(styles.of(cell), rev)) != bg) return null;
             id = cell.style;
         }
     }
@@ -504,7 +524,7 @@ fn rowEql(a: []const Term.Cell, b: []const Term.Cell) bool {
 
 /// Scroll search compares rows; skip it unless most lines changed (a scroll
 /// marks every line). History views have no dirty bits, so always search.
-fn mayHaveScrolled(screen: *const Term.Screen, rows: u16) bool {
+fn mayHaveScrolled(screen: *const Term.VtState, rows: u16) bool {
     if (screen.scrollOffset() != 0) return true;
     var dirty: u16 = 0;
     var r: u16 = 0;
@@ -521,7 +541,7 @@ const max_scroll_tries = 4;
 /// that matches the most rows, if it beats not shifting. Only offsets whose
 /// edge row matches are scored, a few per direction, so repeated (blank)
 /// rows stay cheap.
-fn scrollDelta(screen: *const Term.Screen, prev: []const Term.Cell, cols: u16, rows: u16) i32 {
+fn scrollDelta(screen: *const Term.VtState, prev: []const Term.Cell, cols: u16, rows: u16) i32 {
     if (rows < 2 or prev.len != @as(usize, cols) * rows) return 0;
     const last = rows - 1;
     var best: i32 = 0;
@@ -548,7 +568,7 @@ fn scrollDelta(screen: *const Term.Screen, prev: []const Term.Cell, cols: u16, r
 
 /// Rows of `screen` equal to `prev` shifted by `k` in `dir`. Stops early
 /// (returning <= `beat`) once the remaining rows cannot exceed `beat`.
-fn shiftedHits(screen: *const Term.Screen, prev: []const Term.Cell, cols: u16, rows: u16, k: u16, dir: Shift, beat: u32) u32 {
+fn shiftedHits(screen: *const Term.VtState, prev: []const Term.Cell, cols: u16, rows: u16, k: u16, dir: Shift, beat: u32) u32 {
     var hits: u32 = 0;
     var r: u16 = 0;
     while (r + k < rows) : (r += 1) {
@@ -596,6 +616,12 @@ fn markDirtyStrip(self: *Frame, row: u16, cell_h: u32) void {
     self.dirty_h = y1 - y0;
 }
 
+/// The color around the cell grid: the default background, as reverse
+/// video (DECSCNM) shows it.
+pub fn padColor(screen: *const Term.VtState) u32 {
+    return Frame.pack(if (screen.flags.reverse) screen.scheme.fg else screen.scheme.bg);
+}
+
 fn effectiveBg(st: Term.Style, reverse: bool) Term.Color {
     const inv = st.attrs.inverse != reverse;
     return if (inv) st.fg else st.bg;
@@ -615,38 +641,35 @@ fn effectiveFg(st: Term.Style, reverse: bool) Term.Color {
     return fg;
 }
 
-fn paintBg(self: *Frame, screen: *const Term.Screen, line: []const Term.Cell, row: u16, cell_w: u32, cell_h: u32, sel: Select.State, cols: u16) void {
-    paintBgSpan(self, screen, line, row, 0, @intCast(line.len), cell_w, cell_h, sel, cols);
-}
-
-fn paintBgSpan(self: *Frame, screen: *const Term.Screen, line: []const Term.Cell, row: u16, col0: u16, col1: u16, cell_w: u32, cell_h: u32, sel: Select.State, cols: u16) void {
+fn paintBg(self: *Frame, screen: *const Term.VtState, line: []const Term.Cell, row: u16, cell_w: u32, cell_h: u32, sel: Select.State) void {
     const y0 = @as(u32, row) * cell_h;
-    const last: u16 = @intCast(@min(@as(usize, col1), line.len));
-    var c = col0;
+    const cols = screen.cols;
+    const last: u16 = @intCast(line.len);
+    var c: u16 = 0;
     const styles = screen.styles;
     while (c < last) {
         const in_sel = sel.contains(c, row, cols);
-        const bg = packColor(paintColors(screen, styles.of(line[c]), in_sel).bg);
+        const bg = Frame.pack(paintColors(screen, styles.of(line[c]), in_sel).bg);
         var n: u16 = 1;
         while (c + n < last) : (n += 1) {
             const next_sel = sel.contains(c + n, row, cols);
             // Same style and selection state: same color, no lookup.
             if (line[c + n].style == line[c].style and next_sel == in_sel) continue;
-            if (packColor(paintColors(screen, styles.of(line[c + n]), next_sel).bg) != bg) break;
+            if (Frame.pack(paintColors(screen, styles.of(line[c + n]), next_sel).bg) != bg) break;
         }
         fillRect(self, @as(u32, c) * cell_w, y0, @as(u32, n) * cell_w, cell_h, bg);
         c += n;
     }
 }
 
-fn paintColors(screen: *const Term.Screen, st: Term.Style, selected: bool) struct { fg: Term.Color, bg: Term.Color } {
+fn paintColors(screen: *const Term.VtState, st: Term.Style, selected: bool) struct { fg: Term.Color, bg: Term.Color } {
     const rev = screen.flags.reverse;
     var fg = effectiveFg(st, rev);
     var bg = effectiveBg(st, rev);
     if (selected) {
-        if (screen.have_sel_fg or screen.have_sel_bg) {
-            if (screen.have_sel_fg) fg = screen.sel_fg;
-            if (screen.have_sel_bg) bg = screen.sel_bg;
+        if (screen.sel_fg != null or screen.sel_bg != null) {
+            if (screen.sel_fg) |c| fg = c;
+            if (screen.sel_bg) |c| bg = c;
         } else {
             const tmp = fg;
             fg = bg;
@@ -656,17 +679,11 @@ fn paintColors(screen: *const Term.Screen, st: Term.Style, selected: bool) struc
     return .{ .fg = fg, .bg = bg };
 }
 
-fn packColor(color: Term.Color) u32 {
-    return Frame.pack(color);
-}
-
 fn blitLine(
     self: *Frame,
-    screen: *const Term.Screen,
+    screen: *const Term.VtState,
     line: []const Term.Cell,
     row: u16,
-    col0: u16,
-    col1: u16,
     cell_w: u32,
     cell_h: u32,
     type_ctx: ?*Type.Context,
@@ -677,7 +694,7 @@ fn blitLine(
     links: *const Link.Set,
 ) void {
     const y0 = @as(u32, row) * cell_h;
-    const last: u16 = @intCast(@min(@as(usize, col1), line.len));
+    const last: u16 = @intCast(line.len);
     const styles = screen.styles;
     const row_base = @as(u32, row) * screen.cols;
     // Spans are sorted; `li` walks them along the row.
@@ -685,7 +702,7 @@ fn blitLine(
     var li: usize = 0;
     // The placeholder cell left of `c`, for diacritics a cell leaves out.
     var left: ?Placeholder = null;
-    var c = col0;
+    var c: u16 = 0;
     while (c < last) : (c += 1) {
         const cell = line[c];
         if (cell.codepoint < 0x20 or cell.codepoint == 0x7F) {
@@ -694,10 +711,11 @@ fn blitLine(
         }
         const st = styles.of(cell);
         const x0 = @as(u32, c) * cell_w;
-        if (st.image != 0 and cell.isCluster()) {
-            const cps = styles.clusters.get(cell.codepoint - Term.cluster_base);
+        if (st.placeholderImage() != 0 and cell.isCluster()) {
+            var one: u32 = undefined;
+            const cps = styles.text(cell, &one);
             if (cps[0] == Kitty.placeholder) {
-                const ph = Placeholder.of(cps, st.image, if (c > col0) left else null);
+                const ph = Placeholder.of(cps, st.placeholderImage(), left);
                 drawPlaceholder(self, screen, ph, x0, y0, cell_w, cell_h, clip);
                 left = ph;
                 continue;
@@ -706,65 +724,26 @@ fn blitLine(
         left = null;
         if (st.attrs.hidden) continue;
         const painted = paintColors(screen, st, sel.contains(c, row, @intCast(line.len)));
-        const fg = packColor(painted.fg);
-        const bg = packColor(painted.bg);
+        const fg = Frame.pack(painted.fg);
+        const bg = Frame.pack(painted.bg);
         if (cell.isCluster()) {
-            drawCluster(self, styles.clusters.get(cell.codepoint - Term.cluster_base), st, x0, y0, cell_w, cell_h, type_ctx, size, baseline, fg, bg, clip);
-        } else if (!(cell.codepoint >= 0x80 and Box.paint(
-            self.pixels,
-            self.width,
-            self.height,
-            @intCast(x0),
-            @intCast(y0),
-            cell_w,
-            cell_h,
-            fg,
-            bg,
-            .{ .x0 = clip.x0, .y0 = clip.y0, .x1 = clip.x1, .y1 = clip.y1 },
-            cell.codepoint,
-            st.attrs.bold,
-        ))) {
+            var one: u32 = undefined;
+            drawCluster(self, styles.text(cell, &one), st, x0, y0, cell_w, cell_h, type_ctx, size, baseline, fg, bg, clip);
+        } else if (cell.codepoint != ' ' and !boxChar(self, cell.codepoint, st, x0, y0, cell_w, cell_h, fg, bg, clip)) {
             if (type_ctx) |ctx| {
-                if (cell.codepoint != ' ') {
-                    const face = Type.Style{ .bold = st.attrs.bold, .italic = st.attrs.italic };
-                    var g = ctx.peekGlyphStyled(cell.codepoint, size, face);
-                    if (g == null) {
-                        g = ctx.ensureGlyphStyled(cell.codepoint, size, face) catch null;
-                    }
-                    if (g) |glyph| {
-                        const ox: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(x0)) + glyph.bearing_x));
-                        const oy: i32 = @intFromFloat(@round(@as(f32, @floatFromInt(y0)) + baseline - glyph.bearing_y));
-                        if (glyph.color) {
-                            blitColorGlyph(self, glyph, ctx.color_atlas.pixels, ctx.color_atlas.width, ox, oy, clip);
-                        } else {
-                            // `drawCluster` calls it out of line.
-                            blitGlyph(self, glyph, ctx.atlas.pixels, ctx.atlas.width, ox, oy, fg, bg, clip);
-                        }
-                    }
-                }
-            } else if (clip.y0 <= @as(i32, @intCast(y0)) and clip.y1 >= @as(i32, @intCast(y0 + cell_h))) {
-                var y: u32 = 0;
-                while (y < cell_h) : (y += 1) {
-                    var x: u32 = 0;
-                    while (x < cell_w) : (x += 1) {
-                        const filled = cell.codepoint != ' ' and
-                            x > 0 and y > 0 and
-                            x + 1 < cell_w and y + 1 < cell_h;
-                        if (filled) self.pixels[(y0 + y) * self.width + (x0 + x)] = fg;
-                    }
-                }
-            }
+                const face = Type.Style{ .bold = st.attrs.bold, .italic = st.attrs.italic };
+                if (ctx.glyphFor(cell.codepoint, size, face)) |glyph| @call(.always_inline, blitAt, .{ self, ctx, glyph, @as(f32, @floatFromInt(x0)), y0, baseline, fg, bg, clip });
+            } else noFontBox(self, x0, y0, cell_w, cell_h, fg, clip);
         }
         const idx = row_base + c;
         while (li < spans.len and spans[li].hi < idx) li += 1;
         const in_link = li < spans.len and spans[li].lo <= idx;
-        if ((st.attrs.underline or st.attrs.link or in_link) and clip.y0 <= @as(i32, @intCast(y0)) and clip.y1 >= @as(i32, @intCast(y0 + cell_h))) {
+        if ((st.attrs.underline != .none or st.attrs.link or in_link) and clip.y0 <= @as(i32, @intCast(y0)) and clip.y1 >= @as(i32, @intCast(y0 + cell_h))) {
             const ul = if (st.attrs.ul_color)
-                packColor(.{ .r = st.ul.r, .g = st.ul.g, .b = st.ul.b, .a = 255 })
+                Frame.pack(.{ .r = st.ul.r, .g = st.ul.g, .b = st.ul.b, .a = 255 })
             else
                 fg;
-            const style: u3 = if (st.attrs.underline_style != 0) st.attrs.underline_style else 1;
-            drawUnderline(self, x0, y0, cell_w, cell_h, ul, style);
+            drawUnderline(self, x0, y0, cell_w, cell_h, ul, st.attrs.underline);
         }
     }
 }
@@ -799,7 +778,7 @@ const Placeholder = struct {
 
 /// Paints the part of `ph`'s virtual placement that falls on its cell: the
 /// image scaled to fit the placement's cells, centered, as kitty does.
-fn drawPlaceholder(self: *Frame, screen: *const Term.Screen, ph: Placeholder, x0: u32, y0: u32, cell_w: u32, cell_h: u32, clip: Clip) void {
+fn drawPlaceholder(self: *Frame, screen: *const Term.VtState, ph: Placeholder, x0: u32, y0: u32, cell_w: u32, cell_h: u32, clip: Clip) void {
     const store = &screen.kitty;
     const v = store.virtualFor(ph.image, 0) orelse return;
     const img = store.find(ph.image) orelse return;
@@ -820,38 +799,38 @@ fn drawPlaceholder(self: *Frame, screen: *const Term.Screen, ph: Placeholder, x0
     const dy: i64 = @as(i64, y0) - @as(i64, ph.row) * cell_h + @as(i64, @intCast((box_h - dest_h) / 2));
     const cy0: u32 = @intCast(@max(@as(i64, clip.y0), @as(i64, y0)));
     const cy1: u32 = @intCast(@max(@as(i64, cy0), @min(@as(i64, clip.y1), @as(i64, y0) + cell_h)));
-    blitRgba(self, img.rgba, img.width, img.height, 0, 0, img.width, img.height, dx, dy, dest_w, dest_h, x0, x0 + cell_w, cy0, cy1);
+    blitRgba(self, img.rgba, img.width, 0, 0, img.width, img.height, dx, dy, dest_w, dest_h, x0, x0 + cell_w, cy0, cy1);
 }
 
-fn drawUnderline(self: *Frame, x0: u32, y0: u32, cell_w: u32, cell_h: u32, color: u32, style: u3) void {
+fn drawUnderline(self: *Frame, x0: u32, y0: u32, cell_w: u32, cell_h: u32, color: u32, style: Term.Underline) void {
     const y_base = y0 + cell_h -| 2;
     var x: u32 = 0;
     switch (style) {
-        2 => { // double
+        .double => {
             const y2 = y0 + cell_h -| 4;
             while (x < cell_w) : (x += 1) {
                 self.pixels[y_base * self.width + (x0 + x)] = color;
                 if (y2 >= y0) self.pixels[y2 * self.width + (x0 + x)] = color;
             }
         },
-        3 => { // curly
+        .curly => {
             while (x < cell_w) : (x += 1) {
                 const wave: u32 = if ((x / 2) % 2 == 0) 0 else 1;
                 const uy = y_base -| wave;
                 self.pixels[uy * self.width + (x0 + x)] = color;
             }
         },
-        4 => { // dotted
+        .dotted => {
             while (x < cell_w) : (x += 1) {
                 if (x % 2 == 0) self.pixels[y_base * self.width + (x0 + x)] = color;
             }
         },
-        5 => { // dashed
+        .dashed => {
             while (x < cell_w) : (x += 1) {
                 if (x % 6 < 4) self.pixels[y_base * self.width + (x0 + x)] = color;
             }
         },
-        else => {
+        .none, .single => {
             while (x < cell_w) : (x += 1) {
                 self.pixels[y_base * self.width + (x0 + x)] = color;
             }
@@ -859,19 +838,15 @@ fn drawUnderline(self: *Frame, x0: u32, y0: u32, cell_w: u32, cell_h: u32, color
     }
 }
 
-/// Marks screen rows covered by visible placements (same geometry as blitKitty).
-fn imageRows(screen: *const Term.Screen, cell_w: u32, cell_h: u32, rows: u16, out: *[max_rows]bool) void {
+/// Marks screen rows covered by visible placements.
+fn imageRows(screen: *const Term.VtState, rows: u16, out: *[max_rows]bool) void {
     const store = &screen.kitty;
     const base = screen.imageBase();
     for (store.placements.items) |p| {
-        if (p.screen != @as(u1, if (screen.altScreen()) 1 else 0)) continue;
-        const img = store.find(p.image_id) orelse continue;
-        const size = p.pixelSize(img.*, cell_w, cell_h);
-        if (size.width == 0 or size.height == 0) continue;
-        const span: i64 = @intCast(@min(std.math.maxInt(u32), (size.height - 1) / cell_h + 1));
+        if (p.screen != screen.which) continue;
         const row = p.row - base;
         const r0: i64 = @max(0, row);
-        const r1: i64 = @min(@as(i64, @min(rows, max_rows)), row + span);
+        const r1: i64 = @min(@as(i64, @min(rows, max_rows)), p.end() - base);
         var r = r0;
         while (r < r1) : (r += 1) out[@intCast(r)] = true;
     }
@@ -880,7 +855,7 @@ fn imageRows(screen: *const Term.Screen, cell_w: u32, cell_h: u32, rows: u16, ou
     var r: u16 = 0;
     while (r < @min(rows, max_rows)) : (r += 1) {
         for (screen.rowCells(r)) |cell| {
-            if (cell.isCluster() and screen.styles.of(cell).image != 0) {
+            if (cell.isCluster() and screen.styles.of(cell).placeholderImage() != 0) {
                 out[r] = true;
                 break;
             }
@@ -909,7 +884,7 @@ fn shiftRows(comptime T: type, flags: *[max_rows]T, k: u16, dir: Shift) void {
 /// Hash of every placement on `which` with the pixels and geometry it would
 /// draw (absolute rows, so scrolling alone does not change it). 0 means no
 /// placements.
-fn imageSignature(screen: *const Term.Screen, which: u1, cell_w: u32, cell_h: u32) u64 {
+fn imageSignature(screen: *const Term.VtState, which: u1, cell_w: u32, cell_h: u32) u64 {
     const store = &screen.kitty;
     var h = std.hash.Wyhash.init(0);
     var any = false;
@@ -938,12 +913,12 @@ fn imageSignature(screen: *const Term.Screen, which: u1, cell_w: u32, cell_h: u3
 }
 
 /// Draws visible placements over framebuffer rows `clip_y0..clip_y1`.
-fn blitKitty(self: *Frame, screen: *const Term.Screen, cell_w: u32, cell_h: u32, clip_y0: u32, clip_y1: u32) void {
+fn blitKitty(self: *Frame, screen: *const Term.VtState, cell_w: u32, cell_h: u32, clip_y0: u32, clip_y1: u32) void {
     const store = &screen.kitty;
     if (store.placements.items.len == 0) return;
     const base = screen.imageBase();
     for (store.placements.items) |p| {
-        if (p.screen != @as(u1, if (screen.altScreen()) 1 else 0)) continue;
+        if (p.screen != screen.which) continue;
         const img = store.find(p.image_id) orelse continue;
         if (img.rgba.len < @as(usize, img.width) * img.height * 4) continue;
         const size = p.pixelSize(img.*, cell_w, cell_h);
@@ -951,11 +926,8 @@ fn blitKitty(self: *Frame, screen: *const Term.Screen, cell_w: u32, cell_h: u32,
         const dest_h = size.height;
         const dx: i64 = @as(i64, p.col) * cell_w;
         const dy: i64 = (p.row - base) * cell_h;
-        const src_x = @min(p.src_x, img.width);
-        const src_y = @min(p.src_y, img.height);
-        const crop_w: u32 = if (p.src_w == 0) img.width - src_x else @min(p.src_w, img.width - src_x);
-        const crop_h: u32 = if (p.src_h == 0) img.height - src_y else @min(p.src_h, img.height - src_y);
-        blitRgba(self, img.rgba, img.width, img.height, src_x, src_y, crop_w, crop_h, dx, dy, dest_w, dest_h, 0, self.width, clip_y0, clip_y1);
+        const src = p.crop(img.*);
+        blitRgba(self, img.rgba, img.width, src.x, src.y, src.w, src.h, dx, dy, dest_w, dest_h, 0, self.width, clip_y0, clip_y1);
     }
 }
 
@@ -993,7 +965,6 @@ fn blitRgba(
     self: *Frame,
     rgba: []const u8,
     stride_w: u32,
-    stride_h: u32,
     src_x: u32,
     src_y: u32,
     src_w: u32,
@@ -1007,7 +978,6 @@ fn blitRgba(
     clip_y0: u32,
     clip_y1: u32,
 ) void {
-    _ = stride_h;
     if (src_w == 0 or src_h == 0 or dest_w == 0 or dest_h == 0) return;
     // Iterate only the intersection with the framebuffer rows being
     // repainted; placements may be much larger than the window or start
@@ -1053,10 +1023,8 @@ fn blitRgba(
     }
 }
 
-fn paintDebugOverlay(self: *Frame, screen: *const Term.Screen, cell_w: u32, cell_h: u32, cur: Term.Cursor) void {
-    if (!Debug.live) return;
-    const ov = screen.debug_overlay;
-    if (!ov.any()) return;
+fn paintDebugOverlay(self: *Frame, screen: *const Term.VtState, cell_w: u32, cell_h: u32, cur: Term.Cursor) void {
+    const ov = screen.debug.overlay;
     const g = screen.gridConst();
     const w = self.width;
     const h = self.height;
@@ -1074,14 +1042,14 @@ fn paintDebugOverlay(self: *Frame, screen: *const Term.Screen, cell_w: u32, cell
         if (screen.lineDirty(r)) dirty_n += 1;
         if (ov.dirty and screen.lineDirty(r)) {
             const bar = @max(1, @min(2, cw));
-            Debug.fill(pix, w, h, 0, y0, bar, ch, Debug.col_dirty);
+            Hud.fill(pix, w, h, 0, y0, bar, ch, Hud.dirty);
         }
         if (ov.wrap and g.viewRowWrapped(r)) {
             const bar = @max(1, @min(2, cw));
-            Debug.fill(pix, w, h, @as(i32, cols) * cw - bar, y0, bar, ch, Debug.col_wrap);
+            Hud.fill(pix, w, h, @as(i32, cols) * cw - bar, y0, bar, ch, Hud.wrap);
         }
         if (ov.grid) {
-            Debug.hline(pix, w, h, 0, @intCast(w), y1 - 1, Debug.col_grid);
+            Hud.hline(pix, w, h, 0, @intCast(w), y1 - 1, Hud.grid);
         }
         if (ov.wide) {
             const line = screen.rowCells(r);
@@ -1091,28 +1059,28 @@ fn paintDebugOverlay(self: *Frame, screen: *const Term.Screen, cell_w: u32, cell
                 const lead = c + 1 < cols and line[c].codepoint != 0 and line[c].codepoint != ' ' and line[c + 1].codepoint == 0;
                 if (!trail and !lead) continue;
                 const x0: i32 = @as(i32, c) * cw;
-                Debug.hline(pix, w, h, x0, x0 + cw, y0, Debug.col_wide);
-                if (ch > 1) Debug.hline(pix, w, h, x0, x0 + cw, y0 + 1, Debug.col_wide);
+                Hud.hline(pix, w, h, x0, x0 + cw, y0, Hud.wide);
+                if (ch > 1) Hud.hline(pix, w, h, x0, x0 + cw, y0 + 1, Hud.wide);
             }
         }
     }
     if (ov.grid) {
         var c: u16 = 1;
         while (c < cols) : (c += 1) {
-            Debug.vline(pix, w, h, @as(i32, c) * cw, 0, @intCast(h), Debug.col_grid);
+            Hud.vline(pix, w, h, @as(i32, c) * cw, 0, @intCast(h), Hud.grid);
         }
     }
     if (ov.region) {
         const top: i32 = @as(i32, g.scroll_top) * ch;
         const bot: i32 = (@as(i32, g.scroll_bottom) + 1) * ch;
-        Debug.hline(pix, w, h, 0, @intCast(w), top, Debug.col_region);
-        Debug.hline(pix, w, h, 0, @intCast(w), bot - 1, Debug.col_region);
+        Hud.hline(pix, w, h, 0, @intCast(w), top, Hud.region);
+        Hud.hline(pix, w, h, 0, @intCast(w), bot - 1, Hud.region);
     }
     if (ov.cursor) {
-        Debug.rect(pix, w, h, @as(i32, cur.col) * cw, @as(i32, cur.row) * ch, cw, ch, Debug.col_cursor);
+        Hud.rect(pix, w, h, @as(i32, cur.col) * cw, @as(i32, cur.row) * ch, cw, ch, Hud.cursor);
     }
     if (ov.lcf and g.wrap_pending) {
-        Debug.rect(pix, w, h, @as(i32, cur.col) * cw, @as(i32, cur.row) * ch, cw, ch, Debug.col_lcf);
+        Hud.rect(pix, w, h, @as(i32, cur.col) * cw, @as(i32, cur.row) * ch, cw, ch, Hud.lcf);
     }
     if (ov.hud and h >= 8 and w >= 24) {
         var buf: [120]u8 = undefined;
@@ -1122,26 +1090,22 @@ fn paintDebugOverlay(self: *Frame, screen: *const Term.Screen, cell_w: u32, cell
             if (g.wrap_pending) " LCF" else "",
             if (screen.flags.auto_wrap) " W" else "",
             if (screen.flags.insert_mode) " I" else "",
-            if (screen.which == 1) " ALT" else "",
+            if (screen.altScreen()) " ALT" else "",
             if (screen.flags.reverse) " REV" else "",
             @tagName(screen.mouse),
             screen.scrollOffset(),
             g.scroll_top,
             g.scroll_bottom,
             dirty_n,
-            screen.debug_osc_id,
+            screen.debug.last_osc,
             if (screen.flags.sync_output) " SYNC" else "",
-            if (screen.notify_pending) " NTF" else "",
+            if (screen.host.notify_pending) " NTF" else "",
         }) catch buf[0..0];
-        const tw = Debug.textWidth(text);
+        const tw = Hud.textWidth(text);
         const pad: i32 = 2;
-        Debug.fill(pix, w, h, 1, 1, tw + pad * 2, 5 + pad * 2, Debug.col_hud_bg);
-        Debug.text(pix, w, h, 1 + pad, 1 + pad, text, Debug.col_hud_fg);
+        Hud.fill(pix, w, h, 1, 1, tw + pad * 2, 5 + pad * 2, Hud.hud_bg);
+        Hud.text(pix, w, h, 1 + pad, 1 + pad, text, Hud.hud_fg);
     }
-}
-
-fn nowNs() i128 {
-    return @intCast(std.Io.Timestamp.now(std.Io.Threaded.global_single_threaded.io(), .awake).nanoseconds);
 }
 
 fn paintCursor(self: *Frame, col: u16, row: u16, cell_w: u32, cell_h: u32, style: Term.CursorStyle) void {
@@ -1189,6 +1153,25 @@ fn fillRect(self: *Frame, x0: u32, y0: u32, w: u32, h: u32, color: u32) void {
     }
 }
 
+/// Where a glyph at (`origin_x`, `origin_y`) lands inside `clip`: the
+/// frame rectangle and the atlas position of its first pixel.
+fn glyphRect(g: Type.Glyph, origin_x: i32, origin_y: i32, clip: Clip) ?struct { x: u32, y: u32, w: u32, h: u32, ax: u32, ay: u32 } {
+    if (g.width == 0 or g.height == 0) return null;
+    const x0 = @max(origin_x, clip.x0);
+    const y0 = @max(origin_y, clip.y0);
+    const x1 = @min(origin_x + @as(i32, g.width), clip.x1);
+    const y1 = @min(origin_y + @as(i32, g.height), clip.y1);
+    if (x0 >= x1 or y0 >= y1) return null;
+    return .{
+        .x = @intCast(x0),
+        .y = @intCast(y0),
+        .w = @intCast(x1 - x0),
+        .h = @intCast(y1 - y0),
+        .ax = @as(u32, g.atlas_x) + @as(u32, @intCast(x0 - origin_x)),
+        .ay = @as(u32, g.atlas_y) + @as(u32, @intCast(y0 - origin_y)),
+    };
+}
+
 fn blitColorGlyph(
     self: *Frame,
     g: Type.Glyph,
@@ -1198,30 +1181,13 @@ fn blitColorGlyph(
     origin_y: i32,
     clip: Clip,
 ) void {
-    if (g.width == 0 or g.height == 0) return;
-    var x0 = origin_x;
-    var y0 = origin_y;
-    var x1 = origin_x + @as(i32, g.width);
-    var y1 = origin_y + @as(i32, g.height);
-    var src_x: i32 = 0;
-    var src_y: i32 = 0;
-    if (x0 < clip.x0) {
-        src_x += clip.x0 - x0;
-        x0 = clip.x0;
-    }
-    if (y0 < clip.y0) {
-        src_y += clip.y0 - y0;
-        y0 = clip.y0;
-    }
-    if (x1 > clip.x1) x1 = clip.x1;
-    if (y1 > clip.y1) y1 = clip.y1;
-    if (x0 >= x1 or y0 >= y1) return;
-    const dst_w: u32 = @intCast(x1 - x0);
-    const dst_h: u32 = @intCast(y1 - y0);
-    const ax = @as(u32, g.atlas_x) + @as(u32, @intCast(src_x));
-    const ay = @as(u32, g.atlas_y) + @as(u32, @intCast(src_y));
-    const dst_y: u32 = @intCast(y0);
-    const dst_x: u32 = @intCast(x0);
+    const r = glyphRect(g, origin_x, origin_y, clip) orelse return;
+    const dst_w = r.w;
+    const dst_h = r.h;
+    const ax = r.ax;
+    const ay = r.ay;
+    const dst_y = r.y;
+    const dst_x = r.x;
     var row: u32 = 0;
     while (row < dst_h) : (row += 1) {
         const atlas_row = atlas[@as(usize, ay + row) * atlas_w + ax ..][0..dst_w];
@@ -1251,30 +1217,13 @@ fn blitGlyph(
     bg: u32,
     clip: Clip,
 ) void {
-    if (g.width == 0 or g.height == 0) return;
-    var x0 = origin_x;
-    var y0 = origin_y;
-    var x1 = origin_x + @as(i32, g.width);
-    var y1 = origin_y + @as(i32, g.height);
-    var src_x: i32 = 0;
-    var src_y: i32 = 0;
-    if (x0 < clip.x0) {
-        src_x += clip.x0 - x0;
-        x0 = clip.x0;
-    }
-    if (y0 < clip.y0) {
-        src_y += clip.y0 - y0;
-        y0 = clip.y0;
-    }
-    if (x1 > clip.x1) x1 = clip.x1;
-    if (y1 > clip.y1) y1 = clip.y1;
-    if (x0 >= x1 or y0 >= y1) return;
-    const dst_w: u32 = @intCast(x1 - x0);
-    const dst_h: u32 = @intCast(y1 - y0);
-    const ax = @as(u32, g.atlas_x) + @as(u32, @intCast(src_x));
-    const ay = @as(u32, g.atlas_y) + @as(u32, @intCast(src_y));
-    const dst_y: u32 = @intCast(y0);
-    const dst_x: u32 = @intCast(x0);
+    const r = glyphRect(g, origin_x, origin_y, clip) orelse return;
+    const dst_w = r.w;
+    const dst_h = r.h;
+    const ax = r.ax;
+    const ay = r.ay;
+    const dst_y = r.y;
+    const dst_x = r.x;
     var row: u32 = 0;
     if (dst_w == vec_len) {
         const Cover = @Vector(vec_len, u8);
@@ -1379,16 +1328,28 @@ fn mixVec(bg: @Vector(vec_len, u32), fg: @Vector(vec_len, u32), cover: @Vector(v
     return (ba << s24) | (r << s16) | (g << s8) | b;
 }
 
+/// Test: a kitty graphics command as an application sends it at `row`,
+/// `col`, with the cursor saved around it (DECSC/DECRC).
+fn sendGraphics(vt: *Term.VtState, row: u16, col: u16, apc: []const u8) void {
+    var ring = Ring.CircBuffer.create(std.testing.allocator, 4096) catch unreachable;
+    defer ring.destroy();
+    ring.exact = true;
+    var buf: [32]u8 = undefined;
+    ring.feedAll(vt.sink(), std.fmt.bufPrint(&buf, "\x1b7\x1b[{d};{d}H", .{ row + 1, col + 1 }) catch unreachable);
+    ring.feedAll(vt.sink(), apc);
+    ring.feedAll(vt.sink(), "\x1b8");
+}
+
+const Ring = @import("circbuffer.zig");
+
 test "image anchors follow wrapped text through repeated width changes" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 8, 4, 20, &storage);
+    var vt = try Term.VtState.init(a, 8, 4, 20);
     defer vt.deinit();
     vt.flags.cursor_visible = false;
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
+    vt.setPixelSize(4, 4, 0, 0);
     vt.feedText("abcdefghijklmnop");
-    _ = vt.kitty.feed("\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\", .{ .row = 0, .col = 5, .cell_w = 4, .cell_h = 4 }, 8, 4, 0);
+    sendGraphics(&vt, 0, 5, "\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\");
     var frame = try Frame.init(a, 32, 16);
     defer frame.deinit();
     for (0..3) |_| {
@@ -1398,36 +1359,31 @@ test "image anchors follow wrapped text through repeated width changes" {
         }) |size| {
             try vt.resize(size.cols, size.rows);
             try frame.resize(@as(u32, size.cols) * 4, @as(u32, size.rows) * 4);
-            vt.prepareImages();
-            frame.render(&vt, 4, 4, null, 8);
+            frame.draw(&vt, .of(null, 8), .{});
             try std.testing.expectEqual(@as(usize, 1), vt.kitty.placements.items.len);
             const p = vt.kitty.placements.items[0];
             try std.testing.expectEqual(size.row, p.row - vt.imageBase());
             try std.testing.expectEqual(size.col, p.col);
             const pixel: usize = @intCast(size.row * 4 * frame.width + size.col * 4);
             try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[pixel]);
-            vt.clearDirty();
         }
     }
 }
 
 test "history images survive reflow instead of being deleted" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 4, 20, &storage);
+    var vt = try Term.VtState.init(a, 4, 4, 20);
     defer vt.deinit();
     vt.flags.cursor_visible = false;
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
+    vt.setPixelSize(4, 4, 0, 0);
     vt.feedText("abcdefgh");
-    _ = vt.kitty.feed("\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\", .{ .row = 1, .col = 1, .cell_w = 4, .cell_h = 4 }, 4, 4, 0);
+    sendGraphics(&vt, 1, 1, "\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\");
     vt.regionScrollUp(2);
     vt.viewScroll(2);
     try vt.resize(8, 4);
     var frame = try Frame.init(a, 32, 16);
     defer frame.deinit();
-    vt.prepareImages();
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expect(vt.kitty.find(8) != null);
     try std.testing.expectEqual(@as(usize, 1), vt.kitty.placements.items.len);
     try std.testing.expectEqual(@as(i64, 0), vt.kitty.placements.items[0].row - vt.imageBase());
@@ -1437,13 +1393,11 @@ test "history images survive reflow instead of being deleted" {
 
 test "reflow preserves the scrolled viewport over an image" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 4, 50, &storage);
+    var vt = try Term.VtState.init(a, 4, 4, 50);
     defer vt.deinit();
     vt.flags.cursor_visible = false;
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
-    _ = vt.kitty.feed("\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\", .{ .row = 1, .col = 1, .cell_w = 4, .cell_h = 4 }, 4, 4, 0);
+    vt.setPixelSize(4, 4, 0, 0);
+    sendGraphics(&vt, 1, 1, "\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\");
     const text: [80]u8 = @splat('a');
     vt.feedText(&text);
     vt.viewScroll(1000);
@@ -1451,109 +1405,94 @@ test "reflow preserves the scrolled viewport over an image" {
     try std.testing.expect(vt.scrollOffset() > 0);
     var frame = try Frame.init(a, 32, 16);
     defer frame.deinit();
-    vt.prepareImages();
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[20]);
 }
 
 test "blank-cell images survive lazy decode redraw and font-sized resize" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 8, 4, 20, &storage);
+    var vt = try Term.VtState.init(a, 8, 4, 20);
     defer vt.deinit();
     vt.flags.cursor_visible = false;
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
-    _ = vt.kitty.feed("\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\", .{ .row = 2, .col = 5, .cell_w = 4, .cell_h = 4 }, 8, 4, 0);
+    vt.setPixelSize(4, 4, 0, 0);
+    sendGraphics(&vt, 2, 5, "\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\");
     try std.testing.expect(vt.kitty.find(8).?.pending != null);
     try vt.resize(4, 4); // Resize before the first decode.
     var frame = try Frame.init(a, 16, 16);
     defer frame.deinit();
-    vt.prepareImages();
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[12 * 16 + 4]);
     try std.testing.expect(vt.kitty.find(8).?.pending == null);
-    vt.clearDirty();
     frame.invalidate();
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[12 * 16 + 4]);
-    vt.cell_px_w = 8;
-    vt.cell_px_h = 8;
+    vt.setPixelSize(8, 8, 0, 0);
     try frame.resize(32, 32);
-    vt.prepareImages();
-    frame.render(&vt, 8, 8, null, 16);
+    frame.draw(&vt, .of(null, 16), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[24 * 32 + 8]);
     try vt.resize(8, 4);
     try frame.resize(64, 32);
-    vt.prepareImages();
-    frame.render(&vt, 8, 8, null, 16);
+    frame.draw(&vt, .of(null, 16), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[16 * 64 + 40]);
 }
 
 test "cached image can be placed again after screen clear and placement deletion" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 4, 20, &storage);
+    var vt = try Term.VtState.init(a, 4, 4, 20);
     defer vt.deinit();
     vt.flags.cursor_visible = false;
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
-    _ = vt.kitty.feed("\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1,q=2;/wAA/w==\x1b\\", .{ .cell_w = 4, .cell_h = 4 }, 4, 4, 0);
+    vt.setPixelSize(4, 4, 0, 0);
+    sendGraphics(&vt, 0, 0, "\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
     var frame = try Frame.init(a, 16, 16);
     defer frame.deinit();
-    vt.prepareImages();
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[0]);
     vt.ed(2);
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xff000000), frame.pixels[0]);
     try std.testing.expectEqual(@as(usize, 0), vt.kitty.placements.items.len);
     try std.testing.expect(vt.kitty.find(8) != null);
     for (0..2) |_| {
-        _ = vt.kitty.feed("\x1b_Ga=p,i=8,C=1,c=1,r=1,q=2;\x1b\\", .{ .cell_w = 4, .cell_h = 4 }, 4, 4, 0);
+        sendGraphics(&vt, 0, 0, "\x1b_Ga=p,i=8,C=1,c=1,r=1,q=2;\x1b\\");
         vt.markDirtyAll();
-        vt.prepareImages();
-        frame.render(&vt, 4, 4, null, 8);
+        frame.draw(&vt, .of(null, 8), .{});
         try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[0]);
-        _ = vt.kitty.feed("\x1b_Ga=d,d=i,i=8,q=2;\x1b\\", .{}, 4, 4, 0);
-        frame.render(&vt, 4, 4, null, 8);
+        sendGraphics(&vt, 0, 0, "\x1b_Ga=d,d=i,i=8,q=2;\x1b\\");
+        frame.draw(&vt, .of(null, 8), .{});
         try std.testing.expectEqual(@as(u32, 0xff000000), frame.pixels[0]);
     }
 }
 
 test "image anchors account for wide glyph wrap padding" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 4, 20, &storage);
+    var vt = try Term.VtState.init(a, 4, 4, 20);
     defer vt.deinit();
     vt.flags.cursor_visible = false;
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
+    vt.setPixelSize(4, 4, 0, 0);
     vt.feedText("ab\u{4e2d}X");
-    _ = vt.kitty.feed("\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\", .{ .row = 0, .col = 2, .cell_w = 4, .cell_h = 4 }, 4, 4, 0);
+    sendGraphics(&vt, 0, 2, "\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\");
     try vt.resize(3, 6);
     var frame = try Frame.init(a, 12, 24);
     defer frame.deinit();
-    vt.prepareImages();
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(i64, 1), vt.kitty.placements.items[0].row - vt.imageBase());
     try std.testing.expectEqual(@as(i32, 0), vt.kitty.placements.items[0].col);
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[4 * 12]);
 }
 
 test "debug overlay paints grid" {
-    if (!Debug.live) return;
+    if (!Debug.live) return error.SkipZigTest;
     const gpa = std.testing.allocator;
-    var dummy: [1]u8 = .{0};
-    var vt = try Term.VtState.init(gpa, 4, 2, 2, &dummy);
+    var vt = try Term.VtState.init(gpa, 4, 2, 2);
     defer vt.deinit();
-    vt.debug_overlay = .{ .grid = true };
+    vt.setPixelSize(8, 8, 0, 0);
+    vt.debug.overlay = .{ .grid = true };
     var frame = try Frame.init(gpa, 4 * 8, 2 * 8);
     defer frame.deinit();
-    frame.render(&vt, 8, 8, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     var found = false;
     for (frame.pixels) |px| {
-        if (px == Debug.col_grid) {
+        if (px == Hud.grid) {
             found = true;
             break;
         }
@@ -1563,65 +1502,55 @@ test "debug overlay paints grid" {
 
 test "graphics repaint after deletion and clip oversized placement" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 2, 2, 8, &storage);
+    var vt = try Term.VtState.init(a, 2, 2, 8);
     defer vt.deinit();
+    vt.setPixelSize(4, 4, 0, 0);
     vt.flags.cursor_visible = false;
     var frame = try Frame.init(a, 8, 8);
     defer frame.deinit();
-    _ = vt.kitty.feed("\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=1073741824,r=1;/wAA/w==\x1b\\", .{}, 2, 2, 0);
-    vt.prepareImages();
-    frame.render(&vt, 4, 4, null, 8);
+    sendGraphics(&vt, 0, 0, "\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=1073741824,r=1;/wAA/w==\x1b\\");
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[0]);
-    vt.clearDirty();
-    _ = vt.kitty.feed("\x1b_Ga=d,d=a,q=2\x1b\\", .{}, 2, 2, 0);
+    sendGraphics(&vt, 0, 0, "\x1b_Ga=d,d=a,q=2\x1b\\");
     vt.markDirtyAll();
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xff000000), frame.pixels[0]);
 }
 
 test "kitty image scrolls with output and returns in scrollback" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 4, 8, &storage);
+    var vt = try Term.VtState.init(a, 4, 4, 8);
     defer vt.deinit();
     vt.flags.cursor_visible = false;
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
+    vt.setPixelSize(4, 4, 0, 0);
     var frame = try Frame.init(a, 16, 16);
     defer frame.deinit();
 
-    _ = vt.kitty.feed("\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=1,r=1;/wAA/w==\x1b\\", .{ .row = 1, .col = 0 }, 4, 4, 0);
-    vt.prepareImages();
-    frame.render(&vt, 4, 4, null, 8);
+    sendGraphics(&vt, 1, 0, "\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=1,r=1;/wAA/w==\x1b\\");
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[4 * 16]);
-    vt.clearDirty();
 
     vt.regionScrollUp(1);
-    vt.prepareImages();
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[0]);
     try std.testing.expectEqual(@as(u32, 0xff000000), frame.pixels[4 * 16]);
-    vt.clearDirty();
 
     vt.regionScrollUp(1);
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xff000000), frame.pixels[0]);
-    vt.clearDirty();
 
     vt.grid().scroll = 2;
     vt.markDirtyAll();
-    vt.prepareImages();
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[4 * 16]);
     try std.testing.expectEqual(@as(u32, 0xff000000), frame.pixels[0]);
 }
 
 test "incremental render after multi-line scroll and image moves matches full render" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 6, 6, 32, &storage);
+    var vt = try Term.VtState.init(a, 6, 6, 32);
     defer vt.deinit();
+    vt.setPixelSize(4, 4, 0, 0);
     vt.flags.cursor_visible = false;
     var frame = try Frame.init(a, 24, 24);
     defer frame.deinit();
@@ -1652,28 +1581,26 @@ test "incremental render after multi-line scroll and image moves matches full re
         }
         switch (step.image) {
             .none => {},
-            .place => _ = vt.kitty.feed("\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=2,r=2;/wAA/w==\x1b\\", .{ .row = 2, .col = 1 }, 6, 6, 0),
-            .delete => _ = vt.kitty.feed("\x1b_Ga=d,d=a,q=2\x1b\\", .{}, 6, 6, 0),
+            .place => sendGraphics(&vt, 2, 1, "\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=2,r=2;/wAA/w==\x1b\\"),
+            .delete => sendGraphics(&vt, 0, 0, "\x1b_Ga=d,d=a,q=2\x1b\\"),
         }
         // Shifts that leave most rows matching must be detected.
         if (step.lines > 0 and step.lines <= 3 and frame.prev.len != 0) {
             try std.testing.expectEqual(@as(i32, step.lines), scrollDelta(&vt, frame.prev, 6, 6));
         }
-        vt.prepareImages();
-        frame.render(&vt, 4, 4, null, 8);
-        vt.clearDirty();
+        frame.draw(&vt, .of(null, 8), .{});
         fresh.invalidate();
         fresh.forgetPrev();
-        fresh.render(&vt, 4, 4, null, 8);
+        fresh.draw(&vt, .of(null, 8), .{});
         try std.testing.expectEqualSlices(u32, fresh.pixels, frame.pixels);
     }
 }
 
 test "static images are not re-blitted yet match full renders through edits scrolls and id reuse" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 6, 6, 32, &storage);
+    var vt = try Term.VtState.init(a, 6, 6, 32);
     defer vt.deinit();
+    vt.setPixelSize(4, 4, 0, 0);
     vt.flags.cursor_visible = false;
     var frame = try Frame.init(a, 24, 24);
     defer frame.deinit();
@@ -1710,8 +1637,7 @@ test "static images are not re-blitted yet match full renders through edits scro
         .{ .lines = 1 },
         .{ .blank_lines = 2 },
     };
-    frame.render(&vt, 4, 4, null, 8);
-    vt.clearDirty();
+    frame.draw(&vt, .of(null, 8), .{});
     var n: u8 = 0;
     for (steps, 0..) |step, i| {
         errdefer std.debug.print("step {d}: {any}\n", .{ i, step });
@@ -1721,7 +1647,7 @@ test "static images are not re-blitted yet match full renders through edits scro
                 const g = vt.grid();
                 g.cursor.row = pl.row;
                 g.cursor.col = 1;
-                _ = vt.kitty.feed(pl.seq, .{ .row = pl.row, .col = 1, .base = @intCast(vt.imageBase()), .cell_w = 4, .cell_h = 4 }, 6, 6, 0);
+                sendGraphics(&vt, pl.row, 1, pl.seq);
             },
             .edit => |e| {
                 put(&vt, e.row, e.col, e.cp);
@@ -1740,23 +1666,21 @@ test "static images are not re-blitted yet match full renders through edits scro
             },
             .idle => expect_rows = 0,
         }
-        vt.prepareImages();
-        frame.render(&vt, 4, 4, null, 8);
-        vt.clearDirty();
+        frame.draw(&vt, .of(null, 8), .{});
         // An edit under a static image repaints only its own row.
         if (expect_rows) |rows| try std.testing.expectEqual(rows * 4, frame.dirty_h);
         fresh.invalidate();
         fresh.forgetPrev();
-        fresh.render(&vt, 4, 4, null, 8);
+        fresh.draw(&vt, .of(null, 8), .{});
         try std.testing.expectEqualSlices(u32, fresh.pixels, frame.pixels);
     }
 }
 
 test "scrolling the cursor out from under an image leaves no inverted pixels" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 6, 6, 32, &storage);
+    var vt = try Term.VtState.init(a, 6, 6, 32);
     defer vt.deinit();
+    vt.setPixelSize(4, 4, 0, 0);
     var frame = try Frame.init(a, 24, 24);
     defer frame.deinit();
     var fresh = try Frame.init(a, 24, 24);
@@ -1768,26 +1692,24 @@ test "scrolling the cursor out from under an image leaves no inverted pixels" {
         for (0..5) |c| vt.printCodepoint('a' + @as(u21, @intCast((r * 5 + c) % 26)));
     }
     // Opaque image over row 2; the cursor sits beneath it.
-    _ = vt.kitty.feed("\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=3,r=1,q=2;/wAA/w==\x1b\\", .{ .row = 2, .col = 0, .cell_w = 4, .cell_h = 4 }, 6, 6, 0);
+    sendGraphics(&vt, 2, 0, "\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=3,r=1,q=2;/wAA/w==\x1b\\");
     vt.grid().cursor = .{ .row = 2, .col = 1 };
     vt.grid().wrap_pending = false;
     for (0..3) |step| {
         if (step != 0) vt.regionScrollUp(1);
-        vt.prepareImages();
-        frame.render(&vt, 4, 4, null, 8);
-        vt.clearDirty();
+        frame.draw(&vt, .of(null, 8), .{});
         fresh.invalidate();
         fresh.forgetPrev();
-        fresh.render(&vt, 4, 4, null, 8);
+        fresh.draw(&vt, .of(null, 8), .{});
         try std.testing.expectEqualSlices(u32, fresh.pixels, frame.pixels);
     }
 }
 
 test "incremental render matches full render across style compactions and recolors" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 6, 4, 8, &storage);
+    var vt = try Term.VtState.init(a, 6, 4, 8);
     defer vt.deinit();
+    vt.setPixelSize(4, 4, 0, 0);
     vt.flags.cursor_visible = false;
     vt.styles.limit = 8;
     var frame = try Frame.init(a, 24, 16);
@@ -1804,20 +1726,19 @@ test "incremental render matches full render across style compactions and recolo
             const g = vt.grid();
             g.cursor = .{ .row = rnd.uintLessThan(u16, 4), .col = rnd.uintLessThan(u16, 6) };
             g.wrap_pending = false;
-            g.fg = .{ .r = rnd.int(u8), .g = rnd.int(u8), .b = rnd.int(u8) };
-            g.attrs.fg_explicit = rnd.boolean();
-            g.bg = .{ .r = rnd.uintLessThan(u8, 4), .g = 0, .b = 0 };
-            g.attrs.bg_explicit = rnd.boolean();
+            g.pen.fg = .{ .r = rnd.int(u8), .g = rnd.int(u8), .b = rnd.int(u8) };
+            g.pen.attrs.fg_explicit = rnd.boolean();
+            g.pen.bg = .{ .r = rnd.uintLessThan(u8, 4), .g = 0, .b = 0 };
+            g.pen.attrs.bg_explicit = rnd.boolean();
             const gen = vt.styles.gen;
             vt.printCodepoint('a' + rnd.uintLessThan(u8, 3));
             if (vt.styles.gen != gen) compactions += 1;
         }
         if (step % 25 == 24) vt.setDefaultColor(step % 50 == 24, .{ .r = 9, .g = 9, .b = @intCast(step % 256) });
-        frame.render(&vt, 4, 4, null, 8);
-        vt.clearDirty();
+        frame.draw(&vt, .of(null, 8), .{});
         fresh.invalidate();
         fresh.forgetPrev();
-        fresh.render(&vt, 4, 4, null, 8);
+        fresh.draw(&vt, .of(null, 8), .{});
         try std.testing.expectEqualSlices(u32, fresh.pixels, frame.pixels);
     }
     try std.testing.expect(compactions > 10);
@@ -1825,56 +1746,50 @@ test "incremental render matches full render across style compactions and recolo
 
 test "a compaction that hands a dead style's id to a new one repaints" {
     const a = std.testing.allocator;
-    var storage: [4096]u8 = undefined;
-    var vt = try Term.VtState.init(a, 2, 1, 1, &storage);
+    var vt = try Term.VtState.init(a, 2, 1, 1);
     defer vt.deinit();
+    vt.setPixelSize(4, 4, 0, 0);
     vt.flags.cursor_visible = false;
     var frame = try Frame.init(a, 8, 4);
     defer frame.deinit();
     var fresh = try Frame.init(a, 8, 4);
     defer fresh.deinit();
     const g = vt.grid();
-    g.bg = .{ .r = 200, .g = 0, .b = 0 };
+    g.pen.bg = .{ .r = 200, .g = 0, .b = 0 };
     vt.printCodepoint('a');
     const first = vt.grid().cellAt(0, 0);
-    frame.render(&vt, 4, 4, null, 8);
-    vt.clearDirty();
+    frame.draw(&vt, .of(null, 8), .{});
     // Same character in another style; the old style dies and the
     // compaction gives its id to the new one: same cell bits as the
     // frame's snapshot, different colors.
     g.cursor.col = 0;
     g.wrap_pending = false;
-    g.bg = .{ .r = 0, .g = 0, .b = 200 };
+    g.pen.bg = .{ .r = 0, .g = 0, .b = 200 };
     vt.printCodepoint('a');
     vt.styles.compact();
     try std.testing.expectEqual(first, vt.grid().cellAt(0, 0));
-    frame.render(&vt, 4, 4, null, 8);
-    fresh.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
+    fresh.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqualSlices(u32, fresh.pixels, frame.pixels);
 }
 
 test "a combining mark draws over its base cell" {
     const a = std.testing.allocator;
-    const io = std.testing.io;
-    const file = std.Io.Dir.openFileAbsolute(io, "/usr/share/fonts/TTF/DejaVuSansMono.ttf", .{}) catch return error.SkipZigTest;
-    defer file.close(io);
-    const n = try file.length(io);
-    const bytes = try a.alloc(u8, n);
-    defer a.free(bytes);
-    _ = try file.readPositionalAll(io, bytes, 0);
+    const font = try @import("testfonts.zig").load("DejaVu Sans Mono", .{});
+    defer font.deinit(a);
     var ctx = try Type.Context.init(a, .{ .atlas_width = 256, .atlas_height = 256, .cache_capacity = 64 });
     defer ctx.deinit();
-    _ = try ctx.addFont(bytes, .{});
-    var storage: [16]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 1, 1, &storage);
+    _ = try ctx.addFont(font.bytes, .{ .index = font.index });
+    var vt = try Term.VtState.init(a, 4, 1, 1);
     defer vt.deinit();
+    vt.setPixelSize(10, 22, 0, 0);
     vt.flags.cursor_visible = false;
     var frame = try Frame.init(a, 4 * 10, 22);
     defer frame.deinit();
     // "e" and "e" + acute: the accent adds ink above the e, in its cell.
     vt.feedText("ee\u{301}");
     try std.testing.expect(vt.cell(0, 1).isCluster());
-    frame.render(&vt, 10, 22, &ctx, 16);
+    frame.draw(&vt, .of(&ctx, 16), .{});
     const bg = Frame.pack(vt.scheme.bg);
     var ink: [2]u32 = .{ 0, 0 };
     for (0..2) |c| {
@@ -1888,44 +1803,30 @@ test "a combining mark draws over its base cell" {
 
 test "reverse mode repaints previously rendered cells" {
     const a = std.testing.allocator;
-    var storage: [32]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 2, 4, &storage);
+    var vt = try Term.VtState.init(a, 4, 2, 4);
     defer vt.deinit();
+    vt.setPixelSize(4, 4, 0, 0);
     vt.flags.cursor_visible = false;
     vt.feedText("hello");
     var frame = try Frame.init(a, 16, 8);
     defer frame.deinit();
     var fresh = try Frame.init(a, 16, 8);
     defer fresh.deinit();
-    frame.render(&vt, 4, 4, null, 8);
-    vt.clearDirty();
+    frame.draw(&vt, .of(null, 8), .{});
     for ([_]bool{ true, false }) |enabled| {
         vt.setPrivate(&.{5}, enabled);
-        frame.render(&vt, 4, 4, null, 8);
+        frame.draw(&vt, .of(null, 8), .{});
         fresh.invalidate();
-        fresh.render(&vt, 4, 4, null, 8);
+        fresh.draw(&vt, .of(null, 8), .{});
         try std.testing.expectEqualSlices(u32, fresh.pixels, frame.pixels);
-        vt.clearDirty();
     }
-}
-
-test "cursor follows padded wide glyph during reflow" {
-    const a = std.testing.allocator;
-    var storage: [32]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 4, 16, &storage);
-    defer vt.deinit();
-    vt.feedText("ab\u{754c}");
-    try vt.resize(3, 4);
-    vt.feedText("Z");
-    try std.testing.expectEqual(@as(u21, 0), vt.grid().cellAt(1, 1).codepoint);
-    try std.testing.expectEqual(@as(u21, 'Z'), vt.grid().cellAt(1, 2).codepoint);
 }
 
 test "scrolling does not leave selection painted at old content position" {
     const a = std.testing.allocator;
-    var storage: [32]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 4, 16, &storage);
+    var vt = try Term.VtState.init(a, 4, 4, 16);
     defer vt.deinit();
+    vt.setPixelSize(4, 4, 0, 0);
     vt.flags.cursor_visible = false;
     vt.feedText("AAAABBBBCCCCDDDD");
     var frame = try Frame.init(a, 16, 16);
@@ -1934,70 +1835,44 @@ test "scrolling does not leave selection painted at old content position" {
     defer fresh.deinit();
     var sel: Select.State = .{};
     sel.begin(1, 2);
-    frame.renderSel(&vt, 4, 4, null, 8, sel);
-    vt.clearDirty();
+    frame.draw(&vt, .of(null, 8), sel);
     vt.regionScrollUp(1);
-    frame.renderSel(&vt, 4, 4, null, 8, sel);
-    fresh.renderSel(&vt, 4, 4, null, 8, sel);
+    frame.draw(&vt, .of(null, 8), sel);
+    fresh.draw(&vt, .of(null, 8), sel);
     try std.testing.expectEqualSlices(u32, fresh.pixels, frame.pixels);
-}
-
-test "reflow retains styled spaces" {
-    const a = std.testing.allocator;
-    var storage: [32]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 4, 16, &storage);
-    defer vt.deinit();
-    vt.grid().bg = .{ .r = 200, .g = 0, .b = 0 };
-    vt.feedText(" ");
-    vt.grid().bg = vt.scheme.bg;
-    try vt.resize(5, 4);
-    try std.testing.expectEqual(@as(u8, 200), vt.styleOf(vt.grid().cellAt(0, 0)).bg.r);
-}
-
-test "shrinking height keeps cursor content" {
-    const a = std.testing.allocator;
-    var storage: [32]u8 = undefined;
-    var vt = try Term.VtState.init(a, 4, 4, 16, &storage);
-    defer vt.deinit();
-    vt.feedText("AAAABBBBCCCCDDDD");
-    try vt.resize(4, 2);
-    try std.testing.expectEqual(@as(u21, 'D'), vt.grid().cellAt(vt.cursor().row, 0).codepoint);
-    try std.testing.expect(vt.grid().wrap_pending);
 }
 
 test "height shrink keeps graphics anchored to the retained text" {
     const a = std.testing.allocator;
-    var vt = try Term.VtState.init(a, 4, 4, 16, &.{});
+    var vt = try Term.VtState.init(a, 4, 4, 16);
     defer vt.deinit();
+    vt.setPixelSize(4, 4, 0, 0);
     vt.flags.cursor_visible = false;
     vt.feedText("AAAABBBBCCCCDDDD");
     const pixels = try a.dupe(u8, &.{ 255, 0, 0, 255 });
-    vt.kitty.placeBitmap(pixels, 1, 1, .{ .row = 3 }, 0, 1, 1);
+    try std.testing.expect(vt.kitty.placeImage(.{ .id = 0, .width = 1, .height = 1, .rgba = pixels }, .{ .row = 3 }, 0));
     try vt.resize(4, 2);
     try std.testing.expectEqual(@as(i64, 3), vt.kitty.placements.items[0].row);
     try std.testing.expectEqual(@as(i64, 2), vt.imageBase());
     var frame = try Frame.init(a, 16, 8);
     defer frame.deinit();
-    vt.prepareImages();
-    frame.render(&vt, 4, 4, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(@as(u32, 0xffff0000), frame.pixels[4 * frame.width]);
 }
 
 test "kitty unicode placeholders paint their cell of a virtual placement" {
-    const Ring = @import("circbuffer.zig");
     const a = std.testing.allocator;
     var ring = try Ring.CircBuffer.create(a, 4096);
     defer ring.destroy();
     ring.exact = true;
-    var vt = try Term.VtState.init(a, 4, 3, 20, ring.storage);
+    var vt = try Term.VtState.init(a, 4, 3, 20);
     defer vt.deinit();
     vt.flags.cursor_visible = false;
-    vt.cell_px_w = 4;
-    vt.cell_px_h = 4;
+    vt.setPixelSize(4, 4, 0, 0);
     const feed = struct {
         fn go(r: *Ring.CircBuffer, t: *Term.VtState, bytes: []const u8) void {
-            Ring.append(r, bytes);
-            r.drain(t.sink(), true);
+            r.append(bytes);
+            r.drain(t.sink(), .pressure);
         }
     }.go;
     // 2x1 image, red then blue: in 2x1 cells each cell shows one pixel; in
@@ -2018,14 +1893,15 @@ test "kitty unicode placeholders paint their cell of a virtual placement" {
             return f.pixels[y * f.width + x];
         }
     }.px;
-    // Not decoded yet: the cells draw nothing (and no tofu glyph).
-    frame.render(&vt, 4, 4, null, 8);
+    // Decoding in the background: not decoded yet, the cells draw nothing
+    // (and no tofu glyph).
+    vt.decodeImagesInBackground();
+    frame.draw(&vt, .of(null, 8), .{});
     const bg = at(&frame, 1, 1);
     try std.testing.expect(bg != red and bg != blue);
     // The decode changes no cell; the rows must repaint anyway.
-    vt.prepareImages();
-    vt.clearDirty();
-    frame.render(&vt, 4, 4, null, 8);
+    _ = vt.kitty.finishDecodes();
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(red, at(&frame, 1, 1));
     try std.testing.expectEqual(blue, at(&frame, 5, 2));
     try std.testing.expectEqual(red, at(&frame, 3, 5));
@@ -2040,18 +1916,18 @@ test "kitty unicode placeholders paint their cell of a virtual placement" {
 }
 
 test "detected URLs are underlined, also on rows whose cells did not change" {
-    const Ring = @import("circbuffer.zig");
     const a = std.testing.allocator;
     var ring = try Ring.CircBuffer.create(a, 4096);
     defer ring.destroy();
     ring.exact = true;
-    var vt = try Term.VtState.init(a, 12, 3, 20, ring.storage);
+    var vt = try Term.VtState.init(a, 12, 3, 20);
     defer vt.deinit();
+    vt.setPixelSize(4, 8, 0, 0);
     vt.flags.cursor_visible = false;
     const feed = struct {
         fn go(r: *Ring.CircBuffer, t: *Term.VtState, bytes: []const u8) void {
-            Ring.append(r, bytes);
-            r.drain(t.sink(), true);
+            r.append(bytes);
+            r.drain(t.sink(), .pressure);
         }
     }.go;
     const at = struct {
@@ -2064,13 +1940,12 @@ test "detected URLs are underlined, also on rows whose cells did not change" {
     var frame = try Frame.init(a, 48, 24);
     defer frame.deinit();
     feed(&ring, &vt, "abcdefghijklmnop");
-    frame.render(&vt, 4, 8, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     const bg = at(&frame, 0, 0);
     try std.testing.expectEqual(bg, at(&frame, 0, 8 + 6));
-    vt.clearDirty();
     // Rewriting the soft-wrapped row 0 makes the untouched row 1 part of a URL.
     feed(&ring, &vt, "\x1b[1;1Hzzz http://a");
-    frame.render(&vt, 4, 8, null, 8);
+    frame.draw(&vt, .of(null, 8), .{});
     try std.testing.expectEqual(bg, at(&frame, 0, 6));
     try std.testing.expect(at(&frame, 4 * 4, 6) != bg);
     try std.testing.expect(at(&frame, 0, 8 + 6) != bg);

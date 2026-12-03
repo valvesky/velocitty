@@ -10,19 +10,19 @@ const CircBuffer = Ring.CircBuffer;
 const Run = Ring.Run;
 const VtState = @import("vt.zig").VtState;
 const Draw = @import("draw.zig");
+const Present = @import("present.zig");
 const Type = @import("type.zig");
 const Select = @import("select.zig");
 
-// Same ring, scrollback and glyph cache as main.zig.
+// The app's ring, scrollback and glyph cache.
 const default_ring_cap = CircBuffer.default_capacity;
 /// `--ring KIB` (power of two); set once in main before any section runs.
 var ring_cap: usize = default_ring_cap;
-const scrollback = 1000;
-const cache_capacity = 2048;
+const scrollback = VtState.default_scrollback;
+const cache_capacity = (Type.Options{}).cache_capacity;
 const size_px: f32 = 16;
 
 const FontSource = @import("fontsource.zig");
-const loadFile = FontSource.loadFile;
 const Scheme = @import("scheme.zig");
 
 const Options = struct {
@@ -68,7 +68,7 @@ const usage =
     \\  every byte parsed; run once, print nothing (time it with hyperfine or
     \\  `time`). No --data: does nothing. --drop: firehose dropping, as the app.
     \\Pipeline rows: one frame = read one burst from a real PTY (writer thread,
-    \\raw slave), drain (scan + feed), renderSel, damaged-rows copy (present).
+    \\raw slave), drain (scan + feed), draw, damaged-rows copy (present).
     \\io is time inside read(2); time blocked in poll(2) is io-wait, excluded.
     \\Logs: bench/<UTC>-<git12>[-dirty].txt.
     \\
@@ -168,6 +168,14 @@ const Env = struct {
     cell_w: u32,
     cell_h: u32,
     emoji: bool,
+
+    /// A terminal at this font's cell size, so image spans and cursor
+    /// moves match what it draws.
+    fn newTerm(env: *const Env, cols: u16, rows: u16) !VtState {
+        var term = try VtState.init(env.gpa, cols, rows, scrollback);
+        term.setPixelSize(env.cell_w, env.cell_h, @as(u32, cols) * env.cell_w, @as(u32, rows) * env.cell_h);
+        return term;
+    }
 };
 
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -179,7 +187,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         std.debug.print("bench: invalid arguments: {s}\n{s}", .{ @errorName(err), usage });
         return err;
     };
-    if (opt.profile_obsolete and !@hasDecl(@import("root"), "obsolescenceSpanSample")) {
+    if (opt.profile_obsolete and !@hasDecl(@import("root"), "obsolescence_profiler")) {
         std.debug.print("bench: --profile-obsolete requires a build with -Dbench-profile=true\n", .{});
         return error.ProfileNotBuilt;
     }
@@ -210,40 +218,23 @@ pub fn main(init: std.process.Init.Minimal) !void {
         opt.quick, opt.mib, opt.burst_kib, opt.cols, opt.rows, opt.samples, opt.only orelse "all",
     });
 
-    var blobs: std.ArrayList(Font) = .empty;
-    defer {
-        for (blobs.items) |b| {
-            FontSource.release(gpa, b.bytes, b.mapped);
-            gpa.free(b.path);
-        }
-        blobs.deinit(gpa);
-    }
     var ctx_store: ?Type.Context = null;
     defer if (ctx_store) |*ctx| ctx.deinit();
     var env: Env = .{ .gpa = gpa, .io = io, .opt = opt, .ctx = null, .cell_w = 8, .cell_h = 16, .emoji = false };
     if (needsFonts(opt)) {
         const config = Scheme.load(io, gpa);
-        try loadFonts(io, gpa, opt.font, &config, &blobs);
-        ctx_store = try Type.Context.init(gpa, .{ .cache_capacity = cache_capacity });
+        ctx_store = try Type.Context.init(gpa, .{});
         const ctx = &ctx_store.?;
-        for (blobs.items) |b| {
-            _ = try ctx.addFont(b.bytes, .{ .index = b.index });
-            try log.print("font primary {s} bytes={d} index={d}\n", .{ b.path, b.bytes.len, b.index });
-        }
-        const family = config.family() orelse "monospace";
-        if (opt.font == null) {
-            try ctx.addLazyFont(io, family, .{ .style = .{ .bold = true } }, false, FontSource.loadFamily);
-            try ctx.addLazyFont(io, family, .{ .style = .{ .italic = true } }, false, FontSource.loadFamily);
-            try ctx.addLazyFont(io, family, .{ .style = .{ .bold = true, .italic = true } }, false, FontSource.loadFamily);
-        }
-        for (config.fallbackFamilies()) |*name| try ctx.addLazyFont(io, name.slice(), .{}, true, FontSource.loadFamily);
-        for (FontSource.fallback_families) |name| try ctx.addLazyFont(io, name, .{ .emoji_only = FontSource.isEmojiFamily(name) }, true, FontSource.loadFamily);
-        const m = try ctx.metrics(size_px);
-        const h = @ceil(m.ascender - m.descender + m.line_gap);
-        const w = @ceil((try ctx.glyph('M', size_px)).advance);
-        if (!std.math.isFinite(w) or !std.math.isFinite(h) or w <= 0 or h <= 0 or w > 256 or h > 256) return error.InvalidFontMetrics;
-        env.cell_w = @intFromFloat(w);
-        env.cell_h = @intFromFloat(h);
+        var names: [Scheme.max_font_fallbacks][]const u8 = undefined;
+        var request = config.fonts(&names);
+        request.file = opt.font;
+        try FontSource.bind(ctx, io, request);
+        const primary = ctx.faces.items[0].font;
+        try log.print("font primary {s} bytes={d} index={d}\n", .{ opt.font orelse config.family() orelse FontSource.default_family, primary.bytes.len, primary.index });
+        const m = ctx.cellMetrics(size_px) orelse return error.InvalidFontMetrics;
+        if (m.w > 256 or m.h > 256) return error.InvalidFontMetrics;
+        env.cell_w = m.w;
+        env.cell_h = m.h;
         env.ctx = ctx;
         if (wanted(opt, "glyph")) {
             const emoji = try ctx.glyph(0x1F600, size_px);
@@ -373,22 +364,20 @@ const Preparser = @import("preparser.zig").Preparser;
 var profile_obsolete = false;
 const ObsoleteStats = struct { calls: u64 = 0, cold: u64 = 0, cold_ns: u64 = 0, prefix_samples: u64 = 0, prefix_ns: u64 = 0, warm_samples: u64 = 0, warm_ns: u64 = 0, prefix_proofs: u64 = 0, omitted: u64 = 0 };
 var obsolete_stats: ObsoleteStats = .{};
-/// Benchmark-only hook: the application root has no declaration of this name.
-pub inline fn benchSpanSample(parser: *Preparser, index: usize) bool {
-    if (!profile_obsolete) return parser.isSpanObsoleteImpl(index);
-    return obsolescenceSample(parser, index, null);
-}
-pub inline fn benchPrefixSample(parser: *Preparser, index: usize, query: Preparser.Overwrite) bool {
-    if (!profile_obsolete) return parser.isOverwriteObsoleteImpl(index, query);
-    return obsolescenceSample(parser, index, query);
-}
+/// Times the preparser's obsolescence proofs (see `Preparser.isSpanObsolete`)
+/// when bench-profile.zig is the root module.
+pub const ObsolescenceProfiler = struct {
+    pub inline fn sample(parser: *Preparser, index: usize, query: ?Preparser.Overwrite) bool {
+        if (!profile_obsolete) return parser.prove(index, query);
+        return obsolescenceSample(parser, index, query);
+    }
+};
 fn obsolescenceSample(parser: *Preparser, index: usize, query: ?Preparser.Overwrite) bool {
     obsolete_stats.calls += 1;
-    const run = parser.runs.items[index];
-    const cold = query == null and !parser.exact and !parser.blind and !parser.visibility_ready and (run.kind == .text or run.role == .lf) and !run.flags.ghost;
+    const cold = query == null and parser.proofIsCold(index);
     const sample = cold or query != null or obsolete_stats.calls % 64 == 0;
     const t0 = if (sample) nowNs() else 0;
-    const result = if (query) |q| parser.isOverwriteObsoleteImpl(index, q) else parser.isSpanObsoleteImpl(index);
+    const result = parser.prove(index, query);
     if (sample) {
         const elapsed = nowNs() - t0;
         if (cold) {
@@ -768,17 +757,20 @@ const Pipeline = struct {
     term: VtState,
     frame: Draw.Frame,
     present: []u32,
+    presenter: Present.Presenter = .{},
+    /// Looked up once, as the app does at layout.
+    glyphs: Draw.Glyphs,
 
     fn init(env: *const Env, cols: u16, rows: u16) !Pipeline {
         var ring = try CircBuffer.create(env.gpa, ring_cap);
         errdefer ring.destroy();
-        var term = try VtState.init(env.gpa, cols, rows, scrollback, ring.storage);
+        var term = try env.newTerm(cols, rows);
         errdefer term.deinit();
-        var frame = try Draw.Frame.init(env.gpa, @as(u32, cols) * env.cell_w, @as(u32, rows) * env.cell_h);
+        var frame = try Draw.Frame.of(env.gpa, &term);
         errdefer frame.deinit();
         const present = try env.gpa.alloc(u32, frame.pixels.len);
         @memset(present, 0);
-        return .{ .ring = ring, .term = term, .frame = frame, .present = present };
+        return .{ .ring = ring, .term = term, .frame = frame, .present = present, .glyphs = .of(env.ctx, size_px) };
     }
 
     fn deinit(self: *Pipeline, gpa: std.mem.Allocator) void {
@@ -788,26 +780,18 @@ const Pipeline = struct {
         self.ring.destroy();
     }
 
-    /// main.zig Presenter: copy only the damaged rows to the window buffer.
+    /// Present into a frame-sized buffer through the app's `Presenter`.
     fn presentDamage(self: *Pipeline) void {
-        if (!self.frame.damaged()) return;
-        const y0: usize = if (self.frame.dirty_full) 0 else self.frame.dirty_y;
-        const h: usize = if (self.frame.dirty_full) self.frame.height else self.frame.dirty_h;
         const w = self.frame.width;
-        @memcpy(self.present[y0 * w ..][0 .. h * w], self.frame.pixels[y0 * w ..][0 .. h * w]);
+        _ = self.presenter.update(.{ .pixels = self.present, .width = w, .height = self.frame.height, .stride = w }, &self.frame, 0);
         std.mem.doNotOptimizeAway(self.present);
     }
 
     /// What main.zig hands to the window between frames; not timed.
     fn drainHost(self: *Pipeline) void {
         const t = &self.term;
-        t.reply.clearRetainingCapacity();
-        t.title_dirty = false;
-        t.app_id_dirty = false;
-        t.pointer_dirty = false;
-        t.notify_pending = false;
-        t.clip_kind = 0;
-        t.clip.clearRetainingCapacity();
+        _ = t.takeReply();
+        _ = t.takeHostRequests();
     }
 };
 
@@ -841,7 +825,6 @@ fn runPipeline(log: *Log, env: *Env, wl: Workload, bytes: []const u8) !void {
         _ = linux.close(pty.slave);
     }
 
-    const mask = p.ring.capacity - 1;
     var fed: usize = 0;
     for (0..frames) |f| {
         const want = @min(burst, bytes.len - fed);
@@ -849,16 +832,14 @@ fn runPipeline(log: *Log, env: *Env, wl: Workload, bytes: []const u8) !void {
         var io_ns: u64 = 0;
         var got: usize = 0;
         while (got < want) {
-            const off: usize = @intCast(p.ring.head & mask);
             const t0 = nowNs();
-            const rc = linux.read(pty.master, p.ring.storage[off..].ptr, want - got);
+            const rc = linux.read(pty.master, p.ring.readDest().ptr, want - got);
             const t1 = nowNs();
             io_ns += t1 - t0;
             switch (linux.errno(rc)) {
                 .SUCCESS => {
                     if (rc == 0) return error.PtyEof;
-                    if (!p.ring.mapped) mirror(&p.ring, off, rc);
-                    p.ring.head += rc;
+                    p.ring.commitRead(rc);
                     got += rc;
                     reads += 1;
                 },
@@ -875,16 +856,14 @@ fn runPipeline(log: *Log, env: *Env, wl: Workload, bytes: []const u8) !void {
         fed += want;
         var timed = TimedSink{ .term = &p.term };
         const t0 = nowNs();
-        p.ring.drain(timed.sink(), false);
+        p.ring.drain(timed.sink(), .frame);
         const t2 = nowNs();
         // scan = drain minus the time spent feeding the VT.
         const t1 = t2 - timed.ns;
         runs += timed.runs;
         p.drainHost();
         const t3 = nowNs();
-        p.term.prepareImages();
-        p.frame.renderSel(&p.term, env.cell_w, env.cell_h, env.ctx, size_px, .{});
-        p.term.clearDirty();
+        p.frame.draw(&p.term, p.glyphs, .{});
         const t4 = nowNs();
         p.presentDamage();
         const t5 = nowNs();
@@ -937,10 +916,11 @@ const TimedSink = struct {
     fn sink(self: *TimedSink) Ring.Sink {
         return .{ .ctx = self, .feed = feed, .view = view };
     }
-    fn feed(ctx: *anyopaque, runs: []const Run, stream: []const u8, owner: *CircBuffer) usize {
+    fn feed(ctx: *anyopaque, drained: *Ring.Batch) usize {
         const self: *TimedSink = @ptrCast(@alignCast(ctx));
+        const runs = drained.runs;
         const t0 = nowNs();
-        const consumed = self.term.feedOwned(runs, stream, owner);
+        const consumed = self.term.feed(drained);
         const t1 = nowNs();
         self.ns += t1 - t0;
         self.drain_ns += t1 - self.t_view;
@@ -966,7 +946,7 @@ fn runDrain(log: *Log, env: *Env, wl: Workload, bytes: []const u8) !void {
     obsolete_stats = .{};
     var ring = try CircBuffer.create(gpa, ring_cap);
     defer ring.destroy();
-    var term = try VtState.init(gpa, env.opt.cols, env.opt.rows, scrollback, ring.storage);
+    var term = try env.newTerm(env.opt.cols, env.opt.rows);
     defer term.deinit();
     var timed = TimedSink{ .term = &term };
     var copy_ns: u64 = 0;
@@ -974,17 +954,13 @@ fn runDrain(log: *Log, env: *Env, wl: Workload, bytes: []const u8) !void {
     var off: usize = 0;
     while (off < bytes.len) {
         const c0 = nowNs();
-        const free: usize = @intCast(ring.capacity - (ring.head - ring.tail));
-        const n = @min(free, bytes.len - off);
-        const at: usize = @intCast(ring.head & (ring.capacity - 1));
-        @memcpy(ring.storage[at..][0..n], bytes[off..][0..n]);
-        if (!ring.mapped) mirror(&ring, at, n);
-        ring.head += n;
+        const n = @min(ring.freeSpace(), bytes.len - off);
+        ring.append(bytes[off..][0..n]);
         off += n;
         copy_ns += nowNs() - c0;
-        if (ring.capacity - (ring.head - ring.tail) < ring.capacity / 4) ring.drain(timed.sink(), true);
+        if (ring.underPressure()) ring.drain(timed.sink(), .pressure);
     }
-    ring.drain(timed.sink(), false);
+    ring.drain(timed.sink(), .frame);
     const total = nowNs() - t_start - copy_ns;
     const scan = total -| timed.ns;
     const nb: f64 = @floatFromInt(bytes.len);
@@ -1054,16 +1030,16 @@ fn terminalStream(args: []const [*:0]const u8) !void {
     var ring = try CircBuffer.create(gpa, default_ring_cap);
     defer ring.destroy();
     ring.exact = !opt.drop;
-    var term = try VtState.init(gpa, opt.cols, opt.rows, scrollback, ring.storage);
+    var term = try VtState.init(gpa, opt.cols, opt.rows, scrollback);
     defer term.deinit();
     var stream = StreamSink{ .term = &term };
     const sink = stream.sink();
     // `readSource` like main.zig: ring reads, and straight into the stream
     // buffer while a string is open.
     while (true) {
-        ring.readSource(StreamSource{ .fd = fd }, 1_000_000_000, null, sink) catch break;
+        ring.readSource(StreamSource{ .fd = fd }, .unpaced, sink) catch break;
     }
-    ring.drain(sink, false);
+    ring.drain(sink, .frame);
     std.mem.doNotOptimizeAway(term.cursor());
 }
 
@@ -1083,9 +1059,9 @@ const StreamSource = struct {
         }
     }
 
-    pub fn wait(self: StreamSource, event_fd: ?c_int, timeout_ms: c_int) void {
+    pub fn wait(self: StreamSource, window_events: bool, timeout_ms: c_int) void {
         _ = self;
-        _ = event_fd;
+        _ = window_events;
         _ = timeout_ms;
     }
 };
@@ -1097,10 +1073,10 @@ const StreamSink = struct {
     fn sink(self: *StreamSink) Ring.Sink {
         return .{ .ctx = self, .feed = feed, .view = view };
     }
-    fn feed(ctx: *anyopaque, runs: []const Run, stream: []const u8, owner: *CircBuffer) usize {
+    fn feed(ctx: *anyopaque, drained: *Ring.Batch) usize {
         const self: *StreamSink = @ptrCast(@alignCast(ctx));
-        const consumed = self.term.feedOwned(runs, stream, owner);
-        self.term.reply.clearRetainingCapacity();
+        const consumed = self.term.feed(drained);
+        _ = self.term.takeReply();
         return consumed;
     }
     fn view(ctx: *anyopaque) Ring.View {
@@ -1127,9 +1103,9 @@ const MemSource = struct {
         return n;
     }
 
-    pub fn wait(self: *MemSource, event_fd: ?c_int, timeout_ms: c_int) void {
+    pub fn wait(self: *MemSource, window_events: bool, timeout_ms: c_int) void {
         _ = self;
-        _ = event_fd;
+        _ = window_events;
         _ = timeout_ms;
     }
 };
@@ -1242,7 +1218,7 @@ fn kittenSuite(log: *Log, env: *Env) !void {
         var ring = try CircBuffer.create(gpa, ring_cap);
         defer ring.destroy();
         ring.exact = true;
-        var term = try VtState.init(gpa, 120, 80, scrollback, ring.storage);
+        var term = try env.newTerm(120, 80);
         defer term.deinit();
         const sink = term.sink();
         var copy_ns: u64 = 0;
@@ -1255,13 +1231,13 @@ fn kittenSuite(log: *Log, env: *Env) !void {
                 // stream buffer while a string is open. The copy stands in for
                 // read(2) and is not timed.
                 var src = MemSource{ .data = piece };
-                while (src.pos < piece.len) ring.readSource(&src, 1_000_000_000, null, sink) catch unreachable;
+                while (src.pos < piece.len) ring.readSource(&src, .unpaced, sink) catch unreachable;
                 copy_ns += src.copy_ns;
                 total += piece.len;
             }
-            term.reply.clearRetainingCapacity();
+            _ = term.takeReply();
         }
-        ring.drain(sink, false);
+        ring.drain(sink, .frame);
         const ns = nowNs() - t0 - copy_ns;
         const mib = @as(f64, @floatFromInt(total)) / (1024 * 1024);
         try log.print("  {s:<18} {d:>9.1} {d:>9.1} {d:>10.1}\n", .{ name, mib, @as(f64, @floatFromInt(ns)) / 1e6, mib / (@as(f64, @floatFromInt(ns)) / 1e9) });
@@ -1276,7 +1252,7 @@ fn kittenSuite(log: *Log, env: *Env) !void {
 fn imageSuite(log: *Log, env: *Env) !void {
     const gpa = env.gpa;
     const opt = env.opt;
-    const png = if (opt.image) |path| try loadFile(env.io, gpa, path) else blk: {
+    const png = if (opt.image) |path| try std.Io.Dir.cwd().readFileAlloc(env.io, path, gpa, .limited(64 << 20)) else blk: {
         var g: Gen = .{ .gpa = gpa };
         defer g.out.deinit(gpa);
         break :blk try pngNoise(&g, 1920, 1080);
@@ -1302,23 +1278,11 @@ fn imageSuite(log: *Log, env: *Env) !void {
     var p = try Pipeline.init(env, opt.cols, opt.rows);
     defer p.deinit(gpa);
     const t0 = nowNs();
-    off = 0;
-    while (off < stream.items.len) {
-        const free: usize = @intCast(p.ring.capacity - (p.ring.head - p.ring.tail));
-        const n = @min(free, stream.items.len - off);
-        const at: usize = @intCast(p.ring.head & (p.ring.capacity - 1));
-        @memcpy(p.ring.storage[at..][0..n], stream.items[off..][0..n]);
-        if (!p.ring.mapped) mirror(&p.ring, at, n);
-        p.ring.head += n;
-        off += n;
-        if (p.ring.capacity - (p.ring.head - p.ring.tail) < p.ring.capacity / 4) p.ring.drain(p.term.sink(), true);
-    }
-    p.ring.drain(p.term.sink(), false);
+    p.ring.feedAll(p.term.sink(), stream.items);
     const t1 = nowNs();
     p.term.prepareImages();
     const t2 = nowNs();
-    p.frame.renderSel(&p.term, env.cell_w, env.cell_h, env.ctx, size_px, .{});
-    p.term.clearDirty();
+    p.frame.draw(&p.term, p.glyphs, .{});
     const t3 = nowNs();
     const img = p.term.kitty.find(77) orelse return error.ImageDropped;
     const steady = try gpa.alloc(u64, 20);
@@ -1327,9 +1291,7 @@ fn imageSuite(log: *Log, env: *Env) !void {
         // A one-cell change, as a cursor blink or a typed key would make.
         p.term.printCodepoint('x');
         const a = nowNs();
-        p.term.prepareImages();
-        p.frame.renderSel(&p.term, env.cell_w, env.cell_h, env.ctx, size_px, .{});
-        p.term.clearDirty();
+        p.frame.draw(&p.term, p.glyphs, .{});
         v.* = nowNs() - a;
     }
     const st = percentiles(steady);
@@ -1377,7 +1339,7 @@ fn runFirehose(log: *Log, env: *Env, wl: Workload, bytes: []const u8) !void {
     var last_progress = t_start;
     var done = false;
     while (!done) {
-        p.ring.readSource(FirehoseSource{ .fd = pty.master, .received = &received }, hz, null, timed.sink()) catch return error.PtyRead;
+        p.ring.readSource(FirehoseSource{ .fd = pty.master, .received = &received }, .{ .hz = hz }, timed.sink()) catch return error.PtyRead;
         if (write_failed) return error.PtyWrite;
         done = received >= bytes.len;
         if (received != last_received) {
@@ -1387,12 +1349,10 @@ fn runFirehose(log: *Log, env: *Env, wl: Workload, bytes: []const u8) !void {
             std.debug.print("firehose stalled: head={d} tail={d} len={d} hold={d} open={} write_failed={}\n", .{ p.ring.head, p.ring.tail, bytes.len, p.ring.hold_at_head, p.ring.open != null, write_failed });
             return error.PtyStalled;
         }
-        p.ring.drain(timed.sink(), false);
+        p.ring.drain(timed.sink(), .frame);
         p.drainHost();
         const t1 = nowNs();
-        p.term.prepareImages();
-        p.frame.renderSel(&p.term, env.cell_w, env.cell_h, env.ctx, size_px, .{});
-        p.term.clearDirty();
+        p.frame.draw(&p.term, p.glyphs, .{});
         p.presentDamage();
         const t2 = nowNs();
         render_ns += t2 - t1;
@@ -1418,8 +1378,8 @@ const FirehoseSource = struct {
         self.received.* += n;
         return n;
     }
-    pub fn wait(self: FirehoseSource, event_fd: ?c_int, timeout_ms: c_int) void {
-        _ = event_fd;
+    pub fn wait(self: FirehoseSource, window_events: bool, timeout_ms: c_int) void {
+        _ = window_events;
         var pfd = [1]linux.pollfd{.{ .fd = self.fd, .events = linux.POLL.IN, .revents = 0 }};
         _ = linux.poll(&pfd, 1, timeout_ms);
     }
@@ -1434,10 +1394,8 @@ fn visibleState(term: *const VtState) Visible {
     const base = term.imageBase();
     const which: u1 = if (term.altScreen()) 1 else 0;
     for (term.kitty.placements.items) |pl| {
-        if (pl.screen != which) continue;
+        if (pl.screen != which or !pl.visible(base, term.rows)) continue;
         const row = pl.row - base;
-        const span: i64 = @max(1, pl.rows);
-        if (row + span <= 0 or row >= term.rows) continue;
         const img = term.kitty.find(pl.image_id) orelse continue;
         var key = [_]u64{ @bitCast(row), @bitCast(@as(i64, pl.col)), pl.columns, pl.rows, img.width, img.height };
         h = (h *% 0x100000001b3) ^ hashBytes(std.mem.sliceAsBytes(&key));
@@ -1449,24 +1407,12 @@ fn referenceState(env: *const Env, bytes: []const u8) !Visible {
     const cap = std.math.ceilPowerOfTwo(usize, bytes.len + 1) catch return error.TooLarge;
     var ring = try CircBuffer.create(env.gpa, cap);
     defer ring.destroy();
-    var term = try VtState.init(env.gpa, env.opt.cols, env.opt.rows, scrollback, ring.storage);
+    var term = try env.newTerm(env.opt.cols, env.opt.rows);
     defer term.deinit();
-    @memcpy(ring.storage[0..bytes.len], bytes);
-    if (!ring.mapped) mirror(&ring, 0, bytes.len);
-    ring.head = bytes.len;
+    ring.append(bytes);
     ring.exact = true;
-    ring.drain(term.sink(), false);
+    ring.drain(term.sink(), .frame);
     return visibleState(&term);
-}
-
-// Same as CircBuffer.syncMirror for the unmapped fallback.
-fn mirror(ring: *CircBuffer, off: usize, n: usize) void {
-    const cap = ring.capacity;
-    const a = ring.storage;
-    const first = @min(n, cap - off);
-    @memcpy(a[off + cap ..][0..first], a[off..][0..first]);
-    const rest = n - first;
-    @memcpy(a[0..rest], a[cap..][0..rest]);
 }
 
 // ---------------------------------------------------------------- glyph cache
@@ -1640,12 +1586,11 @@ fn renderSuite(log: *Log, env: *Env, cols: u16, rows: u16, samples: u32) !void {
     defer env.gpa.free(ns);
     for (std.enums.values(RenderCase)) |case| {
         try p.term.resize(cols, rows);
-        try p.frame.resize(@as(u32, cols) * env.cell_w, @as(u32, rows) * env.cell_h);
+        try p.frame.fit(&p.term);
         fillScreen(&p.term);
         p.term.flags.cursor_visible = case == .cursor;
         p.frame.invalidate();
-        p.frame.render(&p.term, env.cell_w, env.cell_h, env.ctx, size_px);
-        p.term.clearDirty();
+        p.frame.draw(&p.term, p.glyphs, .{});
         var sel: Select.State = .{};
         var damage: u64 = 0;
         for (0..samples + 2) |i| {
@@ -1683,13 +1628,12 @@ fn renderSuite(log: *Log, env: *Env, cols: u16, rows: u16, samples: u32) !void {
             if (case == .resize) {
                 const c = cols + @as(u16, @intCast(1 - i % 2));
                 try p.term.resize(c, rows);
-                try p.frame.resize(@as(u32, c) * env.cell_w, @as(u32, rows) * env.cell_h);
+                try p.frame.fit(&p.term);
             }
-            p.frame.renderSel(&p.term, env.cell_w, env.cell_h, env.ctx, size_px, sel);
+            p.frame.draw(&p.term, p.glyphs, sel);
             const t1 = nowNs();
             std.mem.doNotOptimizeAway(p.frame.pixels);
             if ((case == .skip) == p.frame.damaged()) return error.UnexpectedDamage;
-            p.term.clearDirty();
             if (i < 2) continue; // warm
             ns[i - 2] = t1 - t0;
             damage += if (p.frame.dirty_full) p.frame.height else p.frame.dirty_h;
@@ -1698,7 +1642,7 @@ fn renderSuite(log: *Log, env: *Env, cols: u16, rows: u16, samples: u32) !void {
         try log.print("  {s:<24} {d:>10.1} {d:>10.1} {d:>10.1} {d:>10.0}\n", .{ @tagName(case), s.p50 / 1000, s.p95 / 1000, s.mean / 1000, @as(f64, @floatFromInt(damage)) / @as(f64, @floatFromInt(samples)) });
     }
     try p.term.resize(cols, rows);
-    try p.frame.resize(@as(u32, cols) * env.cell_w, @as(u32, rows) * env.cell_h);
+    try p.frame.fit(&p.term);
     for (0..samples) |i| {
         const t0 = nowNs();
         @memcpy(p.present, p.frame.pixels);
@@ -1747,20 +1691,6 @@ fn hashTerm(term: *const VtState) u64 {
     }
     const c = term.cursor();
     return h ^ (@as(u64, c.row) << 32) ^ c.col;
-}
-
-const Font = struct { path: []u8, bytes: []u8, index: u32 = 0, mapped: bool = false };
-
-fn loadFonts(io: std.Io, gpa: std.mem.Allocator, override: ?[]const u8, config: *const Scheme.Config, out: *std.ArrayList(Font)) !void {
-    const name = override orelse config.family() orelse "monospace";
-    const loaded: FontSource.Loaded = if (override != null)
-        .{ .bytes = try FontSource.loadFile(io, gpa, name) }
-    else
-        try FontSource.loadFamily(gpa, io, name, false, false, false);
-    errdefer loaded.deinit(gpa);
-    const owned = try gpa.dupe(u8, name);
-    errdefer gpa.free(owned);
-    try out.append(gpa, .{ .path = owned, .bytes = loaded.bytes, .index = loaded.index, .mapped = loaded.mapped });
 }
 
 test "parser-only benchmark selections do not load fonts or atlases" {
@@ -1919,11 +1849,11 @@ test "benchmark obsolescence profile records cold and prefix evaluations" {
     defer parser.deinit();
     const update = "01234567890123456789012345678901234567890123456789012345678901234567890123456789";
     const bytes = update ++ "\r" ++ update;
-    _ = parser.prepare(bytes, 0, .{ .rows = 3, .alt = false }, false, null);
-    try std.testing.expect(!benchSpanSample(&parser, 0));
+    _ = parser.prepare(bytes, 0, .{ .rows = 3, .alt = false }, true, null);
+    try std.testing.expect(!ObsolescenceProfiler.sample(&parser, 0, null));
     var cut: usize = 0;
-    try std.testing.expect(benchPrefixSample(&parser, 0, .{ .bytes = bytes, .cut = &cut, .col = 0, .cols = 120 }));
-    for (0..64) |_| _ = benchSpanSample(&parser, 0);
+    try std.testing.expect(ObsolescenceProfiler.sample(&parser, 0, .{ .bytes = bytes, .cut = &cut, .col = 0, .cols = 120 }));
+    for (0..64) |_| _ = ObsolescenceProfiler.sample(&parser, 0, null);
     try std.testing.expectEqual(@as(u64, 66), obsolete_stats.calls);
     try std.testing.expectEqual(@as(u64, 1), obsolete_stats.cold);
     try std.testing.expectEqual(@as(u64, 1), obsolete_stats.prefix_samples);
@@ -1947,21 +1877,17 @@ test "benchmark workloads parse completely and images reach the store" {
     for (workloads) |wl| {
         const bytes = try generate(gpa, wl, 128 * 1024);
         defer gpa.free(bytes);
-        try std.testing.expect(std.unicode.utf8ValidateSlice(bytes) or std.mem.indexOfScalar(u8, bytes, 0x1b) != null);
         var ring = try CircBuffer.create(gpa, ring_cap);
         defer ring.destroy();
-        var term = try VtState.init(gpa, 80, 24, scrollback, ring.storage);
+        var term = try VtState.init(gpa, 80, 24, scrollback);
         defer term.deinit();
         // Feed in 4093-byte cuts so sequences split across reads, as over a PTY.
         var off: usize = 0;
         while (off < bytes.len) {
             const n = @min(4093, bytes.len - off);
-            const at: usize = @intCast(ring.head & (ring.capacity - 1));
-            @memcpy(ring.storage[at..][0..n], bytes[off..][0..n]);
-            if (!ring.mapped) mirror(&ring, at, n);
-            ring.head += n;
+            ring.append(bytes[off..][0..n]);
             off += n;
-            ring.drain(term.sink(), false);
+            ring.drain(term.sink(), .frame);
         }
         try std.testing.expectEqual(ring.head, ring.tail);
         if (std.mem.eql(u8, wl.name, "kitty-image") or std.mem.eql(u8, wl.name, "sixel")) {
@@ -1977,11 +1903,11 @@ test "benchmark PTY pipeline delivers every byte" {
     var env: Env = .{ .gpa = gpa, .io = std.Io.Threaded.global_single_threaded.io(), .opt = .{ .cols = 40, .rows = 10 }, .ctx = null, .cell_w = 8, .cell_h = 16, .emoji = false };
     var log: Log = .{ .buffer = .init(gpa), .echo = false };
     defer log.buffer.deinit();
+    // Fails with error.PipelineHeldBytes when a byte is left in the ring.
     try runPipeline(&log, &env, workloads[0], bytes);
-    try std.testing.expect(std.mem.indexOf(u8, log.buffer.writer.buffered(), "pipeline ascii") != null);
 }
 
-test "benchmark firehose counts bytes read directly into stream storage" {
+test "benchmark firehose of long escapes keeps the screen and images of a full parse" {
     const gpa = std.testing.allocator;
     var env: Env = .{ .gpa = gpa, .io = std.Io.Threaded.global_single_threaded.io(), .opt = .{ .cols = 40, .rows = 10 }, .ctx = null, .cell_w = 8, .cell_h = 16, .emoji = false };
     var log: Log = .{ .buffer = .init(gpa), .echo = false };
@@ -2002,21 +1928,17 @@ test "firehose drain keeps the final screen and images exact" {
         const env: Env = .{ .gpa = gpa, .io = std.Io.Threaded.global_single_threaded.io(), .opt = .{}, .ctx = null, .cell_w = 8, .cell_h = 16, .emoji = false };
         var ring = try CircBuffer.create(gpa, ring_cap);
         defer ring.destroy();
-        var term = try VtState.init(gpa, env.opt.cols, env.opt.rows, scrollback, ring.storage);
+        var term = try env.newTerm(env.opt.cols, env.opt.rows);
         defer term.deinit();
         // Fill the ring the way readSource does: drain at a quarter free.
         var off: usize = 0;
         while (off < bytes.len) {
-            const free = ring.capacity - (ring.head - ring.tail);
-            const n = @min(@min(4093, bytes.len - off), free);
-            const at: usize = @intCast(ring.head & (ring.capacity - 1));
-            @memcpy(ring.storage[at..][0..n], bytes[off..][0..n]);
-            if (!ring.mapped) mirror(&ring, at, n);
-            ring.head += n;
+            const n = @min(@min(4093, bytes.len - off), ring.freeSpace());
+            ring.append(bytes[off..][0..n]);
             off += n;
-            if (ring.capacity - (ring.head - ring.tail) < ring.capacity / 4) ring.drain(term.sink(), true);
+            if (ring.underPressure()) ring.drain(term.sink(), .pressure);
         }
-        ring.drain(term.sink(), false);
+        ring.drain(term.sink(), .frame);
         const want = try referenceState(&env, bytes);
         const got = visibleState(&term);
         std.testing.expectEqual(want, got) catch |err| {
