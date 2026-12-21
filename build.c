@@ -25,12 +25,19 @@
 #define PACKAGE_ARCH   "x64compatible"
 #define PACKAGE_MARCH  "-march=x86-64-v3"
 #endif
-#define PACKAGE_DIR    "packages"
-#define PACKAGE_STAGE  "obj/package"
 #else
 #define APP_BIN  "velocitty"
 #define TEST_BIN "tests/run"
+#if defined(__aarch64__)
+#define PACKAGE_TRIPLE "aarch64-linux-gnu"
+#define PACKAGE_MARCH  "-march=armv8-a"
+#else
+#define PACKAGE_TRIPLE "x86_64-linux-gnu"
+#define PACKAGE_MARCH  "-march=x86-64-v3"
 #endif
+#endif
+#define PACKAGE_DIR    "packages"
+#define PACKAGE_STAGE  "obj/package"
 
 static int Build(const char *output, const char *input, const char *resource, bool gui);
 
@@ -41,6 +48,7 @@ static int Runtime(void);
 static void MakeDir(const char *path);
 static bool ValidVersion(const char *v);
 static const char *FindIscc(char *buf, size_t cap);
+static bool PackageTests(const char *version);
 static int Package(const char *version);
 
 static int release;
@@ -176,6 +184,23 @@ FindIscc(char *buf, size_t cap)
     return "ISCC";
 }
 
+/* Test the build a package gets: portable flags, not this machine's. */
+static bool
+PackageTests(const char *version)
+{
+    if (!ValidVersion(version)) {
+        fprintf(stderr, "usage: ./build package <version>   (e.g. ./build package 2.0.0)\n");
+        return false;
+    }
+    release = 1;
+    march = PACKAGE_MARCH;
+    if (Build(TEST_BIN, "tests/run.c", NULL, false) || PoofCmd("./" TEST_BIN)) {
+        fprintf(stderr, "[poof] tests failed for %s, not packaging\n", PACKAGE_MARCH);
+        return false;
+    }
+    return true;
+}
+
 static int
 Package(const char *version)
 {
@@ -184,14 +209,7 @@ Package(const char *version)
     char def_version[160], def_source[300], def_output[300], def_name[200], def_arch[64];
     const char *root = getenv("SystemRoot");
 
-    if (!ValidVersion(version)) {
-        fprintf(stderr, "usage: ./build package <version>   (e.g. ./build package 2.0.0)\n");
-        return 1;
-    }
-    release = 1;
-    march = PACKAGE_MARCH;
-    if (Build(TEST_BIN, "tests/run.c", NULL, false) || PoofCmd("./" TEST_BIN)) {
-        fprintf(stderr, "[poof] tests failed for %s, not packaging\n", PACKAGE_MARCH);
+    if (!PackageTests(version)) {
         return 1;
     }
     snprintf(name, sizeof name, "velocitty-%s-" PACKAGE_TRIPLE, version);
@@ -242,9 +260,48 @@ Package(const char *version)
     printf("[poof] wrote %s and " PACKAGE_DIR "/%s-setup.exe\n", zip, name);
     return 0;
 #else
-    (void)version;
-    fprintf(stderr, "./build package: only Windows packaging exists so far\n");
-    return 1;
+    static const char *const files[][2] = {
+        { "Makefile", "scripts/linux-package.mk" },
+        { "LICENSE", "LICENSE" },
+        { "example.config.toml", "assets/example.config.toml" },
+        { "share/applications/velocitty.desktop", "assets/velocitty.desktop" },
+        { "share/icons/hicolor/scalable/apps/velocitty.svg", "assets/chevron.svg" },
+        { "share/man/man1/velocitty.1", "assets/velocitty.1" },
+    };
+    static const char *const dirs[] = {
+        "", "/bin", "/share", "/share/applications", "/share/icons", "/share/icons/hicolor",
+        "/share/icons/hicolor/scalable", "/share/icons/hicolor/scalable/apps", "/share/man", "/share/man/man1",
+    };
+    char name[128], stage[256], file[384], tar[320];
+
+    if (!PackageTests(version)) {
+        return 1;
+    }
+    snprintf(name, sizeof name, "velocitty-%s-" PACKAGE_TRIPLE, version);
+    snprintf(stage, sizeof stage, PACKAGE_STAGE "/%s", name);
+    MakeDir("obj");
+    MakeDir(PACKAGE_STAGE);
+    MakeDir(PACKAGE_DIR);
+    for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+        snprintf(file, sizeof file, "%s%s", stage, dirs[i]);
+        MakeDir(file);
+    }
+    snprintf(file, sizeof file, "%s/bin/velocitty", stage);
+    if (Build(file, "src/main.c", NULL, false)) {
+        return 1;
+    }
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        snprintf(file, sizeof file, "%s/%s", stage, files[i][0]);
+        if (Copy(file, files[i][1])) {
+            return 1;
+        }
+    }
+    snprintf(tar, sizeof tar, PACKAGE_DIR "/%s.tar.gz", name);
+    if (PoofCmd("tar", "--owner=0", "--group=0", "--numeric-owner", "-czf", tar, "-C", PACKAGE_STAGE, name)) {
+        return 1;
+    }
+    printf("[poof] wrote %s\n", tar);
+    return 0;
 #endif
 }
 
