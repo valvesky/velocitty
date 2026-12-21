@@ -1,0 +1,1763 @@
+#include "platform.h"
+
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#undef _WIN32_WINNT
+#define _WIN32_WINNT  0x0A00
+#undef NTDDI_VERSION
+#define NTDDI_VERSION 0x0A000007
+#include <windows.h>
+#include <imm.h>
+#include <shellapi.h>
+
+#include <limits.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <wchar.h>
+
+#define WIN32_CLASS                    L"velocitty"
+#define WIN32_QUEUE                    256
+#define WIN32_PIPE_BUFFER              (4u << 20)
+#define WIN32_WRITE_RING               (1u << 20)
+#define WIN32_FONT_TTCF                0x66637474u
+#define WIN32_CMDLINE                  32768
+#define WIN32_ICON_ID                  1
+#define WIN32_BATCH_100NS              10000
+#define WIN32_FILE_PATH                4096
+
+typedef HRESULT(WINAPI *win32_create_pc)(COORD, HANDLE, HANDLE, DWORD, void **);
+typedef HRESULT(WINAPI *win32_resize_pc)(void *, COORD);
+typedef void(WINAPI *win32_close_pc)(void *);
+
+typedef struct {
+    HWND     hwnd;
+    HDC      hdc;
+    window  *owner;
+    event    queue[WIN32_QUEUE];
+    unsigned head;
+    unsigned len;
+    WCHAR    high_surrogate;
+    int      wheel;
+    HCURSOR  cursor;
+    RECT     ime;
+    bool     ime_set;
+} win32_window;
+
+typedef struct {
+    HANDLE           proc;
+    HANDLE           in_w;
+    HANDLE           out_r;
+    HANDLE           writer;
+    HANDLE           closer;
+    HANDLE           ready;
+    HANDLE           batch;
+    HANDLE           rdone;
+    HANDLE           wake;
+    HANDLE           wspace;
+    void            *pc;
+    CRITICAL_SECTION lock;
+    OVERLAPPED       zero;
+    OVERLAPPED       rov;
+    bool             zero_pending;
+    bool             streaming;
+    bool             eof;
+    bool             quit;
+    bool             closing;
+    uint8_t         *wbuf;
+    size_t           whead;
+    size_t           wlen;
+    bool             wclosed;
+} win32_pty;
+
+static LARGE_INTEGER win32_freq;
+static win32_create_pc win32_CreatePseudoConsole;
+static win32_resize_pc win32_ResizePseudoConsole;
+static win32_close_pc win32_ClosePseudoConsole;
+
+static bool
+Win32Utf8To16(const char *s, WCHAR *out, int cap)
+{
+    if (!s) {
+        out[0] = 0;
+        return true;
+    }
+    return MultiByteToWideChar(CP_UTF8, 0, s, -1, out, cap) > 0;
+}
+
+static int
+Win32Utf16To8(const WCHAR *s, int len, char *out, size_t cap)
+{
+    int n = WideCharToMultiByte(CP_UTF8, 0, s, len, out, (int)cap, NULL, NULL);
+
+    return n > 0 ? n : 0;
+}
+
+static key_mod
+Win32Mods(void)
+{
+    key_mod m = { 0 };
+
+    m.shift = (GetKeyState(VK_SHIFT) & 0x8000) != 0;
+    m.ctrl = (GetKeyState(VK_CONTROL) & 0x8000) != 0;
+    m.alt = (GetKeyState(VK_MENU) & 0x8000) != 0;
+    m.super = ((GetKeyState(VK_LWIN) | GetKeyState(VK_RWIN)) & 0x8000) != 0;
+    if ((GetKeyState(VK_RMENU) & 0x8000) && m.ctrl) {
+        m.ctrl = false;
+        m.alt = false;
+    }
+    return m;
+}
+
+static key_code
+Win32SpecialKey(WPARAM vk)
+{
+    switch (vk) {
+    case VK_RETURN: return KEY_ENTER;
+    case VK_ESCAPE: return KEY_ESCAPE;
+    case VK_BACK: return KEY_BACKSPACE;
+    case VK_TAB: return KEY_TAB;
+    case VK_UP: return KEY_ARROW_UP;
+    case VK_DOWN: return KEY_ARROW_DOWN;
+    case VK_LEFT: return KEY_ARROW_LEFT;
+    case VK_RIGHT: return KEY_ARROW_RIGHT;
+    case VK_PRIOR: return KEY_PAGE_UP;
+    case VK_NEXT: return KEY_PAGE_DOWN;
+    case VK_HOME: return KEY_HOME;
+    case VK_END: return KEY_END;
+    case VK_INSERT: return KEY_INSERT;
+    case VK_DELETE: return KEY_DELETE;
+    default:
+        if (vk >= VK_F1 && vk <= VK_F12) {
+            return (key_code)(KEY_F1 + (vk - VK_F1));
+        }
+        return KEY_UNKNOWN;
+    }
+}
+
+static void
+Win32Push(win32_window *w, event ev)
+{
+    if (w->len == WIN32_QUEUE) {
+        return;
+    }
+    w->queue[(w->head + w->len) % WIN32_QUEUE] = ev;
+    w->len++;
+}
+
+static bool
+Win32Resize(win32_window *w, uint32_t width, uint32_t height)
+{
+    framebuffer *fb = &w->owner->fb;
+    uint32_t *pixels;
+
+    if (width == fb->width && height == fb->height) {
+        return false;
+    }
+    pixels = realloc(fb->pixels, (size_t)width * height * sizeof *pixels);
+    if (!pixels) {
+        return false;
+    }
+    memset(pixels, 0, (size_t)width * height * sizeof *pixels);
+    fb->pixels = pixels;
+    fb->width = width;
+    fb->height = height;
+    fb->stride = width;
+    return true;
+}
+
+static bool
+Win32KeyDown(WPARAM vk, event *ev)
+{
+    key_mod m = Win32Mods();
+    key_code key = Win32SpecialKey(vk);
+    UINT code;
+
+    if ((m.ctrl && m.shift && !m.alt && vk == 'V') || (m.shift && !m.ctrl && !m.alt && vk == VK_INSERT)) {
+        ev->kind = EVENT_PASTE_REQUEST;
+        ev->paste_from = CLIPBOARD_CLIPBOARD;
+        return true;
+    }
+    if (m.ctrl && m.shift && !m.alt && vk == 'C') {
+        ev->kind = EVENT_COPY_REQUEST;
+        return true;
+    }
+    if (key != KEY_UNKNOWN) {
+        ev->kind = EVENT_KEY_PRESS;
+        ev->key = (key_event){ key, m, 0 };
+        return true;
+    }
+    if (!m.ctrl && !m.alt && !m.super) {
+        return false;
+    }
+    code = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_CHAR) & 0x7FFFFFFF;
+    if (code >= 'A' && code <= 'Z' && !(m.shift ^ ((GetKeyState(VK_CAPITAL) & 1) != 0))) {
+        code += 'a' - 'A';
+    }
+    if ((code > 0 && code < 128) || (m.ctrl && vk == VK_SPACE)) {
+        uint32_t cp = code == 0 ? 32 : (code < 32 && m.ctrl ? code + 64 : code);
+
+        ev->kind = EVENT_KEY_PRESS;
+        ev->key = (key_event){ vk == VK_SPACE ? KEY_SPACE : KEY_UNKNOWN, m, cp };
+        return true;
+    }
+    return false;
+}
+
+static void Win32ImeApply(win32_window *ww);
+
+static LRESULT CALLBACK
+Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
+{
+    win32_window *w;
+    event ev;
+
+    if (msg == WM_NCCREATE) {
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW *)lparam)->lpCreateParams);
+    }
+    w = (win32_window *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
+    if (!w) {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    memset(&ev, 0, sizeof ev);
+    switch (msg) {
+    case WM_CLOSE:
+        ev.kind = EVENT_QUIT;
+        Win32Push(w, ev);
+        return 0;
+    case WM_SIZE:
+        if (wparam != SIZE_MINIMIZED && LOWORD(lparam) && HIWORD(lparam) &&
+            Win32Resize(w, LOWORD(lparam), HIWORD(lparam))) {
+            ev.kind = EVENT_RESIZE;
+            Win32Push(w, ev);
+        }
+        return 0;
+    case WM_DPICHANGED: {
+        const RECT *r = (const RECT *)lparam;
+
+        SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
+        return 0;
+    }
+    case WM_KEYDOWN:
+    case WM_SYSKEYDOWN:
+        if (msg == WM_SYSKEYDOWN && (wparam == VK_F4 || wparam == VK_SPACE)) {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        if (Win32KeyDown(wparam, &ev)) {
+            Win32Push(w, ev);
+        }
+        return 0;
+    case WM_KEYUP:
+    case WM_SYSKEYUP:
+        if (wparam == VK_F4 || wparam == VK_SPACE) {
+            return DefWindowProcW(hwnd, msg, wparam, lparam);
+        }
+        return 0;
+    case WM_SYSCHAR:
+        return wparam == ' ' ? DefWindowProcW(hwnd, msg, wparam, lparam) : 0;
+    case WM_CHAR: {
+        WCHAR chars[2] = { (WCHAR)wparam, 0 };
+        int count = 1;
+        int n;
+
+        if (chars[0] >= 0xD800 && chars[0] <= 0xDBFF) {
+            w->high_surrogate = chars[0];
+            return 0;
+        }
+        if (w->high_surrogate && chars[0] >= 0xDC00 && chars[0] <= 0xDFFF) {
+            chars[1] = chars[0];
+            chars[0] = w->high_surrogate;
+            count = 2;
+        }
+        w->high_surrogate = 0;
+        if (chars[0] < 32 || chars[0] == 0x7F) {
+            return 0;
+        }
+        n = Win32Utf16To8(chars, count, ev.text, sizeof ev.text - 1);
+        if (n > 0) {
+            ev.kind = EVENT_TEXT_INPUT;
+            ev.text[n] = 0;
+            Win32Push(w, ev);
+        }
+        return 0;
+    }
+    case WM_MOUSEWHEEL: {
+        POINT pt = { (short)LOWORD(lparam), (short)HIWORD(lparam) };
+        int delta = (short)HIWORD(wparam);
+
+        if ((delta > 0 && w->wheel < 0) || (delta < 0 && w->wheel > 0)) {
+            w->wheel = 0;
+        }
+        w->wheel += delta;
+        ScreenToClient(hwnd, &pt);
+        while (w->wheel >= WHEEL_DELTA || w->wheel <= -WHEEL_DELTA) {
+            ev.kind = EVENT_MOUSE_WHEEL;
+            ev.wheel = (mouse_wheel){ w->wheel > 0, pt.x, pt.y, Win32Mods(), 1 };
+            Win32Push(w, ev);
+            w->wheel += w->wheel > 0 ? -WHEEL_DELTA : WHEEL_DELTA;
+        }
+        return 0;
+    }
+    case WM_MOUSEMOVE:
+    case WM_LBUTTONDOWN:
+    case WM_LBUTTONUP:
+    case WM_RBUTTONDOWN:
+    case WM_RBUTTONUP:
+    case WM_MBUTTONDOWN:
+    case WM_MBUTTONUP: {
+        mouse_input mi = { MOUSE_BUTTON_LEFT, (short)LOWORD(lparam), (short)HIWORD(lparam), Win32Mods(),
+                           (uint32_t)(PlatformTime() / 1000000) };
+
+        if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) {
+            mi.button = MOUSE_BUTTON_RIGHT;
+        } else if (msg == WM_MBUTTONDOWN || msg == WM_MBUTTONUP) {
+            mi.button = MOUSE_BUTTON_MIDDLE;
+        }
+        if (msg == WM_MOUSEMOVE) {
+            ev.kind = EVENT_MOUSE_MOVE;
+            mi.button = MOUSE_BUTTON_NONE;
+        } else if (msg == WM_LBUTTONDOWN || msg == WM_RBUTTONDOWN || msg == WM_MBUTTONDOWN) {
+            ev.kind = EVENT_MOUSE_DOWN;
+            SetCapture(hwnd);
+        } else {
+            ev.kind = EVENT_MOUSE_UP;
+            if (!(wparam & (MK_LBUTTON | MK_RBUTTON | MK_MBUTTON))) {
+                ReleaseCapture();
+            }
+        }
+        ev.mouse = mi;
+        Win32Push(w, ev);
+        return 0;
+    }
+    case WM_SETFOCUS:
+    case WM_KILLFOCUS:
+        ev.kind = msg == WM_SETFOCUS ? EVENT_FOCUS_GAINED : EVENT_FOCUS_LOST;
+        Win32Push(w, ev);
+        return 0;
+    case WM_PAINT: {
+        PAINTSTRUCT ps;
+
+        BeginPaint(hwnd, &ps);
+        EndPaint(hwnd, &ps);
+        ev.kind = EVENT_REDRAW;
+        Win32Push(w, ev);
+        return 0;
+    }
+    case WM_ERASEBKGND:
+        return 1;
+    case WM_SETCURSOR:
+        if (LOWORD(lparam) == HTCLIENT && w->cursor) {
+            SetCursor(w->cursor);
+            return TRUE;
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    case WM_IME_STARTCOMPOSITION:
+        Win32ImeApply(w);
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    default:
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+}
+
+static void
+Win32Fatal(const WCHAR *path, const WCHAR *why)
+{
+    WCHAR msg[MAX_PATH + 256];
+
+    swprintf(msg, sizeof msg / sizeof *msg, L"%ls\n\n%ls\n\nReinstall Velocitty to restore it.", path, why);
+    MessageBoxW(NULL, msg, L"Velocitty cannot start", MB_OK | MB_ICONERROR);
+    ExitProcess(1);
+}
+
+static HMODULE
+Win32ConptyModule(void)
+{
+    WCHAR path[MAX_PATH];
+    DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
+    HMODULE conpty;
+
+    while (n && path[n - 1] != L'\\' && path[n - 1] != L'/') {
+        n--;
+    }
+    if (!n || n + wcslen(L"OpenConsole.exe") >= MAX_PATH) {
+        Win32Fatal(L"conpty.dll", L"The install folder path is too long.");
+    }
+    wcscpy(path + n, L"OpenConsole.exe");
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        Win32Fatal(path, L"This file is missing. Velocitty needs it next to velocitty.exe.");
+    }
+    wcscpy(path + n, L"conpty.dll");
+    conpty = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!conpty) {
+        Win32Fatal(path, L"This file is missing or cannot be loaded. Velocitty needs it next to velocitty.exe.");
+    }
+    if (!GetProcAddress(conpty, "CreatePseudoConsole") || !GetProcAddress(conpty, "ResizePseudoConsole") ||
+        !GetProcAddress(conpty, "ClosePseudoConsole")) {
+        Win32Fatal(path, L"This file is not a supported ConPTY build.");
+    }
+    return conpty;
+}
+
+static bool
+PlatformInit(void)
+{
+    HMODULE conpty = Win32ConptyModule();
+    WNDCLASSEXW wc;
+
+    QueryPerformanceFrequency(&win32_freq);
+    SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    win32_CreatePseudoConsole = (win32_create_pc)(void *)GetProcAddress(conpty, "CreatePseudoConsole");
+    win32_ResizePseudoConsole = (win32_resize_pc)(void *)GetProcAddress(conpty, "ResizePseudoConsole");
+    win32_ClosePseudoConsole = (win32_close_pc)(void *)GetProcAddress(conpty, "ClosePseudoConsole");
+    memset(&wc, 0, sizeof wc);
+    wc.cbSize = sizeof wc;
+    wc.style = CS_OWNDC;
+    wc.lpfnWndProc = Win32WndProc;
+    wc.hInstance = GetModuleHandleW(NULL);
+    wc.hIcon = (HICON)LoadImageW(wc.hInstance, MAKEINTRESOURCEW(WIN32_ICON_ID), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
+    wc.hIconSm = (HICON)LoadImageW(wc.hInstance, MAKEINTRESOURCEW(WIN32_ICON_ID), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                                   GetSystemMetrics(SM_CYSMICON), 0);
+    wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM);
+    wc.lpszClassName = WIN32_CLASS;
+    return RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
+}
+
+static void
+PlatformQuit(void)
+{
+    UnregisterClassW(WIN32_CLASS, GetModuleHandleW(NULL));
+}
+
+static uint64_t
+PlatformTime(void)
+{
+    LARGE_INTEGER c;
+    uint64_t f;
+
+    if (!win32_freq.QuadPart) {
+        QueryPerformanceFrequency(&win32_freq);
+    }
+    QueryPerformanceCounter(&c);
+    f = (uint64_t)win32_freq.QuadPart;
+    return (uint64_t)c.QuadPart / f * 1000000000u + (uint64_t)c.QuadPart % f * 1000000000u / f;
+}
+
+static uint8_t *
+PlatformMirrorMap(size_t size)
+{
+    SYSTEM_INFO si;
+    HANDLE section;
+    uint8_t *base, *lo, *hi;
+
+    GetSystemInfo(&si);
+    if (!size || size % si.dwAllocationGranularity) {
+        return NULL;
+    }
+    section = CreateFileMappingW(INVALID_HANDLE_VALUE, NULL, PAGE_READWRITE, (DWORD)((uint64_t)size >> 32),
+                                 (DWORD)size, NULL);
+    if (!section) {
+        return NULL;
+    }
+    base = VirtualAlloc2(NULL, NULL, 2 * size, MEM_RESERVE | MEM_RESERVE_PLACEHOLDER, PAGE_NOACCESS, NULL, 0);
+    if (!base) {
+        CloseHandle(section);
+        return NULL;
+    }
+    VirtualFree(base, size, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER);
+    lo = MapViewOfFile3(section, GetCurrentProcess(), base, 0, size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE, NULL, 0);
+    hi = MapViewOfFile3(section, GetCurrentProcess(), base + size, 0, size, MEM_REPLACE_PLACEHOLDER, PAGE_READWRITE,
+                        NULL, 0);
+    CloseHandle(section);
+    if (!lo || !hi) {
+        if (lo) {
+            UnmapViewOfFile(lo);
+        } else {
+            VirtualFree(base, 0, MEM_RELEASE);
+        }
+        if (hi) {
+            UnmapViewOfFile(hi);
+        } else {
+            VirtualFree(base + size, 0, MEM_RELEASE);
+        }
+        return NULL;
+    }
+    return base;
+}
+
+static void
+PlatformMirrorUnmap(uint8_t *p, size_t size)
+{
+    UnmapViewOfFile(p);
+    UnmapViewOfFile(p + size);
+}
+
+struct platform_thread {
+    HANDLE handle;
+    void (*fn)(void *arg);
+    void *arg;
+};
+
+static DWORD WINAPI
+Win32ThreadMain(LPVOID param)
+{
+    platform_thread *t = param;
+
+    t->fn(t->arg);
+    return 0;
+}
+
+static platform_thread *
+PlatformThreadStart(void (*fn)(void *arg), void *arg)
+{
+    platform_thread *t = malloc(sizeof *t);
+
+    if (!t) {
+        return NULL;
+    }
+    t->fn = fn;
+    t->arg = arg;
+    t->handle = CreateThread(NULL, 0, Win32ThreadMain, t, 0, NULL);
+    if (!t->handle) {
+        free(t);
+        return NULL;
+    }
+    return t;
+}
+
+static void
+PlatformThreadJoin(platform_thread *t)
+{
+    WaitForSingleObject(t->handle, INFINITE);
+    CloseHandle(t->handle);
+    free(t);
+}
+
+static void
+PlatformThreadYield(void)
+{
+    SwitchToThread();
+}
+
+static bool
+Win32DrivePath(const WCHAR *p)
+{
+    WCHAR d = p[0] | 0x20;
+
+    return d >= 'a' && d <= 'z' && p[1] == ':' && (p[2] == '\\' || p[2] == '/');
+}
+
+static uint8_t *
+Win32ReadRegular(HANDLE h, bool nofollow, size_t max, size_t *len)
+{
+    BY_HANDLE_FILE_INFORMATION info;
+    DWORD reject = FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE | (nofollow ? FILE_ATTRIBUTE_REPARSE_POINT : 0);
+    uint64_t size;
+    uint8_t *data;
+    size_t n = 0, cap;
+
+    if (GetFileType(h) != FILE_TYPE_DISK || !GetFileInformationByHandle(h, &info) || (info.dwFileAttributes & reject)) {
+        return NULL;
+    }
+    size = (uint64_t)info.nFileSizeHigh << 32 | info.nFileSizeLow;
+    if (size > max) {
+        return NULL;
+    }
+    cap = (size_t)size + 1;
+    data = malloc(cap);
+    if (!data) {
+        return NULL;
+    }
+    for (;;) {
+        DWORD got;
+
+        if (n == cap) {
+            size_t next = cap > max / 2 ? max + 1 : cap * 2;
+            uint8_t *grown = n > max ? NULL : realloc(data, next);
+
+            if (!grown) {
+                free(data);
+                return NULL;
+            }
+            data = grown;
+            cap = next;
+        }
+        if (!ReadFile(h, data + n, (DWORD)(cap - n < (1u << 30) ? cap - n : 1u << 30), &got, NULL)) {
+            free(data);
+            return NULL;
+        }
+        if (!got) {
+            break;
+        }
+        n += got;
+        if (n > max) {
+            free(data);
+            return NULL;
+        }
+    }
+    if (!n) {
+        free(data);
+        return NULL;
+    }
+    *len = n;
+    return data;
+}
+
+static HANDLE
+Win32OpenRegular(const char *path, DWORD access, DWORD flags)
+{
+    WCHAR w[WIN32_FILE_PATH];
+
+    if (!Win32Utf8To16(path, w, WIN32_FILE_PATH) || !Win32DrivePath(w)) {
+        return INVALID_HANDLE_VALUE;
+    }
+    return CreateFileW(w, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL, OPEN_EXISTING,
+                       flags | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+}
+
+static uint8_t *
+PlatformFileRead(const char *path, size_t max, size_t *len)
+{
+    HANDLE h = Win32OpenRegular(path, GENERIC_READ, 0);
+    uint8_t *data;
+
+    if (h == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    data = Win32ReadRegular(h, false, max, len);
+    CloseHandle(h);
+    return data;
+}
+
+static uint8_t *
+PlatformFileTakeTemp(const char *path, const char *marker, size_t max, size_t *len)
+{
+    WCHAR tmp[MAX_PATH + 1];
+    WCHAR w[WIN32_FILE_PATH];
+    DWORD tn = GetTempPathW(MAX_PATH + 1, tmp);
+    const char *base = path;
+    FILE_DISPOSITION_INFO gone = { TRUE };
+    size_t wl;
+    HANDLE h;
+    uint8_t *data;
+
+    for (const char *c = path; *c; c++) {
+        base = *c == '/' || *c == '\\' ? c + 1 : base;
+    }
+    if (!tn || tn > MAX_PATH || !strstr(base, marker) || !Win32Utf8To16(path, w, WIN32_FILE_PATH)) {
+        return NULL;
+    }
+    for (WCHAR *c = w; *c; c++) {
+        *c = *c == '/' ? '\\' : *c;
+    }
+    wl = wcslen(w);
+    if (wl <= tn || CompareStringOrdinal(w, (int)tn, tmp, (int)tn, TRUE) != CSTR_EQUAL || wcspbrk(w + tn, L"\\:")) {
+        return NULL;
+    }
+    h = CreateFileW(w, GENERIC_READ | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                    OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_SEQUENTIAL_SCAN, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return NULL;
+    }
+    data = Win32ReadRegular(h, true, max, len);
+    if (data) {
+        SetFileInformationByHandle(h, FileDispositionInfo, &gone, sizeof gone);
+    }
+    CloseHandle(h);
+    return data;
+}
+
+static bool
+PlatformFileExists(const char *path)
+{
+    HANDLE h = Win32OpenRegular(path, FILE_READ_ATTRIBUTES, 0);
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok;
+
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    ok = GetFileType(h) == FILE_TYPE_DISK && GetFileInformationByHandle(h, &info) &&
+         !(info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_DEVICE));
+    CloseHandle(h);
+    return ok;
+}
+
+static uint64_t
+PlatformFileStamp(const char *path)
+{
+    WCHAR w[SPAWN_PATH_MAX];
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    uint64_t mtime, size;
+
+    if (!Win32Utf8To16(path, w, SPAWN_PATH_MAX) || !GetFileAttributesExW(w, GetFileExInfoStandard, &a)) {
+        return 0;
+    }
+    mtime = ((uint64_t)a.ftLastWriteTime.dwHighDateTime << 32 | a.ftLastWriteTime.dwLowDateTime) * 100;
+    size = (uint64_t)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+    return mtime * 0x9e3779b97f4a7c15ull ^ size;
+}
+
+static int CALLBACK
+Win32FontFamilyFound(const LOGFONTW *lf, const TEXTMETRICW *tm, DWORD type, LPARAM param)
+{
+    (void)lf;
+    (void)tm;
+    (void)type;
+    *(bool *)param = true;
+    return 0;
+}
+
+static bool
+Win32FontFaceMatches(HDC dc, const WCHAR *name, const WCHAR *actual)
+{
+    LOGFONTW lf = { 0 };
+    bool found = false;
+
+    if (!lstrcmpiW(name, actual)) {
+        return true;
+    }
+    lf.lfCharSet = DEFAULT_CHARSET;
+    lstrcpynW(lf.lfFaceName, name, LF_FACESIZE);
+    EnumFontFamiliesExW(dc, &lf, Win32FontFamilyFound, (LPARAM)&found, 0);
+    return found;
+}
+
+static bool
+Win32FontCollectionMember(const uint8_t *ttc, size_t ttc_len, const uint8_t *dir, size_t dir_len, uint32_t *index)
+{
+    uint32_t count;
+
+    if (dir_len < 12 || ttc_len < 12 || memcmp(ttc, "ttcf", 4)) {
+        return false;
+    }
+    count = (uint32_t)ttc[8] << 24 | (uint32_t)ttc[9] << 16 | (uint32_t)ttc[10] << 8 | ttc[11];
+    if (count > (ttc_len - 12) / 4) {
+        return false;
+    }
+    for (uint32_t i = 0; i < count; i++) {
+        const uint8_t *p = ttc + 12 + (size_t)i * 4;
+        uint32_t off = (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
+
+        if (off <= ttc_len && dir_len <= ttc_len - off && !memcmp(ttc + off, dir, dir_len)) {
+            *index = i;
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint8_t *
+Win32FontCollection(HDC dc, DWORD ttc, size_t max, size_t *len, uint32_t *index)
+{
+    uint8_t head[12], *dir, *data;
+    DWORD dir_len;
+
+    if (ttc > max || ttc < 12 || GetFontData(dc, 0, 0, head, 12) != 12) {
+        return NULL;
+    }
+    dir_len = 12 + 16 * ((DWORD)head[4] << 8 | head[5]);
+    dir = malloc(dir_len);
+    data = malloc(ttc);
+    if (!dir || !data || GetFontData(dc, 0, 0, dir, dir_len) != dir_len || GetFontData(dc, WIN32_FONT_TTCF, 0, data, ttc) != ttc ||
+        !Win32FontCollectionMember(data, ttc, dir, dir_len, index)) {
+        free(dir);
+        free(data);
+        *index = 0;
+        return NULL;
+    }
+    free(dir);
+    *len = ttc;
+    return data;
+}
+
+static uint8_t *
+PlatformFontLoad(const char *family, bool bold, bool italic, bool exact, size_t max, size_t *len, uint32_t *index)
+{
+    WCHAR name[LF_FACESIZE], actual[LF_FACESIZE];
+    uint8_t *data = NULL;
+    HFONT font;
+    HGDIOBJ old;
+    DWORD n;
+    HDC dc;
+
+    *index = 0;
+    if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, family ? family : "Consolas", -1, name, LF_FACESIZE)) {
+        return NULL;
+    }
+    dc = CreateCompatibleDC(NULL);
+    if (!dc) {
+        return NULL;
+    }
+    font = CreateFontW(16, 0, 0, 0, bold ? FW_BOLD : FW_NORMAL, italic, FALSE, FALSE, DEFAULT_CHARSET, OUT_TT_ONLY_PRECIS,
+                       CLIP_DEFAULT_PRECIS, DEFAULT_QUALITY, FIXED_PITCH | FF_MODERN, name);
+    if (!font) {
+        DeleteDC(dc);
+        return NULL;
+    }
+    old = SelectObject(dc, font);
+    if (!exact || (GetTextFaceW(dc, LF_FACESIZE, actual) && Win32FontFaceMatches(dc, name, actual))) {
+        n = GetFontData(dc, WIN32_FONT_TTCF, 0, NULL, 0);
+        if (n != GDI_ERROR && n) {
+            data = Win32FontCollection(dc, n, max, len, index);
+        } else if ((n = GetFontData(dc, 0, 0, NULL, 0)) != GDI_ERROR && n && n <= max && (data = malloc(n))) {
+            if (GetFontData(dc, 0, 0, data, n) == n) {
+                *len = n;
+            } else {
+                free(data);
+                data = NULL;
+            }
+        }
+    }
+    SelectObject(dc, old);
+    DeleteObject(font);
+    DeleteDC(dc);
+    return data;
+}
+
+static bool
+PlatformEnvUserPath(char *buf, size_t cap, const char *xdg, str home_rel, str rel, str *out)
+{
+    char base[SPAWN_PATH_MAX];
+    str b;
+    int n;
+
+    if (PlatformEnvGet(xdg, base, sizeof base, &b)) {
+        n = snprintf(buf, cap, "%.*s/%.*s", (int)b.len, b.ptr, (int)rel.len, rel.ptr);
+    } else if (PlatformEnvGet("HOME", base, sizeof base, &b)) {
+        n = snprintf(buf, cap, "%.*s/%.*s/%.*s", (int)b.len, b.ptr, (int)home_rel.len, home_rel.ptr, (int)rel.len, rel.ptr);
+    } else {
+        return false;
+    }
+    if (n < 0 || (size_t)n >= cap) {
+        return false;
+    }
+    *out = (str){ buf, (size_t)n };
+    return true;
+}
+
+static char platform_diag_store[2048];
+static size_t platform_diag_len;
+static int platform_diag_visible = -1;
+
+static bool
+Win32StderrIsConsole(void)
+{
+    HANDLE h = GetStdHandle(STD_ERROR_HANDLE);
+    DWORD mode;
+
+    return h && h != INVALID_HANDLE_VALUE && GetConsoleMode(h, &mode);
+}
+
+static void
+PlatformDiagnosticsReport(const char *fmt, ...)
+{
+    char msg[512];
+    va_list ap;
+    int n;
+
+    va_start(ap, fmt);
+    n = vsnprintf(msg, sizeof msg - 2, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        return;
+    }
+    n = n < (int)sizeof msg - 3 ? n : (int)sizeof msg - 3;
+    if (platform_diag_visible < 0) {
+        fprintf(stderr, "velocitty: %.*s\n", n, msg);
+    }
+    if (platform_diag_visible > 0 || (platform_diag_visible < 0 && Win32StderrIsConsole())) {
+        return;
+    }
+    memcpy(msg + n, "\r\n", 2);
+    n += 2;
+    if (platform_diag_len + 11 + (size_t)n > sizeof platform_diag_store) {
+        return;
+    }
+    memcpy(platform_diag_store + platform_diag_len, "velocitty: ", 11);
+    memcpy(platform_diag_store + platform_diag_len + 11, msg, (size_t)n);
+    platform_diag_len += 11 + (size_t)n;
+}
+
+static str
+PlatformDiagnosticsTake(void)
+{
+    str out = { platform_diag_store, platform_diag_len };
+
+    platform_diag_len = 0;
+    return out;
+}
+
+static int
+PlatformPid(void)
+{
+    return (int)GetCurrentProcessId();
+}
+
+static int
+PlatformEnvSet(const char *name, const char *value)
+{
+    WCHAR k[256];
+    WCHAR *v = NULL;
+    int ok;
+
+    if (!Win32Utf8To16(name, k, 256)) {
+        return -1;
+    }
+    if (value) {
+        int n = MultiByteToWideChar(CP_UTF8, 0, value, -1, NULL, 0);
+
+        v = malloc((size_t)n * sizeof *v);
+        if (!v || !MultiByteToWideChar(CP_UTF8, 0, value, -1, v, n)) {
+            free(v);
+            return -1;
+        }
+    }
+    ok = SetEnvironmentVariableW(k, v);
+    free(v);
+    return ok ? 0 : -1;
+}
+
+static bool
+PlatformEnvGet(const char *key, char *buf, size_t cap, str *out)
+{
+    WCHAR k[256];
+    WCHAR v[SPAWN_PATH_MAX];
+    DWORD n;
+    int len;
+
+    if (!Win32Utf8To16(key, k, 256)) {
+        return false;
+    }
+    n = GetEnvironmentVariableW(k, v, SPAWN_PATH_MAX);
+    if (!n || n >= SPAWN_PATH_MAX) {
+        return false;
+    }
+    len = Win32Utf16To8(v, (int)n, buf, cap);
+    if (!len || (size_t)len >= cap) {
+        return false;
+    }
+    buf[len] = 0;
+    *out = (str){ buf, (size_t)len };
+    return true;
+}
+
+static int
+PlatformCwd(char *buf, size_t cap)
+{
+    WCHAR w[SPAWN_PATH_MAX];
+    DWORD n = GetCurrentDirectoryW(SPAWN_PATH_MAX, w);
+    int len;
+
+    if (!n || n >= SPAWN_PATH_MAX) {
+        return -1;
+    }
+    len = Win32Utf16To8(w, (int)n, buf, cap);
+    if (!len || (size_t)len >= cap) {
+        return -1;
+    }
+    buf[len] = 0;
+    return len;
+}
+
+static int
+PlatformChdir(const char *path)
+{
+    WCHAR w[SPAWN_PATH_MAX];
+
+    if (!Win32Utf8To16(path, w, SPAWN_PATH_MAX)) {
+        return -1;
+    }
+    return SetCurrentDirectoryW(w) ? 0 : -1;
+}
+
+static int
+PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_t width, uint32_t height)
+{
+    win32_window *ww = calloc(1, sizeof *ww);
+    WCHAR name[1024];
+    RECT r = { 0, 0, (LONG)width, (LONG)height };
+    DWORD style = WS_OVERLAPPEDWINDOW;
+
+    (void)class_name;
+    memset(w, 0, sizeof *w);
+    if (!ww) {
+        return -1;
+    }
+    ww->owner = w;
+    ww->cursor = LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM);
+    w->native = ww;
+    if (!Win32Utf8To16(title, name, 1024)) {
+        name[0] = 0;
+    }
+    AdjustWindowRectEx(&r, style, FALSE, 0);
+    ww->hwnd = CreateWindowExW(0, WIN32_CLASS, name, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
+                               r.bottom - r.top, NULL, NULL, GetModuleHandleW(NULL), ww);
+    if (!ww->hwnd) {
+        free(ww);
+        w->native = NULL;
+        return -1;
+    }
+    ww->hdc = GetDC(ww->hwnd);
+    GetClientRect(ww->hwnd, &r);
+    Win32Resize(ww, (uint32_t)(r.right > 0 ? r.right : 1), (uint32_t)(r.bottom > 0 ? r.bottom : 1));
+    if (!w->fb.pixels) {
+        PlatformWindowClose(w);
+        return -1;
+    }
+    ShowWindow(ww->hwnd, SW_SHOWNORMAL);
+    return 0;
+}
+
+static void
+PlatformWindowClose(window *w)
+{
+    win32_window *ww = w->native;
+
+    if (ww) {
+        if (ww->hdc) {
+            ReleaseDC(ww->hwnd, ww->hdc);
+        }
+        SetWindowLongPtrW(ww->hwnd, GWLP_USERDATA, 0);
+        DestroyWindow(ww->hwnd);
+        free(ww);
+    }
+    free(w->fb.pixels);
+    free(w->paste);
+    memset(w, 0, sizeof *w);
+}
+
+static framebuffer *
+PlatformWindowFramebuffer(window *w)
+{
+    return &w->fb;
+}
+
+static float
+PlatformWindowScale(window *w)
+{
+    win32_window *ww = w->native;
+    UINT dpi = ww ? GetDpiForWindow(ww->hwnd) : 96;
+
+    return dpi ? (float)dpi / 96.0f : 1.0f;
+}
+
+static uint32_t
+PlatformWindowRefreshRate(window *w)
+{
+    win32_window *ww = w->native;
+    MONITORINFOEXW mi;
+    DEVMODEW dm;
+
+    memset(&mi, 0, sizeof mi);
+    mi.cbSize = sizeof mi;
+    memset(&dm, 0, sizeof dm);
+    dm.dmSize = sizeof dm;
+    if (ww && GetMonitorInfoW(MonitorFromWindow(ww->hwnd, MONITOR_DEFAULTTONEAREST), (MONITORINFO *)&mi) &&
+        EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) && dm.dmDisplayFrequency > 1) {
+        return dm.dmDisplayFrequency;
+    }
+    return 60;
+}
+
+static void
+PlatformWindowPresentRect(window *w, uint32_t y, uint32_t h)
+{
+    win32_window *ww = w->native;
+    framebuffer *fb = &w->fb;
+    BITMAPINFO bmi;
+
+    if (!ww || !fb->pixels || y >= fb->height || !h) {
+        return;
+    }
+    if (h > fb->height - y) {
+        h = fb->height - y;
+    }
+    memset(&bmi, 0, sizeof bmi);
+    bmi.bmiHeader.biSize = sizeof bmi.bmiHeader;
+    bmi.bmiHeader.biWidth = (LONG)fb->stride;
+    bmi.bmiHeader.biHeight = -(LONG)h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    SetDIBitsToDevice(ww->hdc, 0, (int)y, fb->width, h, 0, 0, 0, h, fb->pixels + (size_t)y * fb->stride, &bmi,
+                      DIB_RGB_COLORS);
+}
+
+static void
+PlatformWindowPresent(window *w)
+{
+    PlatformWindowPresentRect(w, 0, w->fb.height);
+}
+
+static void
+PlatformWindowSetTitle(window *w, const char *title)
+{
+    win32_window *ww = w->native;
+    WCHAR name[1024];
+
+    if (ww && Win32Utf8To16(title, name, 1024)) {
+        SetWindowTextW(ww->hwnd, name);
+    }
+}
+
+static void
+Win32ImeApply(win32_window *ww)
+{
+    HIMC imc;
+    COMPOSITIONFORM cf;
+    CANDIDATEFORM df;
+
+    if (!ww->ime_set || !(imc = ImmGetContext(ww->hwnd))) {
+        return;
+    }
+    memset(&cf, 0, sizeof cf);
+    cf.dwStyle = CFS_POINT;
+    cf.ptCurrentPos.x = ww->ime.left;
+    cf.ptCurrentPos.y = ww->ime.top;
+    ImmSetCompositionWindow(imc, &cf);
+    memset(&df, 0, sizeof df);
+    df.dwStyle = CFS_EXCLUDE;
+    df.ptCurrentPos.x = ww->ime.left;
+    df.ptCurrentPos.y = ww->ime.bottom;
+    df.rcArea = ww->ime;
+    ImmSetCandidateWindow(imc, &df);
+    ImmReleaseContext(ww->hwnd, imc);
+}
+
+static void
+PlatformWindowSetTextInputRect(window *w, int32_t x, int32_t y, int32_t width, int32_t height)
+{
+    win32_window *ww = w->native;
+
+    if (!ww) {
+        return;
+    }
+    ww->ime = (RECT){ x, y, x + width, y + height };
+    ww->ime_set = true;
+    Win32ImeApply(ww);
+}
+
+static void
+PlatformWindowSetOpacity(window *w, uint8_t alpha)
+{
+    win32_window *ww = w->native;
+    LONG_PTR ex;
+
+    if (!ww) {
+        return;
+    }
+    ex = GetWindowLongPtrW(ww->hwnd, GWL_EXSTYLE);
+    if (alpha == 255) {
+        SetWindowLongPtrW(ww->hwnd, GWL_EXSTYLE, ex & ~(LONG_PTR)WS_EX_LAYERED);
+    } else {
+        SetWindowLongPtrW(ww->hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
+        SetLayeredWindowAttributes(ww->hwnd, 0, alpha, LWA_ALPHA);
+    }
+    RedrawWindow(ww->hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
+}
+
+static void
+PlatformWindowSetPointer(window *w, cursor_shape shape)
+{
+    static const LPCWSTR ids[] = {
+        [CURSOR_SHAPE_DEFAULT] = (LPCWSTR)IDC_IBEAM,   [CURSOR_SHAPE_TEXT] = (LPCWSTR)IDC_IBEAM,
+        [CURSOR_SHAPE_HAND] = (LPCWSTR)IDC_HAND,       [CURSOR_SHAPE_WAIT] = (LPCWSTR)IDC_WAIT,
+        [CURSOR_SHAPE_CROSSHAIR] = (LPCWSTR)IDC_CROSS, [CURSOR_SHAPE_NOT_ALLOWED] = (LPCWSTR)IDC_NO,
+        [CURSOR_SHAPE_HELP] = (LPCWSTR)IDC_HELP,
+    };
+    win32_window *ww = w->native;
+    POINT pt;
+    RECT r;
+
+    if (!ww || (unsigned)shape >= sizeof ids / sizeof ids[0]) {
+        return;
+    }
+    ww->cursor = LoadCursorW(NULL, ids[shape]);
+    if (GetCursorPos(&pt) && ScreenToClient(ww->hwnd, &pt) && GetClientRect(ww->hwnd, &r) && PtInRect(&r, pt)) {
+        SetCursor(ww->cursor);
+    }
+}
+
+static void
+PlatformWindowSetClipboard(window *w, str text)
+{
+    win32_window *ww = w->native;
+    int n = text.len ? MultiByteToWideChar(CP_UTF8, 0, text.ptr, (int)text.len, NULL, 0) : 0;
+    HGLOBAL mem;
+    WCHAR *dst;
+
+    if (!ww || n < 0 || text.len > INT_MAX || !(mem = GlobalAlloc(GMEM_MOVEABLE, ((size_t)n + 1) * sizeof(WCHAR)))) {
+        return;
+    }
+    dst = GlobalLock(mem);
+    if (n) {
+        MultiByteToWideChar(CP_UTF8, 0, text.ptr, (int)text.len, dst, n);
+    }
+    dst[n] = 0;
+    GlobalUnlock(mem);
+    if (!OpenClipboard(ww->hwnd)) {
+        GlobalFree(mem);
+        return;
+    }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, mem)) {
+        GlobalFree(mem);
+    }
+    CloseClipboard();
+}
+
+static void
+PlatformWindowRequestPaste(window *w, clipboard from)
+{
+    win32_window *ww = w->native;
+    HANDLE mem;
+    const WCHAR *src;
+    char *text;
+    int n;
+    event ev;
+
+    if (!ww || from != CLIPBOARD_CLIPBOARD || !OpenClipboard(ww->hwnd)) {
+        return;
+    }
+    if (!(mem = GetClipboardData(CF_UNICODETEXT)) || !(src = GlobalLock(mem))) {
+        CloseClipboard();
+        return;
+    }
+    n = WideCharToMultiByte(CP_UTF8, 0, src, -1, NULL, 0, NULL, NULL);
+    text = n > 0 ? malloc((size_t)n) : NULL;
+    if (text) {
+        WideCharToMultiByte(CP_UTF8, 0, src, -1, text, n, NULL, NULL);
+    }
+    GlobalUnlock(mem);
+    CloseClipboard();
+    if (!text) {
+        return;
+    }
+    free(w->paste);
+    w->paste = text;
+    w->paste_len = (size_t)n - 1;
+    memset(&ev, 0, sizeof ev);
+    ev.kind = EVENT_PASTE;
+    ev.paste = (str){ w->paste, w->paste_len };
+    Win32Push(ww, ev);
+}
+
+static bool
+PlatformDesktopCanOpen(str uri)
+{
+    return StrStartsWith(uri, STR("https://")) || StrStartsWith(uri, STR("http://")) || StrStartsWith(uri, STR("mailto:"));
+}
+
+static void
+PlatformDesktopOpenLink(str uri)
+{
+    WCHAR wide[URI_MAX_LEN + 1];
+    int n;
+
+    if (!PlatformDesktopCanOpen(uri) || uri.len > URI_MAX_LEN || memchr(uri.ptr, 0, uri.len)) {
+        return;
+    }
+    n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, uri.ptr, (int)uri.len, wide, URI_MAX_LEN);
+    if (n <= 0) {
+        return;
+    }
+    wide[n] = 0;
+    ShellExecuteW(NULL, L"open", wide, NULL, NULL, SW_SHOWNORMAL);
+}
+
+static bool
+PlatformWindowPollEvent(window *w, event *ev)
+{
+    win32_window *ww = w->native;
+    MSG msg;
+
+    if (!ww) {
+        return false;
+    }
+    while (!ww->len && PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+        if (msg.message == WM_QUIT) {
+            memset(ev, 0, sizeof *ev);
+            ev->kind = EVENT_QUIT;
+            return true;
+        }
+        TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    if (!ww->len) {
+        return false;
+    }
+    *ev = ww->queue[ww->head];
+    ww->head = (ww->head + 1) % WIN32_QUEUE;
+    ww->len--;
+    return true;
+}
+
+static DWORD WINAPI
+Win32PtyWriter(LPVOID arg)
+{
+    win32_pty *t = arg;
+
+    for (;;) {
+        size_t head, n;
+        DWORD put = 0;
+        BOOL ok;
+
+        EnterCriticalSection(&t->lock);
+        while (!t->wlen && !t->wclosed) {
+            LeaveCriticalSection(&t->lock);
+            WaitForSingleObject(t->wake, INFINITE);
+            EnterCriticalSection(&t->lock);
+        }
+        if (t->wclosed) {
+            LeaveCriticalSection(&t->lock);
+            return 0;
+        }
+        head = t->whead;
+        n = t->wlen < WIN32_WRITE_RING - head ? t->wlen : WIN32_WRITE_RING - head;
+        LeaveCriticalSection(&t->lock);
+        ok = WriteFile(t->in_w, t->wbuf + head, (DWORD)n, &put, NULL);
+        EnterCriticalSection(&t->lock);
+        if (!ok || !put) {
+            t->wclosed = true;
+        } else {
+            t->whead = (head + put) % WIN32_WRITE_RING;
+            t->wlen -= put;
+        }
+        LeaveCriticalSection(&t->lock);
+        SetEvent(t->wspace);
+    }
+}
+
+static bool
+Win32OutputPipe(HANDLE *server, HANDLE *client)
+{
+    static LONG serial;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    WCHAR name[96];
+
+    swprintf(name, 96, L"\\\\.\\pipe\\velocitty-%lu-%ld", GetCurrentProcessId(), InterlockedIncrement(&serial));
+    *server = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                               PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 0,
+                               WIN32_PIPE_BUFFER, 0, NULL);
+    if (*server == INVALID_HANDLE_VALUE) {
+        *server = NULL;
+        return false;
+    }
+    *client = CreateFileW(name, GENERIC_WRITE, 0, &sa, OPEN_EXISTING, 0, NULL);
+    if (*client == INVALID_HANDLE_VALUE) {
+        *client = NULL;
+        CloseHandle(*server);
+        *server = NULL;
+        return false;
+    }
+    return true;
+}
+
+static DWORD WINAPI
+Win32PtyCloser(LPVOID arg)
+{
+    win32_pty *t = arg;
+
+    win32_ClosePseudoConsole(t->pc);
+    return 0;
+}
+
+static void
+Win32PtyReap(win32_pty *t)
+{
+    if (t->closing || !t->proc || WaitForSingleObject(t->proc, 0) != WAIT_OBJECT_0) {
+        return;
+    }
+    t->closing = true;
+    t->closer = CreateThread(NULL, 0, Win32PtyCloser, t, 0, NULL);
+    if (!t->closer) {
+        win32_ClosePseudoConsole(t->pc);
+    }
+}
+
+static bool
+Win32QuoteArg(WCHAR *out, size_t cap, size_t *n, const char *arg)
+{
+    WCHAR w[SPAWN_PATH_MAX];
+    bool quote;
+    size_t slashes = 0;
+
+    if (!Win32Utf8To16(arg, w, SPAWN_PATH_MAX)) {
+        return false;
+    }
+    quote = !w[0] || wcspbrk(w, L" \t\"") != NULL;
+    if (*n && *n < cap) {
+        out[(*n)++] = L' ';
+    }
+    if (quote && *n < cap) {
+        out[(*n)++] = L'"';
+    }
+    for (WCHAR *c = w; *c; c++) {
+        if (*c == L'\\') {
+            slashes++;
+        } else {
+            if (*c == L'"') {
+                for (size_t i = 0; i < slashes + 1 && *n < cap; i++) {
+                    out[(*n)++] = L'\\';
+                }
+            }
+            slashes = 0;
+        }
+        if (*n < cap) {
+            out[(*n)++] = *c;
+        }
+    }
+    if (quote) {
+        for (size_t i = 0; i < slashes && *n < cap; i++) {
+            out[(*n)++] = L'\\';
+        }
+        if (*n < cap) {
+            out[(*n)++] = L'"';
+        }
+    }
+    return *n < cap;
+}
+
+static int
+PlatformPtyOpen(pty *p, dimensions dims, spawn_options spawn)
+{
+    static WCHAR cmd[WIN32_CMDLINE];
+    WCHAR cwd[SPAWN_PATH_MAX];
+    char shell[SPAWN_PATH_MAX];
+    const char *fallback[2] = { shell, NULL };
+    const char *const *argv = spawn.argv;
+    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
+    HANDLE in_r = NULL, out_w = NULL;
+    STARTUPINFOEXW si;
+    PROCESS_INFORMATION pi;
+    SIZE_T attr_n = 0;
+    COORD size = { (SHORT)(dims.cols ? dims.cols : 80), (SHORT)(dims.rows ? dims.rows : 24) };
+    win32_pty *t;
+    size_t n = 0;
+    str sh;
+
+    memset(p, 0, sizeof *p);
+    p->fd = PLATFORM_HANDLE_INVALID;
+    if (!argv || !argv[0]) {
+        if (!PlatformEnvGet("COMSPEC", shell, sizeof shell, &sh)) {
+            strcpy(shell, "cmd.exe");
+        }
+        argv = fallback;
+    }
+    for (size_t i = 0; argv[i]; i++) {
+        if (!Win32QuoteArg(cmd, WIN32_CMDLINE - 1, &n, argv[i])) {
+            return -1;
+        }
+    }
+    cmd[n] = 0;
+    if (spawn.cwd && !Win32Utf8To16(spawn.cwd, cwd, SPAWN_PATH_MAX)) {
+        return -1;
+    }
+    if (spawn.term) {
+        PlatformEnvSet("TERM", spawn.term);
+    }
+    if (spawn.program) {
+        PlatformEnvSet("TERM_PROGRAM", spawn.program);
+    }
+    t = calloc(1, sizeof *t);
+    if (!t) {
+        return -1;
+    }
+    t->wbuf = malloc(WIN32_WRITE_RING);
+    InitializeCriticalSection(&t->lock);
+    t->ready = CreateEventW(NULL, TRUE, FALSE, NULL);
+    t->batch = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    t->rdone = CreateEventW(NULL, TRUE, FALSE, NULL);
+    t->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
+    t->wspace = CreateEventW(NULL, FALSE, FALSE, NULL);
+    t->zero.hEvent = t->ready;
+    t->rov.hEvent = t->rdone;
+    if (!t->wbuf || !t->ready || !t->batch || !t->rdone || !t->wake || !t->wspace || !CreatePipe(&in_r, &t->in_w, &sa, 0) ||
+        !Win32OutputPipe(&t->out_r, &out_w) ||
+        win32_CreatePseudoConsole(size, in_r, out_w, 0, &t->pc) != S_OK) {
+        goto fail;
+    }
+    CloseHandle(in_r);
+    CloseHandle(out_w);
+    in_r = out_w = NULL;
+    memset(&si, 0, sizeof si);
+    si.StartupInfo.cb = sizeof si;
+    si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    si.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+    si.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+    si.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+    InitializeProcThreadAttributeList(NULL, 1, 0, &attr_n);
+    si.lpAttributeList = malloc(attr_n);
+    if (!si.lpAttributeList || !InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attr_n)) {
+        free(si.lpAttributeList);
+        goto fail;
+    }
+    if (!UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, t->pc, sizeof t->pc, NULL, NULL) ||
+        !CreateProcessW(NULL, cmd, NULL, NULL, FALSE, EXTENDED_STARTUPINFO_PRESENT, NULL, spawn.cwd ? cwd : NULL,
+                        &si.StartupInfo, &pi)) {
+        DeleteProcThreadAttributeList(si.lpAttributeList);
+        free(si.lpAttributeList);
+        goto fail;
+    }
+    DeleteProcThreadAttributeList(si.lpAttributeList);
+    free(si.lpAttributeList);
+    CloseHandle(pi.hThread);
+    t->proc = pi.hProcess;
+    t->writer = CreateThread(NULL, 0, Win32PtyWriter, t, 0, NULL);
+    p->native = t;
+    p->fd = t->ready;
+    p->pid = (int)pi.dwProcessId;
+    if (!t->writer) {
+        PlatformPtyClose(p);
+        return -1;
+    }
+    return 0;
+
+fail:
+    if (in_r) {
+        CloseHandle(in_r);
+    }
+    if (out_w) {
+        CloseHandle(out_w);
+    }
+    if (t->pc) {
+        win32_ClosePseudoConsole(t->pc);
+    }
+    if (t->in_w) {
+        CloseHandle(t->in_w);
+    }
+    if (t->out_r) {
+        CloseHandle(t->out_r);
+    }
+    if (t->ready) {
+        CloseHandle(t->ready);
+    }
+    if (t->batch) {
+        CloseHandle(t->batch);
+    }
+    if (t->rdone) {
+        CloseHandle(t->rdone);
+    }
+    if (t->wake) {
+        CloseHandle(t->wake);
+    }
+    if (t->wspace) {
+        CloseHandle(t->wspace);
+    }
+    DeleteCriticalSection(&t->lock);
+    free(t->wbuf);
+    free(t);
+    return -1;
+}
+
+static void
+PlatformPtyClose(pty *p)
+{
+    win32_pty *t = p->native;
+
+    if (!t) {
+        return;
+    }
+    if (t->proc && WaitForSingleObject(t->proc, 0) == WAIT_TIMEOUT) {
+        TerminateProcess(t->proc, 0);
+    }
+    EnterCriticalSection(&t->lock);
+    t->quit = true;
+    t->wclosed = true;
+    LeaveCriticalSection(&t->lock);
+    SetEvent(t->wake);
+    if (t->writer) {
+        while (WaitForSingleObject(t->writer, 10) == WAIT_TIMEOUT) {
+            CancelSynchronousIo(t->writer);
+        }
+        CloseHandle(t->writer);
+    }
+    if (t->zero_pending) {
+        DWORD got;
+
+        CancelIoEx(t->out_r, &t->zero);
+        GetOverlappedResult(t->out_r, &t->zero, &got, TRUE);
+    }
+    CloseHandle(t->out_r);
+    if (!t->closing) {
+        t->closing = true;
+        t->closer = CreateThread(NULL, 0, Win32PtyCloser, t, 0, NULL);
+        if (!t->closer) {
+            win32_ClosePseudoConsole(t->pc);
+        }
+    }
+    if (t->closer) {
+        WaitForSingleObject(t->closer, INFINITE);
+        CloseHandle(t->closer);
+    }
+    CloseHandle(t->in_w);
+    CloseHandle(t->proc);
+    CloseHandle(t->ready);
+    CloseHandle(t->batch);
+    CloseHandle(t->rdone);
+    CloseHandle(t->wake);
+    CloseHandle(t->wspace);
+    DeleteCriticalSection(&t->lock);
+    free(t->wbuf);
+    free(t);
+    p->native = NULL;
+    p->fd = PLATFORM_HANDLE_INVALID;
+    p->pid = 0;
+}
+
+static platform_handle
+PlatformPtyFd(const pty *p)
+{
+    return p->fd;
+}
+
+static void
+PlatformPtyWrite(pty *p, str bytes)
+{
+    win32_pty *t = p->native;
+
+    if (!t) {
+        return;
+    }
+    while (bytes.len) {
+        size_t tail, n;
+
+        EnterCriticalSection(&t->lock);
+        if (t->wclosed) {
+            LeaveCriticalSection(&t->lock);
+            return;
+        }
+        if (t->wlen == WIN32_WRITE_RING) {
+            LeaveCriticalSection(&t->lock);
+            WaitForSingleObject(t->wspace, INFINITE);
+            continue;
+        }
+        tail = (t->whead + t->wlen) % WIN32_WRITE_RING;
+        n = WIN32_WRITE_RING - t->wlen;
+        if (n > WIN32_WRITE_RING - tail) {
+            n = WIN32_WRITE_RING - tail;
+        }
+        if (n > bytes.len) {
+            n = bytes.len;
+        }
+        memcpy(t->wbuf + tail, bytes.ptr, n);
+        t->wlen += n;
+        LeaveCriticalSection(&t->lock);
+        bytes.ptr += n;
+        bytes.len -= n;
+        SetEvent(t->wake);
+    }
+}
+
+static void
+PlatformPtyFlush(pty *p)
+{
+    (void)p;
+}
+
+static void
+PlatformPtySetWinsize(pty *p, dimensions dims)
+{
+    win32_pty *t = p->native;
+    COORD size = { (SHORT)(dims.cols ? dims.cols : 80), (SHORT)(dims.rows ? dims.rows : 24) };
+
+    if (t && t->pc && !t->closing && win32_ResizePseudoConsole) {
+        win32_ResizePseudoConsole(t->pc, size);
+    }
+}
+
+static bool
+Win32PtyAvailable(win32_pty *t, DWORD *avail)
+{
+    DWORD got;
+
+    if (t->zero_pending && HasOverlappedIoCompleted(&t->zero)) {
+        t->zero_pending = false;
+        if (!GetOverlappedResult(t->out_r, &t->zero, &got, FALSE)) {
+            t->eof = true;
+        }
+    }
+    *avail = 0;
+    if (!t->eof && !PeekNamedPipe(t->out_r, NULL, 0, NULL, avail, NULL)) {
+        t->eof = true;
+    }
+    return !t->eof;
+}
+
+static int
+PlatformPtyRead(pty *p, char *dest, size_t cap)
+{
+    win32_pty *t = p->native;
+    DWORD avail, got = 0;
+
+    if (!t || !Win32PtyAvailable(t, &avail)) {
+        return PTY_HANGUP;
+    }
+    if (!avail) {
+        Win32PtyReap(t);
+        return PTY_WOULD_BLOCK;
+    }
+    if (avail > cap) {
+        avail = (DWORD)(cap < INT32_MAX ? cap : INT32_MAX);
+    }
+    if (!ReadFile(t->out_r, dest, avail, &got, &t->rov) &&
+        (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult(t->out_r, &t->rov, &got, TRUE))) {
+        t->eof = true;
+        return PTY_HANGUP;
+    }
+    t->streaming = got != 0;
+    return got ? (int)got : PTY_WOULD_BLOCK;
+}
+
+static void
+PlatformPtyWait(pty *p, window *w, int timeout_ms)
+{
+    win32_pty *t = p ? p->native : NULL;
+    win32_window *ww = w ? w->native : NULL;
+    HANDLE handles[2] = { 0 };
+    DWORD count = 0;
+    DWORD got;
+
+    if (ww && ww->len) {
+        return;
+    }
+    if (t) {
+        static uint8_t none;
+        DWORD avail;
+
+        if (!Win32PtyAvailable(t, &avail) || avail) {
+            return;
+        }
+        /* ConPTY writes a few bytes at a time: once some came, let more pile up. */
+        if (t->streaming) {
+            LARGE_INTEGER due = { .QuadPart = -WIN32_BATCH_100NS };
+
+            t->streaming = false;
+            SetWaitableTimer(t->batch, &due, 0, NULL, NULL, FALSE);
+            MsgWaitForMultipleObjectsEx(1, &t->batch, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms, QS_ALLINPUT,
+                                        MWMO_INPUTAVAILABLE);
+            return;
+        }
+        if (!t->zero_pending) {
+            ResetEvent(t->ready);
+            if (ReadFile(t->out_r, &none, 0, &got, &t->zero)) {
+                return;
+            }
+            if (GetLastError() != ERROR_IO_PENDING) {
+                t->eof = true;
+                return;
+            }
+            t->zero_pending = true;
+        }
+        handles[count++] = t->ready;
+        if (!t->closing && t->proc) {
+            handles[count++] = t->proc;
+        }
+    }
+    got = MsgWaitForMultipleObjectsEx(count, handles, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms, QS_ALLINPUT,
+                                      MWMO_INPUTAVAILABLE);
+    if (t && count == 2 && got == WAIT_OBJECT_0 + 1) {
+        Win32PtyReap(t);
+    }
+}

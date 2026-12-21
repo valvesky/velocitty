@@ -1,0 +1,35 @@
+# Build outputs
+*.exe
+*.o
+*.old
+/build
+/velocitty
+/tests/run
+/obj/
+/packages/
+/conpty.dll
+
+# Vendored runtime binaries ship with the source
+!/vendor/**/*.exe
+!/vendor/**/*.dll
+
+# Leftovers from the Zig build
+.zig-cache/
+zig-out/
+zig-pkg/
+
+# Local bench dumps
+/bench/
+
+# Local agent worktrees
+/.claude/worktrees/
+
+# OS and editors
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*~
+.idea/
+.vscode/
+__pycache__/

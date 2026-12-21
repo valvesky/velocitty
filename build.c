@@ -1,0 +1,311 @@
+#include "vendor/poof/poof.c"
+
+#include <stdbool.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#if defined(_WIN32)
+#include <direct.h>
+#else
+#include <sys/stat.h>
+#endif
+
+#if defined(_WIN32)
+#define APP_BIN  "velocitty.exe"
+#define TEST_BIN "tests/run.exe"
+#if defined(__aarch64__)
+#define CONPTY_DIR     "vendor/conpty/arm64/"
+#define PACKAGE_TRIPLE "aarch64-windows"
+#define PACKAGE_ARCH   "arm64"
+#define PACKAGE_MARCH  "-march=armv8-a"
+#else
+#define CONPTY_DIR     "vendor/conpty/x64/"
+#define PACKAGE_TRIPLE "x86_64-windows"
+#define PACKAGE_ARCH   "x64compatible"
+#define PACKAGE_MARCH  "-march=x86-64-v3"
+#endif
+#define PACKAGE_DIR    "packages"
+#define PACKAGE_STAGE  "obj/package"
+#else
+#define APP_BIN  "velocitty"
+#define TEST_BIN "tests/run"
+#endif
+
+static int Build(const char *output, const char *input, const char *resource, bool gui);
+
+static const char *Resource(void);
+static const char *Vendor(void);
+static int Copy(const char *to, const char *from);
+static int Runtime(void);
+static void MakeDir(const char *path);
+static bool ValidVersion(const char *v);
+static const char *FindIscc(char *buf, size_t cap);
+static int Package(const char *version);
+
+static int release;
+static const char *march = "-march=native";
+
+static const char *
+Resource(void)
+{
+#if defined(_WIN32)
+    if (PoofStale("velocitty.res.o", "src/velocitty.rc", "assets/velocitty.ico") &&
+        PoofCmd("windres", "src/velocitty.rc", "-O", "coff", "-o", "velocitty.res.o")) {
+        exit(1);
+    }
+    return "velocitty.res.o";
+#else
+    return NULL;
+#endif
+}
+
+static const char *
+Vendor(void)
+{
+    static char obj[96];
+
+    snprintf(obj, sizeof obj, "obj/vendor-%s.o", march + strlen("-march="));
+    MakeDir("obj");
+    if (PoofStale(obj, "vendor/vendor.c", "vendor/wuffs/wuffs.h", "vendor/wuffs/wuffs-v0.4.c") &&
+        PoofCompile((poof_compile_flags){
+            .output = obj,
+            .inputs = { "vendor/vendor.c" },
+            .flags = {
+                "-c", "-std=gnu99", march, "-w",
+#if defined(_WIN32)
+                "-Wa,-muse-unaligned-vector-move",
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+                "-Wa,-mbranches-within-32B-boundaries",
+#endif
+            },
+            .optimization = 2,
+        })) {
+        exit(1);
+    }
+    return obj;
+}
+
+static int
+Copy(const char *to, const char *from)
+{
+    char buf[1 << 16];
+    FILE *in, *out;
+    size_t n;
+    int err = 0;
+
+    if (!PoofStale(to, from)) {
+        return 0;
+    }
+    printf("[poof] copy %s -> %s\n", from, to);
+    in = fopen(from, "rb");
+    out = in ? fopen(to, "wb") : NULL;
+    if (!out) {
+        if (in) {
+            fclose(in);
+        }
+        return 1;
+    }
+    while ((n = fread(buf, 1, sizeof buf, in))) {
+        if (fwrite(buf, 1, n, out) != n) {
+            err = 1;
+            break;
+        }
+    }
+    err |= ferror(in);
+    fclose(in);
+    err |= fclose(out) != 0;
+    return err;
+}
+
+static int
+Runtime(void)
+{
+#if defined(_WIN32)
+    return Copy("conpty.dll", CONPTY_DIR "conpty.dll") || Copy("OpenConsole.exe", CONPTY_DIR "OpenConsole.exe");
+#else
+    return 0;
+#endif
+}
+
+static void
+MakeDir(const char *path)
+{
+#if defined(_WIN32)
+    _mkdir(path);
+#else
+    mkdir(path, 0755);
+#endif
+}
+
+static bool
+ValidVersion(const char *v)
+{
+    if (!v || !*v) {
+        return false;
+    }
+    for (; *v; v++) {
+        if (!strchr("0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ.-+", *v)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static const char *
+FindIscc(char *buf, size_t cap)
+{
+    static const char *const roots[] = { "ProgramFiles(x86)", "ProgramFiles", "LOCALAPPDATA" };
+    static const char *const subs[] = { "\\Inno Setup 6\\ISCC.exe", "\\Inno Setup 6\\ISCC.exe",
+                                        "\\Programs\\Inno Setup 6\\ISCC.exe" };
+
+    for (size_t i = 0; i < sizeof roots / sizeof *roots; i++) {
+        const char *root = getenv(roots[i]);
+        FILE *f;
+
+        if (!root || (size_t)snprintf(buf, cap, "%s%s", root, subs[i]) >= cap) {
+            continue;
+        }
+        f = fopen(buf, "rb");
+        if (f) {
+            fclose(f);
+            return buf;
+        }
+    }
+    return "ISCC";
+}
+
+static int
+Package(const char *version)
+{
+#if defined(_WIN32)
+    char name[128], stage[256], file[320], zip[320], tar[320], iscc[512];
+    char def_version[160], def_source[300], def_output[300], def_name[200], def_arch[64];
+    const char *root = getenv("SystemRoot");
+
+    if (!ValidVersion(version)) {
+        fprintf(stderr, "usage: ./build package <version>   (e.g. ./build package 2.0.0)\n");
+        return 1;
+    }
+    release = 1;
+    march = PACKAGE_MARCH;
+    if (Build(TEST_BIN, "tests/run.c", NULL, false) || PoofCmd("./" TEST_BIN)) {
+        fprintf(stderr, "[poof] tests failed for %s, not packaging\n", PACKAGE_MARCH);
+        return 1;
+    }
+    snprintf(name, sizeof name, "velocitty-%s-" PACKAGE_TRIPLE, version);
+    snprintf(stage, sizeof stage, PACKAGE_STAGE "/%s", name);
+    MakeDir("obj");
+    MakeDir(PACKAGE_STAGE);
+    MakeDir(stage);
+    MakeDir(PACKAGE_DIR);
+    snprintf(file, sizeof file, "%s/velocitty.exe", stage);
+    if (Build(file, "src/main.c", Resource(), true)) {
+        return 1;
+    }
+    snprintf(file, sizeof file, "%s/conpty.dll", stage);
+    if (Copy(file, CONPTY_DIR "conpty.dll")) {
+        return 1;
+    }
+    snprintf(file, sizeof file, "%s/OpenConsole.exe", stage);
+    if (Copy(file, CONPTY_DIR "OpenConsole.exe")) {
+        return 1;
+    }
+    snprintf(file, sizeof file, "%s/LICENSE", stage);
+    if (Copy(file, "LICENSE")) {
+        return 1;
+    }
+    snprintf(file, sizeof file, "%s/ConPTY-LICENSE", stage);
+    if (Copy(file, "vendor/conpty/LICENSE")) {
+        return 1;
+    }
+    snprintf(zip, sizeof zip, PACKAGE_DIR "/%s.zip", name);
+    snprintf(tar, sizeof tar, "%s\\System32\\tar.exe", root ? root : "C:\\Windows");
+    remove(zip);
+    if (PoofCmd(tar, "-a", "-c", "-f", zip, "-C", PACKAGE_STAGE, name)) {
+        return 1;
+    }
+    snprintf(def_version, sizeof def_version, "/DAppVersion=%s", version);
+    snprintf(def_source, sizeof def_source, "/DSourceDir=..\\%s", stage);
+    snprintf(def_output, sizeof def_output, "/DOutputDir=%s", "..\\" PACKAGE_DIR);
+    snprintf(def_name, sizeof def_name, "/DOutputName=%s-setup", name);
+    snprintf(def_arch, sizeof def_arch, "/DArchitectures=%s", PACKAGE_ARCH);
+    for (char *c = def_source + strlen("/DSourceDir="); *c; c++) {
+        *c = *c == '/' ? '\\' : *c;
+    }
+    if (PoofCmd(FindIscc(iscc, sizeof iscc), def_version, def_source, def_output, def_name, def_arch,
+                "scripts/windows.iss")) {
+        fprintf(stderr, "[poof] Inno Setup 6 (ISCC.exe) is required for the installer; %s was still written\n", zip);
+        return 1;
+    }
+    printf("[poof] wrote %s and " PACKAGE_DIR "/%s-setup.exe\n", zip, name);
+    return 0;
+#else
+    (void)version;
+    fprintf(stderr, "./build package: only Windows packaging exists so far\n");
+    return 1;
+#endif
+}
+
+static int
+Build(const char *output, const char *input, const char *resource, bool gui)
+{
+    return PoofCompile((poof_compile_flags){
+        .output = output,
+        .inputs = { input, Vendor(), resource },
+        .includes = { "src" },
+        .defines = { release ? "NDEBUG" : "DEBUG" },
+        .flags = {
+            "-std=gnu99", march, "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-ffp-contract=off",
+            "-isystem", "vendor/wuffs",
+            "-isystem", "vendor/stb",
+#if defined(_WIN32)
+            "-Wa,-muse-unaligned-vector-move",
+#endif
+#if defined(__x86_64__) || defined(__i386__)
+            "-Wa,-mbranches-within-32B-boundaries",
+#endif
+#if defined(__APPLE__)
+            "-framework", "AppKit", "-framework", "AudioToolbox", "-framework", "CoreGraphics",
+            "-framework", "QuartzCore", "-framework", "CoreText", "-framework", "CoreFoundation",
+#endif
+#if defined(_WIN32)
+            gui ? "-mwindows" : NULL,
+#endif
+        },
+#if defined(_WIN32)
+        .libs = { "user32", "gdi32", "shell32", "advapi32", "kernel32", "onecore", "imm32" },
+#elif defined(__APPLE__)
+        .libs = { "objc", "m", "pthread" },
+#else
+        .libs = { "m", "dl", "pthread", "util" },
+#endif
+        .optimization = release ? 2 : 0,
+        .debug = !release,
+    });
+}
+
+int
+main(int argc, char **argv)
+{
+    POOF_REBUILD_URSELF(argc, argv);
+
+    if (argc > 1 && !strcmp(argv[1], "test")) {
+        if (Build(TEST_BIN, "tests/run.c", NULL, false)) {
+            return 1;
+        }
+        return PoofCmd("./" TEST_BIN) != 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "package")) {
+        return Package(argc > 2 ? argv[2] : NULL);
+    }
+    release = argc > 1 && !strcmp(argv[1], "release");
+    if (Build(APP_BIN, "src/main.c", Resource(), release) || Runtime()) {
+        return 1;
+    }
+    if (argc > 1 && !strcmp(argv[1], "run")) {
+        return PoofCmd("./" APP_BIN) != 0;
+    }
+    return 0;
+}

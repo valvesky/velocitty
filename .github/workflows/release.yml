@@ -1,0 +1,238 @@
+name: Release
+
+# Pushing a v* tag builds, signs and publishes a release. Running the workflow
+# by hand builds unsigned packages as artifacts and publishes nothing.
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to stamp on the packages
+        required: true
+        default: 0.0.0-dev
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ github.event_name == 'push' && github.ref_name || inputs.version }}
+
+jobs:
+  linux:
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Build and package
+        run: |
+          version="${VERSION#v}"
+          cc -O2 -o build build.c
+          ./build package "$version"
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: packages-linux-${{ matrix.runner }}
+          path: packages/*.tar.gz
+          if-no-files-found: error
+
+  # Sign velocitty.exe, then rebuild the portable zip and the installer around
+  # the signed exe, then sign the installer. SignPath cannot open an Inno Setup
+  # payload, so the exe has to be signed before the installer is compiled.
+  # Each request uploads one PE file. upload-artifact zips it, which is the
+  # layout .signpath/artifact-configuration.xml expects. Without
+  # SIGNPATH_API_TOKEN the packages stay unsigned. Each signing request waits
+  # up to 60 minutes for approval.
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 150
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: false
+          install: mingw-w64-ucrt-x86_64-gcc mingw-w64-ucrt-x86_64-binutils
+
+      - name: Put the UCRT64 toolchain first on PATH
+        run: |
+          "${{ steps.msys2.outputs.msys2-location }}\ucrt64\bin" | Add-Content -Path $env:GITHUB_PATH
+
+      - name: Install Inno Setup if needed
+        run: |
+          $iscc = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
+          if (-not (Test-Path $iscc)) {
+            choco install innosetup --yes --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+
+      - name: Build and package
+        id: package
+        run: |
+          $version = $env:VERSION -replace '^v', ''
+          gcc --version
+          gcc -O2 -o build.exe build.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build.exe package $version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $name = "velocitty-$version-x86_64-windows"
+          if (-not (Test-Path "obj\package\$name\velocitty.exe")) { throw "build.c staged no obj\package\$name\velocitty.exe" }
+          "name=$name" | Add-Content -Path $env:GITHUB_OUTPUT
+
+      - name: Check SignPath token
+        id: signpath
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+        run: |
+          $enabled = '${{ github.event_name }}' -eq 'push' -and -not [string]::IsNullOrWhiteSpace($env:SIGNPATH_API_TOKEN)
+          if (-not $enabled) { Write-Host "Not signing: this is not a tag push, or SIGNPATH_API_TOKEN is not set." }
+          "enabled=$($enabled.ToString().ToLower())" | Add-Content -Path $env:GITHUB_OUTPUT
+
+      - name: Upload unsigned application
+        id: upload-unsigned-exe
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: signpath-unsigned-velocitty-exe
+          path: obj/package/${{ steps.package.outputs.name }}/velocitty.exe
+          if-no-files-found: error
+
+      - name: Sign application
+        id: sign-exe
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 42f31b5d-7538-4692-a5fc-bfebc92df329
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'velocitty' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'test-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-exe.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed-exe
+
+      # Mirrors the zip and ISCC steps of Package() in build.c. Running
+      # ./build package again would recompile and drop the signature.
+      - name: Repackage around the signed application
+        if: steps.signpath.outputs.enabled == 'true'
+        run: |
+          "Application signing request: ${{ steps.sign-exe.outputs.signing-request-web-url }}" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          $name = '${{ steps.package.outputs.name }}'
+          $version = $env:VERSION -replace '^v', ''
+          $exe = "obj\package\$name\velocitty.exe"
+          if (-not (Test-Path signed-exe\velocitty.exe)) {
+            Get-ChildItem -Recurse signed-exe | Format-Table FullName | Out-String | Write-Host
+            throw "SignPath returned no signed-exe\velocitty.exe"
+          }
+          if ((Get-FileHash signed-exe\velocitty.exe).Hash -eq (Get-FileHash $exe).Hash) { throw "signed exe is identical to the unsigned exe" }
+          Copy-Item signed-exe\velocitty.exe $exe -Force
+          Remove-Item "packages\$name.zip", "packages\$name-setup.exe"
+          & "$env:SystemRoot\System32\tar.exe" -a -c -f "packages\$name.zip" -C obj/package $name
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $iscc = Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Inno Setup 6\ISCC.exe'
+          & $iscc "/DAppVersion=$version" "/DSourceDir=..\obj\package\$name" "/DOutputDir=..\packages" "/DOutputName=$name-setup" "/DArchitectures=x64compatible" scripts\windows.iss
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Upload unsigned installer
+        id: upload-unsigned-setup
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: actions/upload-artifact@v7.0.2
+        with:
+          name: signpath-unsigned-setup
+          path: packages/${{ steps.package.outputs.name }}-setup.exe
+          if-no-files-found: error
+
+      - name: Sign installer
+        id: sign-setup
+        if: steps.signpath.outputs.enabled == 'true'
+        uses: signpath/github-action-submit-signing-request@f6d04783b4569d051e0c80105fe66e82819d0092 # v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 42f31b5d-7538-4692-a5fc-bfebc92df329
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG || 'velocitty' }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'test-signing' }}
+          github-artifact-id: ${{ steps.upload-unsigned-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed-setup
+
+      - name: Replace the installer and check both signatures
+        if: steps.signpath.outputs.enabled == 'true'
+        run: |
+          "Installer signing request: ${{ steps.sign-setup.outputs.signing-request-web-url }}" | Add-Content -Path $env:GITHUB_STEP_SUMMARY
+          $name = '${{ steps.package.outputs.name }}'
+          $setup = "packages\$name-setup.exe"
+          $signed = @(Get-ChildItem signed-setup -Filter *.exe -File)
+          if ($signed.Count -ne 1) { throw "expected one signed installer, found $($signed.Count)" }
+          if ((Get-FileHash $signed[0].FullName).Hash -eq (Get-FileHash $setup).Hash) { throw "signed installer is identical to the unsigned installer" }
+          Copy-Item $signed[0].FullName $setup -Force
+          Expand-Archive "packages\$name.zip" verify
+          foreach ($path in "verify\$name\velocitty.exe", $setup) {
+            $sig = Get-AuthenticodeSignature -LiteralPath $path
+            Write-Host "$path Authenticode status=$($sig.Status) signer=$($sig.SignerCertificate.Subject)"
+            if ([string]$sig.Status -in 'NotSigned', 'HashMismatch', 'NotSupportedFileFormat' -or -not $sig.SignerCertificate) {
+              throw "$path has no usable Authenticode signature"
+            }
+          }
+
+      - name: Install, launch and uninstall
+        run: |
+          $installer = (Get-ChildItem packages\*-setup.exe).FullName
+          $install = "$env:RUNNER_TEMP\Velocitty"
+          $p = Start-Process -FilePath $installer -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART',"/DIR=$install") -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Installer failed: $($p.ExitCode)" }
+          $app = Start-Process -FilePath "$install\velocitty.exe" -PassThru
+          Start-Sleep -Seconds 3
+          if ($app.HasExited) { throw "velocitty.exe exited on launch: $($app.ExitCode)" }
+          Stop-Process -Id $app.Id -Force
+          $app.WaitForExit()
+          $p = Start-Process -FilePath "$install\unins000.exe" -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path "$install\velocitty.exe")) { throw "Uninstall failed" }
+
+      - uses: actions/upload-artifact@v7.0.2
+        with:
+          name: packages-windows
+          path: |
+            packages/*.zip
+            packages/*-setup.exe
+          if-no-files-found: error
+
+  publish:
+    needs: [linux, windows]
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8.0.2
+        with:
+          pattern: packages-*
+          path: dist
+          merge-multiple: true
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          cd dist
+          for f in *; do [ -s "$f" ] || { echo "empty package: $f"; exit 1; }; done
+          sha256sum * > SHA256SUMS
+          cat SHA256SUMS
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "$GITHUB_REF_NAME already exists; refusing to overwrite it"
+            exit 1
+          fi
+          gh release create "$GITHUB_REF_NAME" --verify-tag --target "$GITHUB_SHA" \
+            --title "Velocitty ${GITHUB_REF_NAME#v}" --generate-notes --latest *
