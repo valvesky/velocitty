@@ -586,7 +586,7 @@ LinuxFontPattern(char *buf, size_t cap, const char *family, bool bold, bool ital
     if (n >= cap) {
         return false;
     }
-    tail = snprintf(buf + n, cap - n, "%s%s", bold ? ":weight=bold" : "", italic ? ":slant=italic" : "");
+    tail = stbsp_snprintf(buf + n, cap - n, "%s%s", bold ? ":weight=bold" : "", italic ? ":slant=italic" : "");
     return tail >= 0 && (size_t)tail < cap - n;
 }
 
@@ -626,7 +626,7 @@ PlatformFontLoad(const char *family, bool bold, bool italic, bool exact, size_t 
     }
     if (match && result == LINUX_FC_RESULT_OK && (!exact || !family || LinuxFontFamilyIs(match, family)) &&
         linux_fc.FcPatternGetString(match, "file", 0, &file) == LINUX_FC_RESULT_OK && file &&
-        snprintf(path, sizeof path, "%s", (const char *)file) < (int)sizeof path) {
+        stbsp_snprintf(path, sizeof path, "%s", (const char *)file) < (int)sizeof path) {
         if (linux_fc.FcPatternGetInteger(match, "index", 0, &face) != LINUX_FC_RESULT_OK) {
             face = 0;
         }
@@ -656,9 +656,9 @@ PlatformEnvUserPath(char *buf, size_t cap, const char *xdg, str home_rel, str re
     int n;
 
     if (PlatformEnvGet(xdg, base, sizeof base, &b) && b.ptr[0] == '/') {
-        n = snprintf(buf, cap, "%.*s/%.*s", (int)b.len, b.ptr, (int)rel.len, rel.ptr);
+        n = stbsp_snprintf(buf, cap, "%.*s/%.*s", (int)b.len, b.ptr, (int)rel.len, rel.ptr);
     } else if (PlatformEnvGet("HOME", base, sizeof base, &b)) {
-        n = snprintf(buf, cap, "%.*s/%.*s/%.*s", (int)b.len, b.ptr, (int)home_rel.len, home_rel.ptr, (int)rel.len, rel.ptr);
+        n = stbsp_snprintf(buf, cap, "%.*s/%.*s/%.*s", (int)b.len, b.ptr, (int)home_rel.len, home_rel.ptr, (int)rel.len, rel.ptr);
     } else {
         return false;
     }
@@ -681,7 +681,7 @@ PlatformDiagnosticsReport(const char *fmt, ...)
     int n;
 
     va_start(ap, fmt);
-    n = vsnprintf(msg, sizeof msg - 2, fmt, ap);
+    n = stbsp_vsnprintf(msg, sizeof msg - 2, fmt, ap);
     va_end(ap);
     if (n < 0) {
         return;
@@ -771,7 +771,7 @@ PlatformSpawnFindOnPath(str name, char buf[SPAWN_PATH_MAX])
         if (!dir.len) {
             dir = STR(".");
         }
-        n = snprintf(buf, SPAWN_PATH_MAX, "%.*s/%.*s", (int)dir.len, dir.ptr, (int)name.len, name.ptr);
+        n = stbsp_snprintf(buf, SPAWN_PATH_MAX, "%.*s/%.*s", (int)dir.len, dir.ptr, (int)name.len, name.ptr);
         if (n > 0 && n < SPAWN_PATH_MAX && !access(buf, X_OK)) {
             struct stat st;
 
@@ -855,10 +855,10 @@ LinuxChildEnv(spawn_options spawn)
     size_t count = 0, nvars = 0, bytes = 0;
     char **envp, *text;
 
-    snprintf(vars[nvars++], SPAWN_PATH_MAX, "TERM=%s", spawn.term ? spawn.term : IDENTITY_TERM);
-    snprintf(vars[nvars++], SPAWN_PATH_MAX, "COLORTERM=truecolor");
-    snprintf(vars[nvars++], SPAWN_PATH_MAX, "TERM_PROGRAM=%s", spawn.program ? spawn.program : IDENTITY_PROGRAM);
-    snprintf(vars[nvars++], SPAWN_PATH_MAX, "KITTY_WINDOW_ID=%d", (int)getpid());
+    stbsp_snprintf(vars[nvars++], SPAWN_PATH_MAX, "TERM=%s", spawn.term ? spawn.term : IDENTITY_TERM);
+    stbsp_snprintf(vars[nvars++], SPAWN_PATH_MAX, "COLORTERM=truecolor");
+    stbsp_snprintf(vars[nvars++], SPAWN_PATH_MAX, "TERM_PROGRAM=%s", spawn.program ? spawn.program : IDENTITY_PROGRAM);
+    stbsp_snprintf(vars[nvars++], SPAWN_PATH_MAX, "KITTY_WINDOW_ID=%d", (int)getpid());
     for (char **e = environ; e && *e; e++) {
         count++;
     }
@@ -1115,7 +1115,7 @@ PlatformPtyRead(pty *p, char *dest, size_t cap)
 static int
 PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_t width, uint32_t height)
 {
-    memset(w, 0, sizeof *w);
+    *w = (window){ .tabs = w->tabs };
     if (linux_kind == LINUX_BACKEND_WAYLAND) {
         return WaylandWindowOpen(w, title, class_name, width, height);
     }
@@ -1404,7 +1404,7 @@ LinuxHyprlandRequest(str request, char *reply, size_t cap, str *out)
         !PlatformEnvGet("HYPRLAND_INSTANCE_SIGNATURE", instance, sizeof instance, &s)) {
         return false;
     }
-    n = snprintf(addr.sun_path, sizeof addr.sun_path, "%s/hypr/%s/.socket.sock", r.ptr, s.ptr);
+    n = stbsp_snprintf(addr.sun_path, sizeof addr.sun_path, "%s/hypr/%s/.socket.sock", r.ptr, s.ptr);
     if (n < 0 || (size_t)n >= sizeof addr.sun_path) {
         return false;
     }
@@ -1562,8 +1562,8 @@ PlatformDesktopNotify(str title, str body)
 
     title = title.len ? StrTake(title, sizeof title_buf - 1) : STR("Velocitty");
     body = StrTake(body, sizeof body_buf - 1);
-    snprintf(title_buf, sizeof title_buf, "%.*s", (int)title.len, title.ptr);
-    snprintf(body_buf, sizeof body_buf, "%.*s", (int)body.len, body.ptr);
+    stbsp_snprintf(title_buf, sizeof title_buf, "%.*s", (int)title.len, title.ptr);
+    stbsp_snprintf(body_buf, sizeof body_buf, "%.*s", (int)body.len, body.ptr);
     PlatformDesktopReapNotifications();
     for (size_t i = 0; i < LINUX_NOTIFY_MAX; i++) {
         if (!linux_notify[i]) {
@@ -1612,7 +1612,7 @@ PlatformDesktopOpenTarget(str uri, str host, char *buf, size_t cap, str *out)
         return false;
     }
     path = StrDrop(rest, slash);
-    n = snprintf(buf, cap, "%s%.*s", prefix, (int)path.len, path.ptr);
+    n = stbsp_snprintf(buf, cap, "%s%.*s", prefix, (int)path.len, path.ptr);
     if (n < 0 || (size_t)n >= cap) {
         return false;
     }

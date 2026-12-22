@@ -13,7 +13,10 @@ Simple fast terminal emulator for Windows and Linux.
 </div>
 
 ## Features
+- Fast.
+- Low memory consuption.
 - Graphics (kitty protocol)
+- Tabs (Windows)
 
 ## Anti-Features
 - No multiplexing.
@@ -21,14 +24,14 @@ Simple fast terminal emulator for Windows and Linux.
 
 ## Installing
 
+> [!NOTE]
+> The Windows files are unsigned, a warning may be displayed.
+> Choose **More info**, then **Run anyway**.
+
 Get the [latest release](https://github.com/valvesky/velocitty/releases/latest).
 
-**Windows** (10 1903 or later): run the `-setup.exe`, or unpack the `.zip` and keep its files together.
-
-> [!NOTE]
-> The Windows files are unsigned, so SmartScreen may warn. Choose **More info**, then **Run anyway**.
-
-**Linux** (glibc 2.34 or later, with fontconfig): unpack the `.tar.gz` for your CPU, then run this in its directory:
+- **Windows (10 or later):** run the `-setup.exe` file, or unpack the `.zip` and keep its files together.
+- **Linux:** unpack the `.tar.gz` for your CPU, then run this in its directory:
 
 ```sh
 sudo make install
@@ -44,6 +47,39 @@ Needs GCC, and the X11 headers on Linux (`libx11-dev`).
 gcc -O2 -o build build.c
 ./build release
 ```
+
+## Keybinds
+
+| Keys | Action | Linux | Windows |
+| --- | --- | :-: | :-: |
+| `Ctrl+Shift+C` | Copy the selection | X | X |
+| `Ctrl+Shift+V`, `Shift+Insert` | Paste | X | X |
+| `Ctrl+Shift+T` | New tab with the default shell |   | X |
+| `Ctrl+Shift+Space` | Pick a shell for a new tab |   | X |
+| `Ctrl+Shift+W` | Close the tab |   | X |
+| `Ctrl+Tab` | Next tab |   | X |
+| `Ctrl+Shift+Tab` | Previous tab |   | X |
+| `Ctrl+Alt+1` to `Ctrl+Alt+8` | Go to that tab |   | X |
+| `Ctrl+Alt+9` | Go to the last tab |   | X |
+
+## Benchmarks
+
+```sh
+./build bench
+./velocitty-bench
+./velocitty-bench parse --save=before
+./velocitty-bench parse --compare=before
+```
+
+Results are compared in processor cycles, as clock speeds vary too much on a laptop.
+For a change in startup time, launch the old and the new build in turns:
+
+```sh
+./velocitty-bench startup --against=path/to/old/velocitty
+```
+
+`velocitty-bench +terminal-stream --data=FILE` works like `ghostty-bench`, and
+`velocitty-bench +generate WORKLOAD` writes the output to feed other terminals.
 
 ## Contributing
 

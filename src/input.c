@@ -49,7 +49,7 @@ InputFmt(char buf[INPUT_BUF], const char *fmt, ...)
     int n;
 
     va_start(ap, fmt);
-    n = vsnprintf(buf, INPUT_BUF, fmt, ap);
+    n = stbsp_vsnprintf(buf, INPUT_BUF, fmt, ap);
     va_end(ap);
     return n > 0 && n < INPUT_BUF ? (str){ buf, (size_t)n } : (str){ "", 0 };
 }
@@ -283,6 +283,37 @@ InputShortcut(key_code key, key_mod mods, uint32_t letter, event *ev)
     }
     return false;
 }
+
+#if PLATFORM_HAS_TABS
+/* Windows Terminal's keys for tabs. */
+static bool
+InputTabShortcut(key_code key, key_mod mods, uint32_t letter, event *ev)
+{
+    if (!mods.ctrl || mods.super) {
+        return false;
+    }
+    if (key == KEY_TAB && !mods.alt) {
+        ev->kind = EVENT_TAB_CYCLE;
+        ev->tab = (tab_input){ .step = mods.shift ? -1 : 1 };
+        return true;
+    }
+    if (mods.shift && !mods.alt && (letter == 't' || letter == 'w')) {
+        ev->kind = letter == 't' ? EVENT_TAB_NEW : EVENT_TAB_CLOSE;
+        ev->tab = (tab_input){ .at = -1 };
+        return true;
+    }
+    if (key == KEY_SPACE && mods.shift && !mods.alt) {
+        ev->kind = EVENT_TAB_PICK;
+        return true;
+    }
+    if (mods.alt && !mods.shift && letter >= '1' && letter <= '9') {
+        ev->kind = EVENT_TAB_SELECT;
+        ev->tab = (tab_input){ .at = letter == '9' ? -1 : (int)(letter - '1') };
+        return true;
+    }
+    return false;
+}
+#endif
 
 static void
 InputText(void *ctx, void (*out)(void *ctx, str bytes), str bytes, input_modes modes)

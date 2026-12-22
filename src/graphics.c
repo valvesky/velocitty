@@ -1,7 +1,6 @@
 #include "graphics.h"
 #include "simd.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <wuffs.h>
@@ -1989,11 +1988,11 @@ GraphicsKittyStoreReply(kitty_store *s, const kitty_command *cmd, const char *ms
         return;
     }
     if (cmd->id && cmd->place_id) {
-        n = snprintf(s->reply, sizeof s->reply, "\x1b_Gi=%u,p=%u;%s\x1b\\", cmd->id, cmd->place_id, msg);
+        n = stbsp_snprintf(s->reply, sizeof s->reply, "\x1b_Gi=%u,p=%u;%s\x1b\\", cmd->id, cmd->place_id, msg);
     } else if (cmd->id) {
-        n = snprintf(s->reply, sizeof s->reply, "\x1b_Gi=%u;%s\x1b\\", cmd->id, msg);
+        n = stbsp_snprintf(s->reply, sizeof s->reply, "\x1b_Gi=%u;%s\x1b\\", cmd->id, msg);
     } else {
-        n = snprintf(s->reply, sizeof s->reply, "\x1b_G;%s\x1b\\", msg);
+        n = stbsp_snprintf(s->reply, sizeof s->reply, "\x1b_G;%s\x1b\\", msg);
     }
     s->reply_len = n > 0 && (size_t)n < sizeof s->reply ? (size_t)n : 0;
 }

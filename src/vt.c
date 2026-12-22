@@ -1,7 +1,6 @@
 #include "vt.h"
 
 #include <stdarg.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -3472,7 +3471,7 @@ VtDcsDecrqssSgr(vt_state *vt)
     if (u == UNDERLINE_SINGLE) {
         n = VtDcsAppend(buf, sizeof buf, n, "4");
     } else if (u != UNDERLINE_NONE) {
-        snprintf(tmp, sizeof tmp, "4:%d", (int)u);
+        stbsp_snprintf(tmp, sizeof tmp, "4:%d", (int)u);
         n = VtDcsAppend(buf, sizeof buf, n, tmp);
     }
     if (a & ATTR_BLINK) {
@@ -3488,18 +3487,18 @@ VtDcsDecrqssSgr(vt_state *vt)
         n = VtDcsAppend(buf, sizeof buf, n, "9");
     }
     if (p->fg_index >= 0) {
-        snprintf(tmp, sizeof tmp, "38:5:%d", (int)p->fg_index);
+        stbsp_snprintf(tmp, sizeof tmp, "38:5:%d", (int)p->fg_index);
         n = VtDcsAppend(buf, sizeof buf, n, tmp);
     } else if (a & ATTR_FG_EXPLICIT) {
-        snprintf(tmp, sizeof tmp, "38:2::%u:%u:%u", p->fg.r, p->fg.g, p->fg.b);
+        stbsp_snprintf(tmp, sizeof tmp, "38:2::%u:%u:%u", p->fg.r, p->fg.g, p->fg.b);
         n = VtDcsAppend(buf, sizeof buf, n, tmp);
     }
     if (a & ATTR_BG_EXPLICIT) {
-        snprintf(tmp, sizeof tmp, "48:2::%u:%u:%u", p->bg.r, p->bg.g, p->bg.b);
+        stbsp_snprintf(tmp, sizeof tmp, "48:2::%u:%u:%u", p->bg.r, p->bg.g, p->bg.b);
         n = VtDcsAppend(buf, sizeof buf, n, tmp);
     }
     if (a & ATTR_UL_COLOR) {
-        snprintf(tmp, sizeof tmp, "58:2::%u:%u:%u", p->ul.r, p->ul.g, p->ul.b);
+        stbsp_snprintf(tmp, sizeof tmp, "58:2::%u:%u:%u", p->ul.r, p->ul.g, p->ul.b);
         n = VtDcsAppend(buf, sizeof buf, n, tmp);
     }
     if (n > 0) {
@@ -3770,7 +3769,7 @@ VtOsc4(vt_state *vt, str payload, str raw)
         if (StrEq(spec, STR("?"))) {
             char prefix[8];
 
-            snprintf(prefix, sizeof prefix, "4;%u", (unsigned)idx);
+            stbsp_snprintf(prefix, sizeof prefix, "4;%u", (unsigned)idx);
             VtOscReplyColor(vt, prefix, vt->table[idx], raw);
         } else if (VtParseColorSpec(spec, &c)) {
             VtSetIndexColor(vt, (uint8_t)idx, c);
@@ -3835,7 +3834,7 @@ VtOscColor(vt_state *vt, str payload, str raw, vt_dynamic which)
         case VT_DYN_SEL_FG: c = vt->has_sel_fg ? vt->sel_fg : vt->scheme.fg; break;
         default: c = vt->has_sel_bg ? vt->sel_bg : vt->scheme.bg; break;
         }
-        snprintf(prefix, sizeof prefix, "%u", (unsigned)which);
+        stbsp_snprintf(prefix, sizeof prefix, "%u", (unsigned)which);
         VtOscReplyColor(vt, prefix, c, raw);
         return;
     }

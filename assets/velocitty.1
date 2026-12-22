@@ -89,6 +89,23 @@ Paste CLIPBOARD into the PTY (bracketed paste if DECSET 2004 is on).
 .B Shift+Insert
 Same as Ctrl+Shift+V.
 .PP
+On Windows, tabs use the keys of Windows Terminal:
+.TP
+.B Ctrl+Shift+T
+Open a tab, running the same command as the first.
+.TP
+.B Ctrl+Shift+Space
+Pick a shell for a new tab, as the + button does.
+.TP
+.B Ctrl+Shift+W
+Close the tab.
+.TP
+.B Ctrl+Tab ", " Ctrl+Shift+Tab
+Show the next or the previous tab.
+.TP
+.B Ctrl+Alt+1 " to " Ctrl+Alt+8 ", " Ctrl+Alt+9
+Show that tab, or the last.
+.PP
 Other keys are sent as VT sequences (including application-cursor keys when
 the application has enabled them).
 .SH MOUSE

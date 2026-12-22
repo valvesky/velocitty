@@ -39,12 +39,16 @@ CloseApplications=yes
 [Tasks]
 Name: desktopicon; Description: "Create a desktop shortcut"; Flags: unchecked
 
+; Up to 2.0.0 these were beside velocitty.exe.
+[InstallDelete]
+Type: files; Name: "{app}\conpty.dll"
+Type: files; Name: "{app}\OpenConsole.exe"
+Type: files; Name: "{app}\ConPTY-LICENSE"
+
 [Files]
 Source: "{#SourceDir}\velocitty.exe"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\conpty.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\OpenConsole.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "{#SourceDir}\lib\*"; DestDir: "{app}\lib"; Flags: ignoreversion recursesubdirs
 Source: "{#SourceDir}\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#SourceDir}\ConPTY-LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\Velocitty"; Filename: "{app}\velocitty.exe"; WorkingDir: "{%USERPROFILE}"

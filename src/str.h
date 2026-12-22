@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include <stb_sprintf.h>
+
 #define STR(literal)        ((str){ (literal), sizeof(literal) - 1 })
 #define STR_NPOS            SIZE_MAX
 #define STR_SPACE           " \t\r\n"

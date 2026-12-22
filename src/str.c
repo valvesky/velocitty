@@ -1,6 +1,6 @@
 #include "str.h"
 
-#include <stdio.h>
+#include <limits.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -484,21 +484,23 @@ static bool
 StrBufAppendFmtV(str_buf *b, const char *fmt, va_list ap)
 {
     va_list again;
-    size_t room = b->cap - b->len;
+    size_t left = b->ptr ? b->cap - b->len : 0;
+    int room = left < INT_MAX ? (int)left : INT_MAX;
     int n;
 
     va_copy(again, ap);
-    n = vsnprintf(b->ptr ? b->ptr + b->len : NULL, b->ptr ? room : 0, fmt, ap);
+    /* With no room but a buffer, it would put the terminator before it. */
+    n = stbsp_vsnprintf(room ? b->ptr + b->len : NULL, room, fmt, ap);
     if (n < 0) {
         va_end(again);
         return false;
     }
-    if ((size_t)n >= room) {
+    if (n >= room) {
         if (!StrBufReserve(b, (size_t)n + 1)) {
             va_end(again);
             return false;
         }
-        vsnprintf(b->ptr + b->len, (size_t)n + 1, fmt, again);
+        stbsp_vsnprintf(b->ptr + b->len, n + 1, fmt, again);
     }
     va_end(again);
     b->len += (size_t)n;

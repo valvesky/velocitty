@@ -2382,7 +2382,7 @@ DrawDebugOverlay(frame *f, const vt_state *vt, uint32_t cell_w, uint32_t cell_h,
     }
     if (ov.hud && h >= 8 && w >= 24) {
         char buf[120];
-        int n = snprintf(buf, sizeof buf, "%u,%u%s%s%s%s%s %s s%u %u-%u D%u o%u%s%s", cur.row, cur.col, g->wrap_pending ? " LCF" : "",
+        int n = stbsp_snprintf(buf, sizeof buf, "%u,%u%s%s%s%s%s %s s%u %u-%u D%u o%u%s%s", cur.row, cur.col, g->wrap_pending ? " LCF" : "",
                          vt->flags.auto_wrap ? " W" : "", vt->flags.insert_mode ? " I" : "", VtAltScreen(vt) ? " ALT" : "",
                          vt->flags.reverse ? " REV" : "", DrawMouseName(vt->mouse), VtScrollOffset(vt), g->scroll_top,
                          g->scroll_bottom, dirty_n, vt->debug.last_osc, vt->flags.sync_output ? " SYNC" : "",

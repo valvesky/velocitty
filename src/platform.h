@@ -16,6 +16,26 @@
 #define PTY_HANGUP      (-2)
 #define SPAWN_PATH_MAX  4096
 
+/* A platform with tabs has the calls under PLATFORM_HAS_TABS below, and
+   hands its messages for the strip's part of the window to tabs.h. */
+#define PLATFORM_MAX_TABS 64
+#if defined(_WIN32)
+#define PLATFORM_HAS_TABS 1
+#else
+#define PLATFORM_HAS_TABS 0
+#endif
+
+/* Windows takes longer to start a program than to open a window, so the
+   first shell starts before the window, on a thread. The window opens hidden
+   and without a size, for PlatformWindowFit to give, and PlatformWindowShow
+   brings it up with its first frame. It calls shown as soon as that is on
+   screen, well before Windows is done showing the window. */
+#if defined(_WIN32)
+#define PLATFORM_LATE_SHOW 1
+#else
+#define PLATFORM_LATE_SHOW 0
+#endif
+
 #define DESKTOP_MIN_SCALE 0.25f
 #define DESKTOP_MAX_SCALE 8.0f
 
@@ -120,6 +140,13 @@ typedef enum {
     EVENT_FOCUS_GAINED,
     EVENT_FOCUS_LOST,
     EVENT_QUIT,
+#if PLATFORM_HAS_TABS
+    EVENT_TAB_NEW,
+    EVENT_TAB_PICK,   /* Ask which shell. */
+    EVENT_TAB_CLOSE,  /* at, or the one on screen if negative. */
+    EVENT_TAB_SELECT, /* at, or the last if negative. */
+    EVENT_TAB_CYCLE,  /* step is 1 or -1. */
+#endif
 } event_kind;
 
 typedef struct {
@@ -149,11 +176,17 @@ typedef struct {
 } mouse_input;
 
 typedef struct {
+    int at;
+    int step;
+} tab_input;
+
+typedef struct {
     event_kind kind;
     union {
         key_event   key;
         mouse_wheel wheel;
         mouse_input mouse;
+        tab_input   tab;
         clipboard   paste_from;
         str         paste;
         char        text[64];
@@ -175,10 +208,11 @@ typedef struct {
 } spawn_options;
 
 typedef struct {
-    void       *native;
-    framebuffer fb;
-    char       *paste;
-    size_t      paste_len;
+    void        *native;
+    framebuffer  fb;
+    char        *paste;
+    size_t       paste_len;
+    struct tabs *tabs; /* Set before the window opens. */
 } window;
 
 typedef struct {
@@ -190,6 +224,33 @@ typedef struct {
     size_t          pending_cap;
     size_t          pending_offset;
 } pty;
+
+typedef struct {
+    char name[128];
+    char program[SPAWN_PATH_MAX];
+    char icon[SPAWN_PATH_MAX]; /* The file that has it. */
+} tab_shell;
+
+typedef enum {
+    UI_SYMBOL_NEW,
+    UI_SYMBOL_CLOSE,
+    UI_SYMBOL_MINIMIZE,
+    UI_SYMBOL_MAXIMIZE,
+    UI_SYMBOL_RESTORE,
+} ui_symbol;
+
+typedef struct {
+    int32_t x0;
+    int32_t y0;
+    int32_t x1;
+    int32_t y1;
+} ui_rect;
+
+typedef struct {
+    int32_t x; /* Negative off the window. */
+    int32_t y;
+    bool    left;
+} ui_pointer;
 
 typedef struct platform_thread platform_thread;
 
@@ -205,14 +266,17 @@ typedef enum {
     STARTUP_MONITOR,
     STARTUP_FONTS,
     STARTUP_WINDOW,
-    STARTUP_PTY,
     STARTUP_STATE,
-    STARTUP_KEY,
     STARTUP_FRAME,
+    STARTUP_PTY,
+    STARTUP_KEY,
+    STARTUP_OUTPUT, /* The shell's first. */
+    STARTUP_PROMPT, /* The first frame with text in it. */
 } startup_stage;
 
 static bool PlatformInit(void);
 static void PlatformQuit(void);
+
 static uint64_t PlatformTime(void);
 static int PlatformPid(void);
 static int PlatformEnvSet(const char *name, const char *value);
@@ -230,12 +294,18 @@ static uint64_t PlatformFileStamp(const char *path);
 static uint8_t *PlatformFontLoad(const char *family, bool bold, bool italic, bool exact, size_t max, size_t *len, uint32_t *index);
 
 static int PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_t width, uint32_t height);
+#if PLATFORM_LATE_SHOW
+static int PlatformWindowFit(window *w, uint32_t width, uint32_t height);
+static void PlatformWindowShow(window *w, void (*shown)(void *ctx), void *ctx);
+#endif
 static void PlatformWindowClose(window *w);
 static framebuffer *PlatformWindowFramebuffer(window *w);
-static float PlatformWindowScale(window *w);
+static float PlatformWindowScale(window *w); /* On Windows, without a window: the main monitor's. */
 static uint32_t PlatformWindowRefreshRate(window *w);
 static void PlatformWindowPresent(window *w);
 static void PlatformWindowPresentRect(window *w, uint32_t y, uint32_t h);
+
+
 static void PlatformWindowSetTitle(window *w, const char *title);
 static void PlatformWindowSetTextInputRect(window *w, int32_t x, int32_t y, int32_t width, int32_t height);
 static void PlatformWindowSetOpacity(window *w, uint8_t alpha);
@@ -244,6 +314,7 @@ static void PlatformWindowSetClipboard(window *w, str text);
 static void PlatformWindowRequestPaste(window *w, clipboard from);
 static bool PlatformWindowPollEvent(window *w, event *ev);
 
+/* PTY */
 static int PlatformPtyOpen(pty *p, dimensions dims, spawn_options spawn);
 static void PlatformPtyClose(pty *p);
 static platform_handle PlatformPtyFd(const pty *p);
@@ -253,14 +324,32 @@ static void PlatformPtySetWinsize(pty *p, dimensions dims);
 static int PlatformPtyRead(pty *p, char *dest, size_t cap);
 static void PlatformPtyWait(pty *p, window *w, int timeout_ms);
 
+/* Environment Variables */
 static bool PlatformEnvGet(const char *key, char *buf, size_t cap, str *out);
 static bool PlatformEnvUserPath(char *buf, size_t cap, const char *xdg, str home_rel, str rel, str *out);
-
 static bool PlatformDesktopCanOpen(str uri);
 static void PlatformDesktopOpenLink(str uri);
-
 static void PlatformDiagnosticsReport(const char *fmt, ...);
 static str PlatformDiagnosticsTake(void);
+
+#if PLATFORM_HAS_TABS
+static bool PlatformWindowMaximized(const window *w);
+static ui_pointer PlatformWindowPointer(window *w);
+static void PlatformWindowCapture(window *w, bool on);
+static void PlatformWindowPush(window *w, const event *ev);
+static void PlatformWindowPresentTabs(window *w, const uint32_t *pixels, uint32_t width, uint32_t height);
+static int PlatformWindowPickShell(window *w, ui_rect anchor);
+
+/* Text and symbols come as width x height bytes of coverage, icons as
+   size x size premultiplied pixels. */
+static void PlatformUiPrepare(window *w); /* Makes the first text quick. For any thread. */
+static bool PlatformUiText(window *w, const char *text, uint8_t *mask, int32_t width, int32_t height);
+static bool PlatformUiSymbol(window *w, ui_symbol symbol, uint8_t *mask, int32_t width, int32_t height);
+static bool PlatformUiIcon(const char *file, int32_t size, uint32_t *pixels);
+
+static const char *const *PlatformShellArgv(int at);
+static void PlatformShellAbout(const char *const *argv, tab_shell *out);
+#endif
 
 #if defined(__linux__)
 static int PlatformWindowEventFd(window *w);

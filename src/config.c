@@ -1,7 +1,6 @@
 #include "config.h"
 
 #include <math.h>
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -797,7 +796,7 @@ ConfigEnvPath(char *buf, const char *env, const char *rel)
     if (!PlatformEnvGet(env, base, sizeof base, &b)) {
         return false;
     }
-    n = snprintf(buf, SPAWN_PATH_MAX, "%.*s/%s", (int)b.len, b.ptr, rel);
+    n = stbsp_snprintf(buf, SPAWN_PATH_MAX, "%.*s/%s", (int)b.len, b.ptr, rel);
     return n > 0 && n < SPAWN_PATH_MAX;
 }
 
@@ -876,7 +875,7 @@ ConfigOmarchyCurrentPath(char buf[SPAWN_PATH_MAX], const char *name)
     char rel[256];
     str out;
 
-    return snprintf(rel, sizeof rel, "omarchy/current/%s", name) < (int)sizeof rel &&
+    return stbsp_snprintf(rel, sizeof rel, "omarchy/current/%s", name) < (int)sizeof rel &&
            PlatformEnvUserPath(buf, SPAWN_PATH_MAX, "XDG_STATE_HOME", STR(".local/state"), StrCstr(rel), &out);
 }
 
@@ -885,7 +884,7 @@ ConfigOmarchyThemePath(char buf[SPAWN_PATH_MAX], const char *name)
 {
     char rel[256];
 
-    return snprintf(rel, sizeof rel, "theme/%s", name) < (int)sizeof rel && ConfigOmarchyCurrentPath(buf, rel);
+    return stbsp_snprintf(rel, sizeof rel, "theme/%s", name) < (int)sizeof rel && ConfigOmarchyCurrentPath(buf, rel);
 }
 
 static bool
@@ -893,7 +892,7 @@ ConfigViciThemePath(char buf[SPAWN_PATH_MAX], const char *name)
 {
     char rel[64];
 
-    return snprintf(rel, sizeof rel, "vici/current/theme/%s", name) < (int)sizeof rel && ConfigXdgPath(buf, rel);
+    return stbsp_snprintf(rel, sizeof rel, "vici/current/theme/%s", name) < (int)sizeof rel && ConfigXdgPath(buf, rel);
 }
 #endif
 

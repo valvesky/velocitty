@@ -2106,6 +2106,51 @@ TestStr(void)
     test_fail_allocs = false;
 }
 
+static bool
+TestFormatIs(int cap, const char *fmt, ...)
+{
+    char got[700], want[700];
+    va_list ap, again;
+    int n, m;
+
+    memset(got, '#', sizeof got);
+    memset(want, '#', sizeof want);
+    va_start(ap, fmt);
+    va_copy(again, ap);
+    n = stbsp_vsnprintf(got, cap, fmt, ap);
+    m = vsnprintf(want, (size_t)cap, fmt, again);
+    va_end(again);
+    va_end(ap);
+    return n == m && !strcmp(got, want) && got[cap] == '#';
+}
+
+/* Every kind of conversion the terminal uses, against the C library. */
+static void
+TestFormat(void)
+{
+    char wide[600];
+    str_buf buf = { 0 };
+
+    memset(wide, 'w', sizeof wide - 1);
+    wide[sizeof wide - 1] = '\0';
+    for (int cap = 1; cap < 640; cap += cap < 40 ? 1 : 37) {
+        CHECK(TestFormatIs(cap, "%s/%.*s|%.*s", "omarchy", 5, "current/theme", 0, "x"));
+        CHECK(TestFormatIs(cap, "\x1b[%u;%dH%c%%", 4294967295u, -2147483647 - 1, 'q'));
+        CHECK(TestFormatIs(cap, "%02x%04X%08d%llu", 7, 0x1F, -42, 18446744073709551615ull));
+        CHECK(TestFormatIs(cap, "%s", wide) && TestFormatIs(cap, "%.*s;%s", 520, wide, "end"));
+    }
+
+    /* A full buffer keeps its last byte, and the text goes in once it grows. */
+    CHECK(StrBufAppend(&buf, STR("a")));
+    while (buf.len < buf.cap) {
+        CHECK(StrBufAppend(&buf, STR("a")));
+    }
+    CHECK(StrBufAppendFmt(&buf, "%s", "") && buf.ptr[buf.len - 1] == 'a');
+    CHECK(StrBufAppendFmt(&buf, "%d", 12345) && !memcmp(buf.ptr + buf.len - 6, "a12345", 6));
+    CHECK(StrBufAppendFmt(&buf, "%s", wide) && !memcmp(buf.ptr + buf.len - 600, "5w", 2) && buf.ptr[buf.len - 1] == 'w');
+    StrBufFree(&buf);
+}
+
 static void
 TestBase64(void)
 {
@@ -2581,10 +2626,10 @@ TestKittyLazy(void)
             size_t cost;
 
             GraphicsKittyStoreInit(&s);
-            snprintf(buf, sizeof buf, "a=T,%s,o=z,i=7,p=3,m=1;%.*s", fixtures[f].header, (int)split, fixtures[f].payload);
+            stbsp_snprintf(buf, sizeof buf, "a=T,%s,o=z,i=7,p=3,m=1;%.*s", fixtures[f].header, (int)split, fixtures[f].payload);
             TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 8, 0);
             CHECK(s.assembling);
-            snprintf(buf, sizeof buf, "m=0;%s", fixtures[f].payload + split);
+            stbsp_snprintf(buf, sizeof buf, "m=0;%s", fixtures[f].payload + split);
             TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 8, 0);
             CHECK(!s.assembling);
             CHECK(TestReplyIs(&s, "\x1b_Gi=7,p=3;OK\x1b\\"));
@@ -2660,7 +2705,7 @@ TestKittyLazy(void)
         GraphicsPutBe32(png + 20, 1);
         memcpy(png + 24, "\x08\x06\x00\x00\x00\x00\x00\x00\x00", 9);
         TestBase64Encode(png, sizeof png, b64);
-        snprintf(buf, sizeof buf, "\x1b_Ga=T,f=100,i=9;%s\x1b\\", b64);
+        stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=100,i=9;%s\x1b\\", b64);
         TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 8, 0);
         CHECK(TestReplyHas(&s, "EINVAL") && !GraphicsKittyStoreFind(&s, 9));
     }
@@ -2718,20 +2763,20 @@ TestKittyAsync(void)
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
     GraphicsKittyStoreFinishDecodes(&s);
     CHECK(TestPixels(GraphicsKittyStoreFind(&s, 6), "\0\xff\0\xff", 4));
-    snprintf(buf, sizeof buf, "\x1b_Ga=T,f=100,i=7,q=2;%.40s\x1b\\", TEST_PNG_1X1);
+    stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=100,i=7,q=2;%.40s\x1b\\", TEST_PNG_1X1);
     TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 4, 0);
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
     GraphicsKittyStoreFinishDecodes(&s);
     CHECK(!GraphicsKittyStoreFind(&s, 7));
     TestKittyFeed(&s, "\x1b_Ga=d,d=A,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     for (uint32_t k = 0; k <= GRAPHICS_KITTY_MAX_JOBS; k++) {
-        snprintf(buf, sizeof buf, "\x1b_Ga=T,f=24,s=1,v=1,i=%u,q=2;/wAA\x1b\\", 20 + k);
+        stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=24,s=1,v=1,i=%u,q=2;/wAA\x1b\\", 20 + k);
         TestKittyFeed(&s, buf, (kitty_cursor){ .row = (uint16_t)(k % 4) }, 8, 4, 0);
     }
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
     CHECK(GraphicsKittyStoreFind(&s, last) && GraphicsKittyStoreFind(&s, last)->has_pending);
     for (uint32_t k = 0; k < GRAPHICS_KITTY_MAX_JOBS; k++) {
-        snprintf(buf, sizeof buf, "\x1b_Ga=d,d=I,i=%u,q=2;\x1b\\", 20 + k);
+        stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=d,d=I,i=%u,q=2;\x1b\\", 20 + k);
         TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 4, 0);
     }
     CHECK(GraphicsKittyStoreFinishDecodes(&s));
@@ -2756,7 +2801,7 @@ TestKittyPlacements(void)
     memset(rgba, 255, sizeof rgba);
     TestBase64Encode(rgba, sizeof rgba, b64);
     GraphicsKittyStoreInit(&s);
-    snprintf(buf, sizeof buf, "\x1b_Ga=T,f=32,s=4,v=2,i=7,q=2;%s\x1b\\", b64);
+    stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=32,s=4,v=2,i=7,q=2;%s\x1b\\", b64);
     GraphicsKittyStoreSetCellSize(&s, 2, 1);
     fed = TestKittyFeed(&s, buf, cursor, 20, 20, 0);
     CHECK(fed.moved && fed.cursor.row == 3 && fed.cursor.col == 4);
@@ -2764,7 +2809,7 @@ TestKittyPlacements(void)
     CHECK(!TestKittyFeed(&s, "\x1b_Ga=p,i=7,C=1,c=3,r=2;\x1b\\", cursor, 20, 20, 0).moved);
     fed = TestKittyFeed(&s, "\x1b_Ga=p,i=7,c=3;\x1b\\", cursor, 20, 20, 0);
     CHECK(fed.moved && fed.cursor.row == 4 && fed.cursor.col == 5);
-    snprintf(buf, sizeof buf, "\x1b_Ga=t,f=32,s=4,v=2,i=8,q=2;%s\x1b\\", b64);
+    stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=t,f=32,s=4,v=2,i=8,q=2;%s\x1b\\", b64);
     CHECK(!TestKittyFeed(&s, buf, cursor, 20, 20, 0).moved);
     GraphicsKittyStoreFree(&s);
 
@@ -2908,7 +2953,7 @@ TestKittyCache(void)
     s.max_cache_bytes = 24;
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     for (int id = 2; id < 5; id++) {
-        snprintf(buf, sizeof buf, "\x1b_Ga=t,f=32,s=1,v=1,i=%d,q=2;/wAA/w==\x1b\\", id);
+        stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=t,f=32,s=1,v=1,i=%d,q=2;/wAA/w==\x1b\\", id);
         TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 4, 0);
         CHECK(GraphicsKittyStoreCacheBytes(&s) <= s.max_cache_bytes);
     }
@@ -2928,7 +2973,7 @@ TestKittyCache(void)
     for (int k = 1; k < KITTY_MAX_PLACEMENTS; k++) {
         TestKittyFeed(&s, "\x1b_Ga=p,i=7,C=1,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     }
-    snprintf(buf, sizeof buf, "\x1b_Ga=p,i=%u,C=1,q=2;\x1b\\", anonymous);
+    stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=p,i=%u,C=1,q=2;\x1b\\", anonymous);
     TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(GraphicsKittyStoreFind(&s, anonymous) && s.placements_len == KITTY_MAX_PLACEMENTS);
     CHECK(s.placements[KITTY_MAX_PLACEMENTS - 1].image_id == anonymous);
@@ -2940,12 +2985,12 @@ TestKittyCache(void)
     }
     for (int id = 1; id < 6; id++) {
         for (int v = 0; v < 2; v++) {
-            snprintf(buf, sizeof buf, "\x1b_Ga=T,f=32,s=1,v=1,i=%d,C=1,q=2;/wAA/w==\x1b\\", id);
+            stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=32,s=1,v=1,i=%d,C=1,q=2;/wAA/w==\x1b\\", id);
             TestKittyFeed(&stores[v], buf, (kitty_cursor){ 0 }, 8, 4, 0);
             if (!v) {
                 GraphicsKittyStoreDecodeVisible(&stores[v], 0, 0, 4);
             }
-            snprintf(buf, sizeof buf, "\x1b_Ga=d,d=i,i=%d,q=2;\x1b\\", id);
+            stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=d,d=i,i=%d,q=2;\x1b\\", id);
             TestKittyFeed(&stores[v], buf, (kitty_cursor){ 0 }, 8, 4, 0);
             CHECK(GraphicsKittyStoreCacheBytes(&stores[v]) <= stores[v].max_cache_bytes);
         }
@@ -3007,9 +3052,9 @@ TestKittyDelete(void)
     {
         size_t mid = strlen(TEST_PNG_1X1) / 2;
 
-        snprintf(buf, sizeof buf, "\x1b_Ga=T,f=100,i=7,C=1,c=2,r=3,m=1;%.*s\x1b\\", (int)mid, TEST_PNG_1X1);
+        stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=100,i=7,C=1,c=2,r=3,m=1;%.*s\x1b\\", (int)mid, TEST_PNG_1X1);
         CHECK(!TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 8, 0).moved);
-        snprintf(buf, sizeof buf, "\x1b_Gm=0;%s\x1b\\", TEST_PNG_1X1 + mid);
+        stbsp_snprintf(buf, sizeof buf, "\x1b_Gm=0;%s\x1b\\", TEST_PNG_1X1 + mid);
         CHECK(!TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 8, 0).moved);
         CHECK(s.images_len == 1 && s.placements_len == 1 && s.placements[0].image_id == 7);
         CHECK(s.placements[0].columns == 2 && s.placements[0].rows == 3);
@@ -3166,12 +3211,12 @@ TestKittyFiles(void)
     kitty_command cmd;
 
     CHECK(GetTempPathA(sizeof tmp, tmp) > 0);
-    snprintf(path, sizeof path, "%svelocitty-kitty-test-%lu.png", tmp, GetCurrentProcessId());
+    stbsp_snprintf(path, sizeof path, "%svelocitty-kitty-test-%lu.png", tmp, GetCurrentProcessId());
     raw = TestUnb64(TEST_PNG_1X1, &n);
     CHECK(TestWriteFile(path, raw, n));
     TestFree(raw);
     TestBase64Encode((const uint8_t *)path, strlen(path), path_b64);
-    snprintf(seq, sizeof seq, "\x1b_Ga=T,f=100,t=f,i=9,C=1,c=1,r=1;%s\x1b\\", path_b64);
+    stbsp_snprintf(seq, sizeof seq, "\x1b_Ga=T,f=100,t=f,i=9,C=1,c=1,r=1;%s\x1b\\", path_b64);
     GraphicsKittyStoreInit(&s);
     TestKittyFeed(&s, seq, (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(s.images_len == 1 && s.placements_len == 1 && TestReplyIs(&s, "\x1b_Gi=9;OK\x1b\\"));
@@ -3181,7 +3226,7 @@ TestKittyFiles(void)
     CHECK(GraphicsKittyPathExists((str){ path_b64, strlen(path_b64) }));
     remove(path);
 
-    snprintf(path, sizeof path, "%svelocitty-tty-graphics-protocol-zlib-%lu", tmp, GetCurrentProcessId());
+    stbsp_snprintf(path, sizeof path, "%svelocitty-tty-graphics-protocol-zlib-%lu", tmp, GetCurrentProcessId());
     TestBase64Encode((const uint8_t *)path, strlen(path), path_b64);
     for (size_t f = 0; f < 3; f++) {
         raw = TestUnb64(fixtures[f].payload, &n);
@@ -3190,7 +3235,7 @@ TestKittyFiles(void)
 
             CHECK(TestWriteFile(path, raw, n));
             GraphicsKittyStoreInit(&s);
-            snprintf(seq, sizeof seq, "a=T,%s,o=z,t=%c,i=9;%s", fixtures[f].header, medium, path_b64);
+            stbsp_snprintf(seq, sizeof seq, "a=T,%s,o=z,t=%c,i=9;%s", fixtures[f].header, medium, path_b64);
             TestKittyFeed(&s, seq, (kitty_cursor){ 0 }, 8, 8, 0);
             CHECK(TestReplyIs(&s, "\x1b_Gi=9;OK\x1b\\"));
             CHECK(GraphicsKittyStoreFind(&s, 9) && GraphicsKittyStoreFind(&s, 9)->has_pending);
@@ -3214,13 +3259,13 @@ TestKittyFiles(void)
             CHECK(!GraphicsKittyLoadPayload(&cmd, &n));
         }
     }
-    snprintf(path, sizeof path, "%stty-graphics-protocol-%lu", tmp, GetCurrentProcessId());
+    stbsp_snprintf(path, sizeof path, "%stty-graphics-protocol-%lu", tmp, GetCurrentProcessId());
     CHECK(TestWriteFile(path, "abcd", 4));
     {
         char outside[MAX_PATH + 64], sub[MAX_PATH + 64];
 
-        snprintf(outside, sizeof outside, "%s..\\tty-graphics-protocol-%lu", tmp, GetCurrentProcessId());
-        snprintf(sub, sizeof sub, "%ssub\\tty-graphics-protocol-%lu", tmp, GetCurrentProcessId());
+        stbsp_snprintf(outside, sizeof outside, "%s..\\tty-graphics-protocol-%lu", tmp, GetCurrentProcessId());
+        stbsp_snprintf(sub, sizeof sub, "%ssub\\tty-graphics-protocol-%lu", tmp, GetCurrentProcessId());
         CHECK(!PlatformFileTakeTemp(outside, GRAPHICS_KITTY_TEMP_MARK, 64, &n));
         CHECK(!PlatformFileTakeTemp(sub, GRAPHICS_KITTY_TEMP_MARK, 64, &n));
     }
@@ -3429,7 +3474,7 @@ TestDumpCells(const vt_state *vt, test_buf *out)
             }
             cps = GridStylesText(vt->styles, c, &one, &len);
             for (size_t i = 0; i < len; i++) {
-                nn += (size_t)snprintf(name + nn, sizeof name - nn, "%s%04X", i ? "+" : "U+", cps[i]);
+                nn += (size_t)stbsp_snprintf(name + nn, sizeof name - nn, "%s%04X", i ? "+" : "U+", cps[i]);
             }
             if (a & ATTR_BOLD) {
                 attr[na++] = 'B';
@@ -3462,7 +3507,7 @@ TestDumpCells(const vt_state *vt, test_buf *out)
                 attr[na++] = '-';
             }
             attr[na] = 0;
-            n = snprintf(row, sizeof row, "%u %u %s #%02x%02x%02x #%02x%02x%02x %s\n", (unsigned)y, (unsigned)x, name,
+            n = stbsp_snprintf(row, sizeof row, "%u %u %s #%02x%02x%02x #%02x%02x%02x %s\n", (unsigned)y, (unsigned)x, name,
                          st.fg.r, st.fg.g, st.fg.b, st.bg.r, st.bg.g, st.bg.b, attr);
             TestBufPut(out, row, (size_t)n);
         }
@@ -3901,7 +3946,7 @@ TestVtDeccraOverlap(void)
         bool same = true;
 
         for (uint16_t y = 0; y < ROWS; y++) {
-            snprintf(seq, sizeof seq, "\x1b[%u;1H", y + 1u);
+            stbsp_snprintf(seq, sizeof seq, "\x1b[%u;1H", y + 1u);
             TestCsiOn(vt, seq);
             for (uint16_t x = 0; x < COLS; x++) {
                 VtPrintCodepoint(vt, 0x100 + y * COLS + x);
@@ -3917,7 +3962,7 @@ TestVtDeccraOverlap(void)
                 want[dt - 1 + y][dl - 1 + x] = 0x100 + (t - 1 + y) * COLS + (l - 1 + x);
             }
         }
-        snprintf(seq, sizeof seq, "\x1b[%u;%u;%u;%u;1;%u;%u;1$v", t, l, b, r, dt, dl);
+        stbsp_snprintf(seq, sizeof seq, "\x1b[%u;%u;%u;%u;1;%u;%u;1$v", t, l, b, r, dt, dl);
         TestCsiOn(vt, seq);
         for (uint16_t y = 0; y < ROWS; y++) {
             for (uint16_t x = 0; x < COLS; x++) {
@@ -4210,7 +4255,7 @@ TestVtImages(void)
 
     vt = TestVtNew(8, 8, 8);
     vt->flags.sixel_private_palette = false;
-    n = (size_t)snprintf(header, sizeof header, "\x1bP0;1;");
+    n = (size_t)stbsp_snprintf(header, sizeof header, "\x1bP0;1;");
     for (int i = 0; i < 256; i++) {
         header[n++] = '0';
         header[n++] = ';';
@@ -4350,8 +4395,8 @@ TestVtLargeKitty(void)
             while (off < b64_len) {
                 size_t end = off + 4096 < b64_len ? off + 4096 : b64_len;
                 int more = end < b64_len;
-                int n = off == 0 ? snprintf(head, sizeof head, "\x1b_Ga=T,f=32,s=%d,v=%d,i=7,q=2,c=20,r=10,m=%d;", W, H, more)
-                                 : snprintf(head, sizeof head, "\x1b_Gm=%d;", more);
+                int n = off == 0 ? stbsp_snprintf(head, sizeof head, "\x1b_Ga=T,f=32,s=%d,v=%d,i=7,q=2,c=20,r=10,m=%d;", W, H, more)
+                                 : stbsp_snprintf(head, sizeof head, "\x1b_Gm=%d;", more);
 
                 TestBufPut(&stream, head, (size_t)n);
                 TestBufPut(&stream, b64 + off, end - off);
@@ -4359,7 +4404,7 @@ TestVtLargeKitty(void)
                 off = end;
             }
         } else {
-            int n = snprintf(head, sizeof head, "\x1b_Ga=T,f=32,s=%d,v=%d,i=7,q=2,c=20,r=10;", W, H);
+            int n = stbsp_snprintf(head, sizeof head, "\x1b_Ga=T,f=32,s=%d,v=%d,i=7,q=2,c=20,r=10;", W, H);
 
             TestBufPut(&stream, head, (size_t)n);
             TestBufPut(&stream, b64, b64_len);
@@ -4572,7 +4617,7 @@ TestVtStyleCompaction(void)
             uint32_t gen = a->styles->gen;
 
             if (TestRandom(3) == 0) {
-                n = (size_t)snprintf(buf, sizeof buf, "\x1b[38;2;%u;%u;%u;48;5;%um", TestRandom(256), TestRandom(256),
+                n = (size_t)stbsp_snprintf(buf, sizeof buf, "\x1b[38;2;%u;%u;%u;48;5;%um", TestRandom(256), TestRandom(256),
                                      TestRandom(4), TestRandom(256));
                 piece = buf;
             } else {
@@ -5959,7 +6004,7 @@ TestConfig(void)
     CHECK(TestConfigParse("[general]\npad = 16_777_217\n", &c) && c.pad_px == 16777217);
     CHECK(TestConfigParse("[general]\npad = +4_294_967_295\n", &c) && c.pad_px == UINT32_MAX);
     for (size_t i = 0; i < sizeof bad_ints / sizeof bad_ints[0]; i++) {
-        snprintf(src, sizeof src, "[general]\npad = %s\n", bad_ints[i]);
+        stbsp_snprintf(src, sizeof src, "[general]\npad = %s\n", bad_ints[i]);
         CHECK(!TestConfigParse(src, &c));
     }
     CHECK(!TestConfigParse("[font]\nsize = 1e1000\n", &c));
@@ -6003,7 +6048,7 @@ TestConfig(void)
     CHECK(StrEq(ConfigFontFamilyName(&c.font_fallbacks[1]), STR("\xF0\x9F\x98\x80")));
     CHECK(StrEq(ConfigFontFamilyName(&c.font_fallbacks[2]), STR("literal\\t")));
     for (size_t i = 0; i < sizeof bad_escapes / sizeof bad_escapes[0]; i++) {
-        snprintf(src, sizeof src, "[font]\nfamily = \"%s\"\n", bad_escapes[i]);
+        stbsp_snprintf(src, sizeof src, "[font]\nfamily = \"%s\"\n", bad_escapes[i]);
         CHECK(!TestConfigParse(src, &c));
     }
 
@@ -6045,12 +6090,12 @@ TestConfig(void)
     CHECK(TestConfigOver("[other]\nfallbacks = ['Ignored']\n", &base, &unrelated) && unrelated.font_fallbacks_len == 2);
 
     for (size_t i = 0; i < sizeof bad_fallbacks / sizeof bad_fallbacks[0]; i++) {
-        snprintf(src, sizeof src, "[font]\nfallbacks = %s\n", bad_fallbacks[i]);
+        stbsp_snprintf(src, sizeof src, "[font]\nfallbacks = %s\n", bad_fallbacks[i]);
         CHECK(!TestConfigParse(src, &c));
     }
     CHECK(ConfigParse((str){ "[font]\nfallbacks = ['nul\0name']\n", 31 }, NULL, &c, NULL) != 0);
 
-    n = (size_t)snprintf(src, sizeof src, "[font]\nfallbacks = [");
+    n = (size_t)stbsp_snprintf(src, sizeof src, "[font]\nfallbacks = [");
     for (size_t i = 0; i < CONFIG_MAX_FONT_FALLBACKS; i++) {
         src[n++] = '\'';
         memset(src + n, 'a', CONFIG_MAX_FONT_FAMILY);
@@ -6064,7 +6109,7 @@ TestConfig(void)
     n--;
     memcpy(src + n, "'Extra']", 8);
     CHECK(ConfigParse((str){ src, n + 8 }, NULL, &c, NULL) != 0);
-    n = (size_t)snprintf(src, sizeof src, "[font]\nfallbacks = ['");
+    n = (size_t)stbsp_snprintf(src, sizeof src, "[font]\nfallbacks = ['");
     memset(src + n, 'a', CONFIG_MAX_FONT_FAMILY + 1);
     n += CONFIG_MAX_FONT_FAMILY + 1;
     memcpy(src + n, "']", 2);
@@ -6184,7 +6229,7 @@ TestDrawGraphics(test_term *t, uint16_t row, uint16_t col, const char *apc)
 {
     char buf[32];
 
-    snprintf(buf, sizeof buf, "\x1b" "7\x1b[%u;%uH", row + 1u, col + 1u);
+    stbsp_snprintf(buf, sizeof buf, "\x1b" "7\x1b[%u;%uH", row + 1u, col + 1u);
     TestDrawFeed(t, buf);
     TestDrawFeed(t, apc);
     TestDrawFeed(t, "\x1b" "8");
@@ -6455,7 +6500,7 @@ TestDrawLinks(void)
     for (int i = 0; i < HYPERLINKS_MIN_ENTRIES; i++) {
         char seq[64];
 
-        snprintf(seq, sizeof seq, "\x1b]8;;http://%d\x1b\\x\x1b]8;;\x1b\\", i);
+        stbsp_snprintf(seq, sizeof seq, "\x1b]8;;http://%d\x1b\\x\x1b]8;;\x1b\\", i);
         TestDrawFeed(t, seq);
     }
     CHECK(VtHyperlinksLive(&t->vt.hyperlinks) == HYPERLINKS_MIN_ENTRIES);
@@ -7151,6 +7196,18 @@ TestInputEvents(void)
     CHECK(InputShortcut(KEY_UNKNOWN, ctrl_shift, 'c', &ev) && ev.kind == EVENT_COPY_REQUEST);
     CHECK(!InputShortcut(KEY_UNKNOWN, ctrl, 'v', &ev) && !InputShortcut(KEY_UNKNOWN, alt, 'v', &ev));
 
+#if PLATFORM_HAS_TABS
+    CHECK(InputTabShortcut(KEY_UNKNOWN, ctrl_shift, 't', &ev) && ev.kind == EVENT_TAB_NEW);
+    CHECK(InputTabShortcut(KEY_UNKNOWN, ctrl_shift, 'w', &ev) && ev.kind == EVENT_TAB_CLOSE && ev.tab.at == -1);
+    CHECK(InputTabShortcut(KEY_SPACE, ctrl_shift, 0, &ev) && ev.kind == EVENT_TAB_PICK);
+    CHECK(InputTabShortcut(KEY_TAB, ctrl, 0, &ev) && ev.kind == EVENT_TAB_CYCLE && ev.tab.step == 1);
+    CHECK(InputTabShortcut(KEY_TAB, ctrl_shift, 0, &ev) && ev.kind == EVENT_TAB_CYCLE && ev.tab.step == -1);
+    CHECK(InputTabShortcut(KEY_UNKNOWN, ctrl_alt, '3', &ev) && ev.kind == EVENT_TAB_SELECT && ev.tab.at == 2);
+    CHECK(InputTabShortcut(KEY_UNKNOWN, ctrl_alt, '9', &ev) && ev.tab.at == -1);
+    CHECK(!InputTabShortcut(KEY_UNKNOWN, ctrl, 't', &ev) && !InputTabShortcut(KEY_TAB, alt, 0, &ev));
+    CHECK(!InputTabShortcut(KEY_UNKNOWN, ctrl_alt, '0', &ev));
+#endif
+
     c->len = 0;
     InputPaste(c, TestCaptureWrite, STR("a\n\nb\r\n\r\nc"), (input_modes){ 0 });
     CHECK(TestCaptureIs(c, STR("a\r\rb\r\rc")));
@@ -7237,14 +7294,14 @@ TestInputTextAndPaste(void)
 static void
 TestMainClicks(void)
 {
-    main_mouse a = { 0 }, b = { 0 };
+    tab_mouse a = { 0 }, b = { 0 };
     sel_point p = { .col = 4, .row = 2 };
 
     CHECK(MainMouseClick(&a, p, 100) == SEL_CELL);
     CHECK(MainMouseClick(&a, p, 150) == SEL_WORD);
     a.dragging = true;
     a.held = MOUSE_BUTTON_LEFT;
-    MainMouseReset(&a);
+    TabMouseReset(&a);
     CHECK(!a.dragging && a.held == MOUSE_BUTTON_NONE);
     CHECK(MainMouseClick(&b, p, 200) == SEL_CELL);
     CHECK(MainMouseClick(&a, p, 250) == SEL_CELL);
@@ -7307,54 +7364,157 @@ TestMainApp(void)
     size_t len;
     char *text;
 
-    if (!a || VtInit(&a->vt, 8, 2, 8) || DrawFrameInit(&a->frame, 64, 32)) {
+    if (!a || !(a->tabs.shown = TestCalloc(1, sizeof *a->tabs.shown)) || VtInit(&a->tabs.shown->vt, 8, 2, 8) || DrawFrameInit(&a->frame, 64, 32)) {
         fprintf(stderr, "TestMainApp failed\n");
         exit(1);
     }
-    a->pty.fd = PLATFORM_HANDLE_INVALID;
+    a->tabs.shown->pty.fd = PLATFORM_HANDLE_INVALID;
     a->window.fb = (framebuffer){ NULL, 128, 64, 128 };
     a->metrics = (main_metrics){ .scale = 1, .size_px = 16, .cell_w = 8, .cell_h = 16, .baseline = 13 };
 
     test_fail_allocs = true;
     CHECK(MainSyncGrid(a) == -1);
     test_fail_allocs = false;
-    CHECK(a->vt.cols == 8 && a->vt.rows == 2);
+    CHECK(a->tabs.shown->vt.cols == 8 && a->tabs.shown->vt.rows == 2);
     CHECK(MainSyncGrid(a) == 0);
-    CHECK(a->vt.cols == 16 && a->vt.rows == 4 && a->frame.width == 128 && a->frame.height == 64);
+    CHECK(a->tabs.shown->vt.cols == 16 && a->tabs.shown->vt.rows == 4 && a->frame.width == 128 && a->frame.height == 64);
 
-    VtFeedText(&a->vt, STR("ab_cd ef"));
+    VtFeedText(&a->tabs.shown->vt, STR("ab_cd ef"));
     TestMainMouseAt(a, EVENT_MOUSE_DOWN, 2, 2, 1000);
     TestMainMouseAt(a, EVENT_MOUSE_UP, 2, 2, 1010);
-    CHECK(!a->mouse.sel.on);
+    CHECK(!a->tabs.shown->mouse.sel.on);
     TestMainMouseAt(a, EVENT_MOUSE_DOWN, 2, 2, 1100);
     TestMainMouseAt(a, EVENT_MOUSE_UP, 2, 2, 1110);
-    text = DrawSelCopy(&a->vt, &a->mouse.sel, &len);
+    text = DrawSelCopy(&a->tabs.shown->vt, &a->tabs.shown->mouse.sel, &len);
     CHECK(text && StrEq((str){ text, len }, STR("ab_cd")));
     TestFree(text);
     TestMainMouseAt(a, EVENT_MOUSE_DOWN, 10, 2, 5000);
     TestMainMouseAt(a, EVENT_MOUSE_MOVE, 26, 2, 5010);
     TestMainMouseAt(a, EVENT_MOUSE_UP, 26, 2, 5020);
-    text = DrawSelCopy(&a->vt, &a->mouse.sel, &len);
+    text = DrawSelCopy(&a->tabs.shown->vt, &a->tabs.shown->mouse.sel, &len);
     CHECK(text && StrEq((str){ text, len }, STR("b_c")));
     TestFree(text);
 
-    VtFeedText(&a->vt, STR("\r\n1\r\n2\r\n3\r\n4\r\n5"));
+    VtFeedText(&a->tabs.shown->vt, STR("\r\n1\r\n2\r\n3\r\n4\r\n5"));
     ev.wheel = (mouse_wheel){ .up = true, .steps = 1 };
     MainDispatch(a, &ev);
-    CHECK(VtScrollOffset(&a->vt) == 1);
+    CHECK(VtScrollOffset(&a->tabs.shown->vt) == 1);
     ev = (event){ .kind = EVENT_TEXT_INPUT, .text = "x" };
     MainDispatch(a, &ev);
-    CHECK(VtScrollOffset(&a->vt) == 0 && !a->mouse.sel.on);
+    CHECK(VtScrollOffset(&a->tabs.shown->vt) == 0 && !a->tabs.shown->mouse.sel.on);
     a->running = true;
     MainDispatch(a, &(event){ .kind = EVENT_QUIT });
     CHECK(!a->running);
 
     DrawFrameFree(&a->frame);
-    VtFree(&a->vt);
+    VtFree(&a->tabs.shown->vt);
+    TestFree(a->tabs.shown);
     TestFree(a);
 }
 
+static bool
+TestTitleIs(tab *t, str title, const char *want)
+{
+    TabSetTitle(t, title);
+    return !strcmp(t->title, want);
+}
+
+static void
+TestTabs(void)
+{
+    static tab all[4];
+    tabs t = { .count = 4 };
+
+    for (int i = 0; i < 4; i++) {
+        t.list[i] = &all[i];
+    }
+    t.shown = &all[1];
+    CHECK(TabsIndex(&t, &all[2]) == 2 && TabsAt(&t, 3) == &all[3] && TabsAt(&t, -1) == &all[3] && !TabsAt(&t, 4));
+    CHECK(TabsSurvivor(&t) == &all[1]);
+    all[1].closing = true;
+    CHECK(TabsSurvivor(&t) == &all[2]);
+    all[2].closing = all[3].closing = true;
+    CHECK(TabsSurvivor(&t) == &all[0]);
+    all[0].closing = true;
+    CHECK(!TabsSurvivor(&t));
+
+    TabsMove(&t, 0, 2);
+    CHECK(t.list[0] == &all[1] && t.list[1] == &all[2] && t.list[2] == &all[0] && t.list[3] == &all[3]);
+    TabsMove(&t, 2, 0);
+    CHECK(t.list[0] == &all[0] && t.list[1] == &all[1] && t.list[2] == &all[2]);
+
+    CHECK(TestTitleIs(&all[0], STR("vim"), "vim") && TestTitleIs(&all[0], STR(""), ""));
+    strcpy(all[0].shell.name, "Tool");
+    strcpy(all[0].shell.program, "C:\\x\\Tool.EXE");
+    CHECK(TestTitleIs(&all[0], STR("c:\\X\\tool.exe - ping"), "Tool - ping"));
+    CHECK(TestTitleIs(&all[0], STR(""), "Tool") && TestTitleIs(&all[0], STR("vim"), "vim"));
+}
+
+#if PLATFORM_HAS_TABS
+/* The strip without a window behind it: nothing to capture or draw on. */
+static void
+TestTabStrip(void)
+{
+    static tab all[3];
+    tabs t = { .count = 3, .width = 1200, .scale = 1 };
+    window w = { .tabs = &t };
+    ui_rect r;
+
+    for (int i = 0; i < 3; i++) {
+        t.list[i] = &all[i];
+    }
+    t.shown = &all[0];
+    CHECK(TabsHeight(&w) == 40);
+    r = TabsRect(&w, (tab_part){ TAB_PART_TAB, 1 });
+    CHECK(r.x0 == 248 && r.x1 == 488 && r.y0 == 8 && r.y1 == 40);
+    CHECK(TabsPartEq(TabsHit(&w, 300, 20), (tab_part){ TAB_PART_TAB, 1 }));
+    CHECK(TabsPartEq(TabsHit(&w, 470, 24), (tab_part){ TAB_PART_CROSS, 1 }));
+    CHECK(TabsHit(&w, 745, 24).kind == TAB_PART_NEW && TabsHit(&w, 900, 24).kind == TAB_PART_GRIP);
+    CHECK(TabsHit(&w, 1199, 5).kind == TAB_PART_CLOSE && TabsHit(&w, 1130, 5).kind == TAB_PART_MAXIMIZE);
+    CHECK(TabsHit(&w, 300, 40).kind == TAB_PART_NONE && TabsHit(&w, -1, 5).kind == TAB_PART_NONE);
+
+    TabsPress(&w, 20, 20);
+    TabsDrag(&w, 22);
+    CHECK(t.captured && !t.dragging);
+    TabsDrag(&w, 20 + 130);
+    CHECK(t.dragging && t.list[0] == &all[1] && t.list[1] == &all[0] && t.shown == &all[0]);
+    TabsDrag(&w, 5000);
+    CHECK(t.list[2] == &all[0] && TabsRect(&w, (tab_part){ TAB_PART_TAB, 2 }).x0 == 488);
+    TabsLift(&w, 5000, 20);
+    CHECK(!t.captured && !t.dragging && !t.down.kind);
+
+    TabsHold(&w, TAB_PART_CLOSE);
+    CHECK(!TabsLetGo(&w, TAB_PART_MINIMIZE) && !TabsLetGo(&w, TAB_PART_CLOSE));
+    TabsHold(&w, TAB_PART_CLOSE);
+    CHECK(TabsLetGo(&w, TAB_PART_CLOSE) && !TabsLetGo(&w, TAB_PART_NONE));
+
+    t.width = 300;
+    CHECK(TabsRect(&w, (tab_part){ TAB_PART_TAB, 0 }).x1 > TabsRect(&w, (tab_part){ TAB_PART_TAB, 0 }).x0);
+    t.count = 0;
+    TabsFree(&t);
+}
+#endif
+
 #if defined(_WIN32)
+static void
+TestShells(void)
+{
+    const char *const other[] = { "C:\\x\\Tool.EXE", "-a", NULL };
+    tab_shell *s = TestMalloc(sizeof *s);
+
+    PlatformShellAbout(NULL, s);
+    CHECK(!strcmp(s->name, "Command Prompt"));
+    PlatformShellAbout(other, s);
+    CHECK(!strcmp(s->name, "Tool") && !strcmp(s->program, other[0]));
+
+    CHECK(win32_shells_len >= 2 && !PlatformShellArgv(-1) && !PlatformShellArgv(win32_shells_len));
+    for (int i = 0; i < win32_shells_len; i++) {
+        PlatformShellAbout(PlatformShellArgv(i), s);
+        CHECK(!strcmp(s->name, win32_shells[i].about.name));
+    }
+    TestFree(s);
+}
+
 static void
 TestImagePaste(void)
 {
@@ -7513,6 +7673,7 @@ main(void)
     TestRingPressure();
     TestStr();
     TestBase64();
+    TestFormat();
     TestSixel();
     TestKittyParse();
     TestKittyDecode();
@@ -7558,6 +7719,7 @@ main(void)
 #if defined(_WIN32)
     TestFontCollectionMember();
     TestImagePaste();
+    TestShells();
 #endif
     TestFontSource();
     TestDiagnostics();
@@ -7580,6 +7742,10 @@ main(void)
     TestMainSizes();
     TestMainCli();
     TestMainApp();
+    TestTabs();
+#if PLATFORM_HAS_TABS
+    TestTabStrip();
+#endif
 #if defined(__linux__)
     TestDesktop();
     TestWaylandFade();

@@ -8,10 +8,13 @@
 #undef NTDDI_VERSION
 #define NTDDI_VERSION 0x0A000007
 #include <windows.h>
+#include <dwmapi.h>
 #include <imm.h>
 #include <shellapi.h>
+#include <shlobj.h>
 
 #include <limits.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,8 +27,14 @@
 #define WIN32_FONT_TTCF                0x66637474u
 #define WIN32_CMDLINE                  32768
 #define WIN32_ICON_ID                  1
+#define WIN32_MANIFEST_ID              2
 #define WIN32_BATCH_100NS              10000
 #define WIN32_FILE_PATH                4096
+#if defined(__aarch64__)
+#define WIN32_LIB                      L"lib\\arm64\\"
+#else
+#define WIN32_LIB                      L"lib\\x64\\"
+#endif
 
 /* GDI+'s flat API, which has no C header. */
 #define WIN32_GDIPLUS_API(X)                                                                                                      \
@@ -38,6 +47,7 @@
 typedef HRESULT(WINAPI *win32_create_pc)(COORD, HANDLE, HANDLE, DWORD, void **);
 typedef HRESULT(WINAPI *win32_resize_pc)(void *, COORD);
 typedef void(WINAPI *win32_close_pc)(void *);
+typedef int(WINAPI *win32_set_app_mode)(int);
 
 typedef struct {
     UINT32 version;
@@ -45,6 +55,19 @@ typedef struct {
     BOOL   no_thread;
     BOOL   no_codecs;
 } win32_gdiplus_input;
+
+/* What the tab strip is drawn with, in the monitor's scale. */
+typedef struct {
+    UINT      dpi;
+    HFONT     text; /* The fonts are NULL until something is drawn with them. */
+    HFONT     symbols;
+    HFONT     symbol_new;
+    HDC       dc;
+    HBITMAP   bitmap;
+    uint32_t *pixels;
+    int       width;
+    int       height;
+} win32_ui;
 
 typedef struct {
     HWND     hwnd;
@@ -59,6 +82,11 @@ typedef struct {
     HCURSOR  cursor;
     RECT     ime;
     bool     ime_set;
+    bool     presented;
+    void   (*shown)(void *ctx);
+    void    *shown_ctx;
+    platform_thread *late;
+    win32_ui ui;
 } win32_window;
 
 typedef struct {
@@ -91,6 +119,8 @@ static LARGE_INTEGER win32_freq;
 static win32_create_pc win32_CreatePseudoConsole;
 static win32_resize_pc win32_ResizePseudoConsole;
 static win32_close_pc win32_ClosePseudoConsole;
+static WCHAR win32_conpty[MAX_PATH];
+
 
 static bool
 Win32Utf8To16(const char *s, WCHAR *out, int cap)
@@ -192,8 +222,9 @@ Win32KeyDown(WPARAM vk, LPARAM lparam, event *ev)
     WCHAR unit[8] = { 0 };
     BYTE keys[256];
     int n;
+    uint32_t letter = vk >= 'A' && vk <= 'Z' ? (uint32_t)vk + 32 : vk >= '0' && vk <= '9' ? (uint32_t)vk : 0;
 
-    if (InputShortcut(key, m, vk >= 'A' && vk <= 'Z' ? (uint32_t)vk + 32 : 0, ev)) {
+    if (InputShortcut(key, m, letter, ev) || InputTabShortcut(key, m, letter, ev)) {
         return true;
     }
     if (!m.ctrl && !m.alt && !m.super && (key == KEY_UNKNOWN || key == KEY_SPACE)) {
@@ -223,36 +254,57 @@ Win32KeyDown(WPARAM vk, LPARAM lparam, event *ev)
 }
 
 static void Win32ImeApply(win32_window *ww);
+static bool Win32FontFaceMatches(HDC dc, const WCHAR *name, const WCHAR *actual);
+static void Win32Present(win32_window *ww, const uint32_t *pixels, int y, uint32_t width, uint32_t height, uint32_t stride);
+static void Win32PresentFirst(win32_window *ww);
+
+#include "platform_win32_shells.c"
+#include "platform_win32_frame.c"
 
 static LRESULT CALLBACK
 Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 {
     win32_window *w;
+    LRESULT res;
     event ev;
 
     if (msg == WM_NCCREATE) {
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)((CREATESTRUCTW *)lparam)->lpCreateParams);
+        w = ((CREATESTRUCTW *)lparam)->lpCreateParams;
+        w->hwnd = hwnd;
+        Win32UiRescale(w, GetDpiForWindow(hwnd));
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, (LONG_PTR)w);
     }
     w = (win32_window *)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
     if (!w) {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
+    if (Win32FrameMessage(w, msg, wparam, lparam, &res)) {
+        return res;
+    }
     memset(&ev, 0, sizeof ev);
     switch (msg) {
     case WM_CLOSE:
+        if (!Win32FrameConfirm(w)) {
+            return 0;
+        }
         ev.kind = EVENT_QUIT;
         Win32Push(w, ev);
         return 0;
     case WM_SIZE:
-        if (wparam != SIZE_MINIMIZED && LOWORD(lparam) && HIWORD(lparam) &&
-            Win32Resize(w, LOWORD(lparam), HIWORD(lparam))) {
-            ev.kind = EVENT_RESIZE;
-            Win32Push(w, ev);
+        if (wparam != SIZE_MINIMIZED && LOWORD(lparam) && HIWORD(lparam)) {
+            int height = HIWORD(lparam) - TabsHeight(w->owner);
+
+            TabsResize(w->owner, LOWORD(lparam));
+            if (Win32Resize(w, LOWORD(lparam), height > 1 ? (uint32_t)height : 1)) {
+                ev.kind = EVENT_RESIZE;
+                Win32Push(w, ev);
+            }
         }
         return 0;
     case WM_DPICHANGED: {
         const RECT *r = (const RECT *)lparam;
 
+        Win32UiRescale(w, LOWORD(wparam));
         SetWindowPos(hwnd, NULL, r->left, r->top, r->right - r->left, r->bottom - r->top, SWP_NOZORDER | SWP_NOACTIVATE);
         return 0;
     }
@@ -311,7 +363,7 @@ Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         ScreenToClient(hwnd, &pt);
         while (w->wheel >= WHEEL_DELTA || w->wheel <= -WHEEL_DELTA) {
             ev.kind = EVENT_MOUSE_WHEEL;
-            ev.wheel = (mouse_wheel){ w->wheel > 0, pt.x, pt.y, Win32Mods(), 1 };
+            ev.wheel = (mouse_wheel){ w->wheel > 0, pt.x, pt.y - TabsHeight(w->owner), Win32Mods(), 1 };
             Win32Push(w, ev);
             w->wheel += w->wheel > 0 ? -WHEEL_DELTA : WHEEL_DELTA;
         }
@@ -324,7 +376,7 @@ Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_RBUTTONUP:
     case WM_MBUTTONDOWN:
     case WM_MBUTTONUP: {
-        mouse_input mi = { MOUSE_BUTTON_LEFT, (short)LOWORD(lparam), (short)HIWORD(lparam), Win32Mods(),
+        mouse_input mi = { MOUSE_BUTTON_LEFT, (short)LOWORD(lparam), (short)HIWORD(lparam) - TabsHeight(w->owner), Win32Mods(),
                            (uint32_t)(PlatformTime() / 1000000) };
 
         if (msg == WM_RBUTTONDOWN || msg == WM_RBUTTONUP) {
@@ -348,6 +400,13 @@ Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         Win32Push(w, ev);
         return 0;
     }
+    case WM_ACTIVATE:
+        /* The window is up, and what comes next, loading the input method,
+           is slow: do not leave it empty until then. */
+        if (LOWORD(wparam)) {
+            Win32PresentFirst(w);
+        }
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     case WM_SETFOCUS:
     case WM_KILLFOCUS:
         ev.kind = msg == WM_SETFOCUS ? EVENT_FOCUS_GAINED : EVENT_FOCUS_LOST;
@@ -358,6 +417,7 @@ Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
 
         BeginPaint(hwnd, &ps);
         EndPaint(hwnd, &ps);
+        TabsDraw(w->owner);
         ev.kind = EVENT_REDRAW;
         Win32Push(w, ev);
         return 0;
@@ -366,7 +426,7 @@ Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         return 1;
     case WM_SETCURSOR:
         if (LOWORD(lparam) == HTCLIENT && w->cursor) {
-            SetCursor(w->cursor);
+            SetCursor(PlatformWindowPointer(w->owner).y < TabsHeight(w->owner) ? LoadCursorW(NULL, (LPCWSTR)IDC_ARROW) : w->cursor);
             return TRUE;
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam);
@@ -388,54 +448,87 @@ Win32Fatal(const WCHAR *path, const WCHAR *why)
     ExitProcess(1);
 }
 
-static HMODULE
-Win32ConptyModule(void)
+/* conpty.dll starts the OpenConsole.exe beside it. */
+static void
+Win32ConptyFind(void)
 {
-    WCHAR path[MAX_PATH];
+    WCHAR *path = win32_conpty;
     DWORD n = GetModuleFileNameW(NULL, path, MAX_PATH);
-    HMODULE conpty;
 
     while (n && path[n - 1] != L'\\' && path[n - 1] != L'/') {
         n--;
     }
-    if (!n || n + wcslen(L"OpenConsole.exe") >= MAX_PATH) {
+    if (!n || n + wcslen(WIN32_LIB L"OpenConsole.exe") >= MAX_PATH) {
         Win32Fatal(L"conpty.dll", L"The install folder path is too long.");
     }
-    wcscpy(path + n, L"OpenConsole.exe");
+    wcscpy(path + n, WIN32_LIB L"OpenConsole.exe");
     if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
-        Win32Fatal(path, L"This file is missing. Velocitty needs it next to velocitty.exe.");
+        Win32Fatal(path, L"This file is missing. Velocitty needs the lib folder next to velocitty.exe.");
     }
-    wcscpy(path + n, L"conpty.dll");
-    conpty = LoadLibraryExW(path, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
+    wcscpy(path + n, WIN32_LIB L"conpty.dll");
+    if (GetFileAttributesW(path) == INVALID_FILE_ATTRIBUTES) {
+        Win32Fatal(path, L"This file is missing. Velocitty needs the lib folder next to velocitty.exe.");
+    }
+}
+
+/* The first shell loads it, to not hold up the window. */
+static void
+Win32ConptyLoad(void)
+{
+    HMODULE conpty;
+
+    if (win32_CreatePseudoConsole) {
+        return;
+    }
+    conpty = LoadLibraryExW(win32_conpty, NULL, LOAD_WITH_ALTERED_SEARCH_PATH);
     if (!conpty) {
-        Win32Fatal(path, L"This file is missing or cannot be loaded. Velocitty needs it next to velocitty.exe.");
+        Win32Fatal(win32_conpty, L"This file cannot be loaded.");
     }
-    if (!GetProcAddress(conpty, "CreatePseudoConsole") || !GetProcAddress(conpty, "ResizePseudoConsole") ||
-        !GetProcAddress(conpty, "ClosePseudoConsole")) {
-        Win32Fatal(path, L"This file is not a supported ConPTY build.");
+    win32_ResizePseudoConsole = (win32_resize_pc)(void *)GetProcAddress(conpty, "ResizePseudoConsole");
+    win32_ClosePseudoConsole = (win32_close_pc)(void *)GetProcAddress(conpty, "ClosePseudoConsole");
+    win32_CreatePseudoConsole = (win32_create_pc)(void *)GetProcAddress(conpty, "CreatePseudoConsole");
+    if (!win32_CreatePseudoConsole || !win32_ResizePseudoConsole || !win32_ClosePseudoConsole) {
+        Win32Fatal(win32_conpty, L"This file is not a supported ConPTY build.");
     }
-    return conpty;
+}
+
+/* What the window can do without at first: its icons, and dark menus. DLLs
+   load one at a time, so that loading these any sooner, even on a thread,
+   would hold up the first frame. */
+static void
+Win32Late(void *arg)
+{
+    HWND hwnd = arg;
+    HINSTANCE self = GetModuleHandleW(NULL);
+    HMODULE theme = LoadLibraryExW(L"uxtheme.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    win32_set_app_mode set_app_mode = theme ? (win32_set_app_mode)(void *)GetProcAddress(theme, MAKEINTRESOURCEA(135)) : NULL;
+    HANDLE icon, icon_small;
+
+    /* SetPreferredAppMode(AllowDark) has no name or header, but is the only
+       way to menus that follow the dark theme. */
+    if (set_app_mode) {
+        set_app_mode(1);
+    }
+    icon = LoadImageW(self, MAKEINTRESOURCEW(WIN32_ICON_ID), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE | LR_SHARED);
+    icon_small = LoadImageW(self, MAKEINTRESOURCEW(WIN32_ICON_ID), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
+                            GetSystemMetrics(SM_CYSMICON), LR_SHARED);
+    PostMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)icon);
+    PostMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)icon_small);
 }
 
 static bool
 PlatformInit(void)
 {
-    HMODULE conpty = Win32ConptyModule();
     WNDCLASSEXW wc;
 
+    Win32ConptyFind();
     QueryPerformanceFrequency(&win32_freq);
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    win32_CreatePseudoConsole = (win32_create_pc)(void *)GetProcAddress(conpty, "CreatePseudoConsole");
-    win32_ResizePseudoConsole = (win32_resize_pc)(void *)GetProcAddress(conpty, "ResizePseudoConsole");
-    win32_ClosePseudoConsole = (win32_close_pc)(void *)GetProcAddress(conpty, "ClosePseudoConsole");
     memset(&wc, 0, sizeof wc);
     wc.cbSize = sizeof wc;
     wc.style = CS_OWNDC;
     wc.lpfnWndProc = Win32WndProc;
     wc.hInstance = GetModuleHandleW(NULL);
-    wc.hIcon = (HICON)LoadImageW(wc.hInstance, MAKEINTRESOURCEW(WIN32_ICON_ID), IMAGE_ICON, 0, 0, LR_DEFAULTSIZE);
-    wc.hIconSm = (HICON)LoadImageW(wc.hInstance, MAKEINTRESOURCEW(WIN32_ICON_ID), IMAGE_ICON, GetSystemMetrics(SM_CXSMICON),
-                                   GetSystemMetrics(SM_CYSMICON), 0);
     wc.hCursor = LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM);
     wc.lpszClassName = WIN32_CLASS;
     return RegisterClassExW(&wc) || GetLastError() == ERROR_CLASS_ALREADY_EXISTS;
@@ -841,9 +934,9 @@ PlatformEnvUserPath(char *buf, size_t cap, const char *xdg, str home_rel, str re
     int n;
 
     if (PlatformEnvGet(xdg, base, sizeof base, &b)) {
-        n = snprintf(buf, cap, "%.*s/%.*s", (int)b.len, b.ptr, (int)rel.len, rel.ptr);
+        n = stbsp_snprintf(buf, cap, "%.*s/%.*s", (int)b.len, b.ptr, (int)rel.len, rel.ptr);
     } else if (PlatformEnvGet("HOME", base, sizeof base, &b)) {
-        n = snprintf(buf, cap, "%.*s/%.*s/%.*s", (int)b.len, b.ptr, (int)home_rel.len, home_rel.ptr, (int)rel.len, rel.ptr);
+        n = stbsp_snprintf(buf, cap, "%.*s/%.*s/%.*s", (int)b.len, b.ptr, (int)home_rel.len, home_rel.ptr, (int)rel.len, rel.ptr);
     } else {
         return false;
     }
@@ -875,7 +968,7 @@ PlatformDiagnosticsReport(const char *fmt, ...)
     int n;
 
     va_start(ap, fmt);
-    n = vsnprintf(msg, sizeof msg - 2, fmt, ap);
+    n = stbsp_vsnprintf(msg, sizeof msg - 2, fmt, ap);
     va_end(ap);
     if (n < 0) {
         return;
@@ -994,11 +1087,9 @@ PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_
 {
     win32_window *ww = calloc(1, sizeof *ww);
     WCHAR name[1024];
-    RECT r = { 0, 0, (LONG)width, (LONG)height };
-    DWORD style = WS_OVERLAPPEDWINDOW;
 
     (void)class_name;
-    memset(w, 0, sizeof *w);
+    *w = (window){ .tabs = w->tabs };
     if (!ww) {
         return -1;
     }
@@ -1008,23 +1099,65 @@ PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_
     if (!Win32Utf8To16(title, name, 1024)) {
         name[0] = 0;
     }
-    AdjustWindowRectEx(&r, style, FALSE, 0);
-    ww->hwnd = CreateWindowExW(0, WIN32_CLASS, name, style, CW_USEDEFAULT, CW_USEDEFAULT, r.right - r.left,
-                               r.bottom - r.top, NULL, NULL, GetModuleHandleW(NULL), ww);
-    if (!ww->hwnd) {
+    if (!CreateWindowExW(0, WIN32_CLASS, name, WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, (int)width, (int)height, NULL, NULL,
+                         GetModuleHandleW(NULL), ww)) {
+        Win32UiFree(&ww->ui);
+        free(w->fb.pixels);
         free(ww);
-        w->native = NULL;
+        memset(w, 0, sizeof *w);
         return -1;
     }
     ww->hdc = GetDC(ww->hwnd);
-    GetClientRect(ww->hwnd, &r);
-    Win32Resize(ww, (uint32_t)(r.right > 0 ? r.right : 1), (uint32_t)(r.bottom > 0 ? r.bottom : 1));
-    if (!w->fb.pixels) {
-        PlatformWindowClose(w);
-        return -1;
-    }
-    ShowWindow(ww->hwnd, SW_SHOWNORMAL);
+    Win32FrameTheme(ww);
     return 0;
+}
+
+/* Give the terminal width x height pixels, below the tab strip. */
+static int
+PlatformWindowFit(window *w, uint32_t width, uint32_t height)
+{
+    win32_window *ww = w->native;
+    RECT r = { 0, 0, (LONG)width, (LONG)height };
+
+    /* The scale is that of the monitor Windows chose. */
+    AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW & ~(DWORD)WS_CAPTION, FALSE, 0, GetDpiForWindow(ww->hwnd));
+    SetWindowPos(ww->hwnd, NULL, 0, 0, r.right - r.left, r.bottom + TabsHeight(ww->owner),
+                 SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    return w->fb.pixels ? 0 : -1;
+}
+
+/* Present what is drawn already, once, and only if it still fits: the window
+   may come up maximized. */
+static void
+Win32PresentFirst(win32_window *ww)
+{
+    RECT r;
+
+    if (ww->shown && !ww->presented && GetClientRect(ww->hwnd, &r) && (uint32_t)r.right == ww->owner->fb.width) {
+        PlatformWindowPresent(ww->owner);
+        ww->presented = true;
+        ww->shown(ww->shown_ctx);
+        ww->late = PlatformThreadStart(Win32Late, ww->hwnd);
+    }
+}
+
+static void
+PlatformWindowShow(window *w, void (*shown)(void *ctx), void *ctx)
+{
+    win32_window *ww = w->native;
+
+    ww->shown = shown;
+    ww->shown_ctx = ctx;
+    ShowWindow(ww->hwnd, SW_SHOWNORMAL);
+    if (!ww->presented) { /* It was not activated. */
+        TabsDraw(w);
+        Win32PresentFirst(ww);
+    }
+    if (!ww->presented) { /* It came up in another size: the next frame will do. */
+        ww->presented = true;
+        shown(ctx);
+        ww->late = PlatformThreadStart(Win32Late, ww->hwnd);
+    }
 }
 
 static void
@@ -1033,6 +1166,10 @@ PlatformWindowClose(window *w)
     win32_window *ww = w->native;
 
     if (ww) {
+        if (ww->late) {
+            PlatformThreadJoin(ww->late);
+        }
+        Win32UiFree(&ww->ui);
         if (ww->hdc) {
             ReleaseDC(ww->hwnd, ww->hdc);
         }
@@ -1054,8 +1191,8 @@ PlatformWindowFramebuffer(window *w)
 static float
 PlatformWindowScale(window *w)
 {
-    win32_window *ww = w->native;
-    UINT dpi = ww ? GetDpiForWindow(ww->hwnd) : 96;
+    win32_window *ww = w ? w->native : NULL;
+    UINT dpi = ww ? GetDpiForWindow(ww->hwnd) : GetDpiForSystem();
 
     return dpi ? (float)dpi / 96.0f : 1.0f;
 }
@@ -1079,11 +1216,25 @@ PlatformWindowRefreshRate(window *w)
 }
 
 static void
+Win32Present(win32_window *ww, const uint32_t *pixels, int y, uint32_t width, uint32_t height, uint32_t stride)
+{
+    BITMAPINFO bmi;
+
+    memset(&bmi, 0, sizeof bmi);
+    bmi.bmiHeader.biSize = sizeof bmi.bmiHeader;
+    bmi.bmiHeader.biWidth = (LONG)stride;
+    bmi.bmiHeader.biHeight = -(LONG)height;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+    SetDIBitsToDevice(ww->hdc, 0, y, width, height, 0, 0, 0, height, pixels, &bmi, DIB_RGB_COLORS);
+}
+
+static void
 PlatformWindowPresentRect(window *w, uint32_t y, uint32_t h)
 {
     win32_window *ww = w->native;
     framebuffer *fb = &w->fb;
-    BITMAPINFO bmi;
 
     if (!ww || !fb->pixels || y >= fb->height || !h) {
         return;
@@ -1091,15 +1242,7 @@ PlatformWindowPresentRect(window *w, uint32_t y, uint32_t h)
     if (h > fb->height - y) {
         h = fb->height - y;
     }
-    memset(&bmi, 0, sizeof bmi);
-    bmi.bmiHeader.biSize = sizeof bmi.bmiHeader;
-    bmi.bmiHeader.biWidth = (LONG)fb->stride;
-    bmi.bmiHeader.biHeight = -(LONG)h;
-    bmi.bmiHeader.biPlanes = 1;
-    bmi.bmiHeader.biBitCount = 32;
-    bmi.bmiHeader.biCompression = BI_RGB;
-    SetDIBitsToDevice(ww->hdc, 0, (int)y, fb->width, h, 0, 0, 0, h, fb->pixels + (size_t)y * fb->stride, &bmi,
-                      DIB_RGB_COLORS);
+    Win32Present(ww, fb->pixels + (size_t)y * fb->stride, (int)y + TabsHeight(w), fb->width, h, fb->stride);
 }
 
 static void
@@ -1125,20 +1268,22 @@ Win32ImeApply(win32_window *ww)
     HIMC imc;
     COMPOSITIONFORM cf;
     CANDIDATEFORM df;
+    RECT at = ww->ime;
 
     if (!ww->ime_set || !(imc = ImmGetContext(ww->hwnd))) {
         return;
     }
+    OffsetRect(&at, 0, TabsHeight(ww->owner));
     memset(&cf, 0, sizeof cf);
     cf.dwStyle = CFS_POINT;
     cf.ptCurrentPos.x = ww->ime.left;
-    cf.ptCurrentPos.y = ww->ime.top;
+    cf.ptCurrentPos.y = at.top;
     ImmSetCompositionWindow(imc, &cf);
     memset(&df, 0, sizeof df);
     df.dwStyle = CFS_EXCLUDE;
     df.ptCurrentPos.x = ww->ime.left;
-    df.ptCurrentPos.y = ww->ime.bottom;
-    df.rcArea = ww->ime;
+    df.ptCurrentPos.y = at.bottom;
+    df.rcArea = at;
     ImmSetCandidateWindow(imc, &df);
     ImmReleaseContext(ww->hwnd, imc);
 }
@@ -1192,7 +1337,8 @@ PlatformWindowSetPointer(window *w, cursor_shape shape)
         return;
     }
     ww->cursor = LoadCursorW(NULL, ids[shape]);
-    if (GetCursorPos(&pt) && ScreenToClient(ww->hwnd, &pt) && GetClientRect(ww->hwnd, &r) && PtInRect(&r, pt)) {
+    if (GetCursorPos(&pt) && ScreenToClient(ww->hwnd, &pt) && GetClientRect(ww->hwnd, &r) && PtInRect(&r, pt) &&
+        pt.y >= TabsHeight(ww->owner)) {
         SetCursor(ww->cursor);
     }
 }
@@ -1536,6 +1682,7 @@ PlatformPtyOpen(pty *p, dimensions dims, spawn_options spawn)
 
     memset(p, 0, sizeof *p);
     p->fd = PLATFORM_HANDLE_INVALID;
+    Win32ConptyLoad();
     if (!argv || !argv[0]) {
         if (!PlatformEnvGet("COMSPEC", shell, sizeof shell, &sh)) {
             strcpy(shell, "cmd.exe");

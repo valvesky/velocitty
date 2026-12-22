@@ -12,22 +12,24 @@
 #endif
 
 #if defined(_WIN32)
-#define APP_BIN  "velocitty.exe"
-#define TEST_BIN "tests/run.exe"
+#define APP_BIN   "velocitty.exe"
+#define TEST_BIN  "tests/run.exe"
+#define BENCH_BIN "velocitty-bench.exe"
 #if defined(__aarch64__)
-#define CONPTY_DIR     "vendor/conpty/arm64/"
+#define CONPTY_DIR     "lib/arm64"
 #define PACKAGE_TRIPLE "aarch64-windows"
 #define PACKAGE_ARCH   "arm64"
 #define PACKAGE_MARCH  "-march=armv8-a"
 #else
-#define CONPTY_DIR     "vendor/conpty/x64/"
+#define CONPTY_DIR     "lib/x64"
 #define PACKAGE_TRIPLE "x86_64-windows"
 #define PACKAGE_ARCH   "x64compatible"
 #define PACKAGE_MARCH  "-march=x86-64-v3"
 #endif
 #else
-#define APP_BIN  "velocitty"
-#define TEST_BIN "tests/run"
+#define APP_BIN   "velocitty"
+#define TEST_BIN  "tests/run"
+#define BENCH_BIN "velocitty-bench"
 #if defined(__aarch64__)
 #define PACKAGE_TRIPLE "aarch64-linux-gnu"
 #define PACKAGE_MARCH  "-march=armv8-a"
@@ -43,8 +45,10 @@ static int Build(const char *output, const char *input, const char *resource, bo
 
 static const char *Resource(void);
 static const char *Vendor(void);
+#if defined(_WIN32)
+static const char *Late(const char *dll, const char *functions);
+#endif
 static int Copy(const char *to, const char *from);
-static int Runtime(void);
 static void MakeDir(const char *path);
 static bool ValidVersion(const char *v);
 static const char *FindIscc(char *buf, size_t cap);
@@ -58,7 +62,7 @@ static const char *
 Resource(void)
 {
 #if defined(_WIN32)
-    if (PoofStale("velocitty.res.o", "src/velocitty.rc", "assets/velocitty.ico") &&
+    if (PoofStale("velocitty.res.o", "src/velocitty.rc", "assets/velocitty.ico", "assets/velocitty.manifest") &&
         PoofCmd("windres", "src/velocitty.rc", "-O", "coff", "-o", "velocitty.res.o")) {
         exit(1);
     }
@@ -75,7 +79,8 @@ Vendor(void)
 
     snprintf(obj, sizeof obj, "obj/vendor-%s.o", march + strlen("-march="));
     MakeDir("obj");
-    if (PoofStale(obj, "vendor/vendor.c", "vendor/wuffs/wuffs.h", "vendor/wuffs/wuffs-v0.4.c") &&
+    if (PoofStale(obj, "vendor/vendor.c", "vendor/wuffs/wuffs.h", "vendor/wuffs/wuffs-v0.4.c",
+                  "vendor/stb/stb_sprintf.h") &&
         PoofCompile((poof_compile_flags){
             .output = obj,
             .inputs = { "vendor/vendor.c" },
@@ -94,6 +99,35 @@ Vendor(void)
     }
     return obj;
 }
+
+#if defined(_WIN32)
+/* Link the functions of a DLL so that it loads at the first call. Loaded with
+   the program, these would hold up every launch by milliseconds. */
+static const char *
+Late(const char *dll, const char *functions)
+{
+    static char libs[2][64];
+    static int len;
+    char *lib = libs[len++ % 2], def[64];
+    FILE *f;
+
+    snprintf(lib, sizeof libs[0], "obj/late-%s.a", dll);
+    snprintf(def, sizeof def, "obj/late-%s.def", dll);
+    MakeDir("obj");
+    if (!PoofStale(lib, "build.c")) {
+        return lib;
+    }
+    f = fopen(def, "w");
+    if (!f) {
+        exit(1);
+    }
+    fprintf(f, "LIBRARY %s.dll\nEXPORTS\n%s", dll, functions);
+    if (fclose(f) || PoofCmd("dlltool", "-d", def, "-y", lib)) {
+        exit(1);
+    }
+    return lib;
+}
+#endif
 
 static int
 Copy(const char *to, const char *from)
@@ -125,16 +159,6 @@ Copy(const char *to, const char *from)
     fclose(in);
     err |= fclose(out) != 0;
     return err;
-}
-
-static int
-Runtime(void)
-{
-#if defined(_WIN32)
-    return Copy("conpty.dll", CONPTY_DIR "conpty.dll") || Copy("OpenConsole.exe", CONPTY_DIR "OpenConsole.exe");
-#else
-    return 0;
-#endif
 }
 
 static void
@@ -205,6 +229,12 @@ static int
 Package(const char *version)
 {
 #if defined(_WIN32)
+    static const char *const files[] = {
+        "LICENSE",
+        "lib/ConPTY-LICENSE",
+        CONPTY_DIR "/conpty.dll",
+        CONPTY_DIR "/OpenConsole.exe",
+    };
     char name[128], stage[256], file[320], zip[320], tar[320], iscc[512];
     char def_version[160], def_source[300], def_output[300], def_name[200], def_arch[64];
     const char *root = getenv("SystemRoot");
@@ -222,21 +252,15 @@ Package(const char *version)
     if (Build(file, "src/main.c", Resource(), true)) {
         return 1;
     }
-    snprintf(file, sizeof file, "%s/conpty.dll", stage);
-    if (Copy(file, CONPTY_DIR "conpty.dll")) {
-        return 1;
-    }
-    snprintf(file, sizeof file, "%s/OpenConsole.exe", stage);
-    if (Copy(file, CONPTY_DIR "OpenConsole.exe")) {
-        return 1;
-    }
-    snprintf(file, sizeof file, "%s/LICENSE", stage);
-    if (Copy(file, "LICENSE")) {
-        return 1;
-    }
-    snprintf(file, sizeof file, "%s/ConPTY-LICENSE", stage);
-    if (Copy(file, "vendor/conpty/LICENSE")) {
-        return 1;
+    snprintf(file, sizeof file, "%s/lib", stage);
+    MakeDir(file);
+    snprintf(file, sizeof file, "%s/" CONPTY_DIR, stage);
+    MakeDir(file);
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        snprintf(file, sizeof file, "%s/%s", stage, files[i]);
+        if (Copy(file, files[i])) {
+            return 1;
+        }
     }
     snprintf(zip, sizeof zip, PACKAGE_DIR "/%s.zip", name);
     snprintf(tar, sizeof tar, "%s\\System32\\tar.exe", root ? root : "C:\\Windows");
@@ -310,7 +334,14 @@ Build(const char *output, const char *input, const char *resource, bool gui)
 {
     return PoofCompile((poof_compile_flags){
         .output = output,
-        .inputs = { input, Vendor(), resource },
+        .inputs = {
+            input, Vendor(),
+#if defined(_WIN32)
+            Late("dwmapi", "DwmSetWindowAttribute\n"),
+            Late("shell32", "DragQueryFileW\nSHAppBarMessage\nSHDefExtractIconW\nShellExecuteW\n"),
+#endif
+            resource,
+        },
         .includes = { "src" },
         .defines = { release ? "NDEBUG" : "DEBUG" },
         .flags = {
@@ -332,7 +363,7 @@ Build(const char *output, const char *input, const char *resource, bool gui)
 #endif
         },
 #if defined(_WIN32)
-        .libs = { "user32", "gdi32", "shell32", "advapi32", "kernel32", "onecore", "imm32" },
+        .libs = { "user32", "gdi32", "kernel32", "onecore_apiset", "onecore", "imm32", "delayimp" },
 #elif defined(__APPLE__)
         .libs = { "objc", "m", "pthread" },
 #else
@@ -357,8 +388,12 @@ main(int argc, char **argv)
     if (argc > 1 && !strcmp(argv[1], "package")) {
         return Package(argc > 2 ? argv[2] : NULL);
     }
+    if (argc > 1 && !strcmp(argv[1], "bench")) {
+        release = 1;
+        return Build(BENCH_BIN, "src/bench.c", Resource(), false);
+    }
     release = argc > 1 && !strcmp(argv[1], "release");
-    if (Build(APP_BIN, "src/main.c", Resource(), release) || Runtime()) {
+    if (Build(APP_BIN, "src/main.c", Resource(), release)) {
         return 1;
     }
     if (argc > 1 && !strcmp(argv[1], "run")) {
