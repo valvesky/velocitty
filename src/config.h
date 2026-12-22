@@ -2,6 +2,7 @@
 
 #include "font.h"
 #include "grid.h"
+#include "vt.h"
 
 #define CONFIG_MAX_FONT_FAMILY    128
 #define CONFIG_MAX_FONT_FALLBACKS 16
@@ -9,7 +10,10 @@
 #define CONFIG_MAX_FILE           (16 << 20)
 #define CONFIG_STRING_MAX         512
 #define CONFIG_REL                "velocitty/config.toml"
-#define CONFIG_SLOTS              23
+#define CONFIG_SLOTS              25
+#define CONFIG_MAX_SHELL          512
+#define CONFIG_SHELL_ARGS         (CONFIG_MAX_SHELL / 2 + 2)
+#define CONFIG_MAX_SCROLLBACK     100000
 
 #if defined(_WIN32) || defined(__APPLE__)
 #define CONFIG_DEFAULT_FONT_SIZE  12.0f
@@ -31,7 +35,15 @@ typedef struct {
     font_family  font_fallbacks[CONFIG_MAX_FONT_FALLBACKS];
     uint8_t      font_fallbacks_len;
     float        font_size;
+    uint32_t     scrollback; /* Lines, with those on screen. */
+    char         shell[CONFIG_MAX_SHELL + 1]; /* A command line. Empty for the default. */
 } config;
+
+/* A shell's command line in the form it is started with. */
+typedef struct {
+    char        text[2 * CONFIG_MAX_SHELL + 2];
+    const char *argv[CONFIG_SHELL_ARGS];
+} config_shell;
 
 typedef struct {
     size_t   pos;
@@ -50,6 +62,8 @@ typedef enum {
     CONFIG_SLOT_FONT_FAMILY,
     CONFIG_SLOT_FONT_SIZE,
     CONFIG_SLOT_FONT_FALLBACKS,
+    CONFIG_SLOT_SCROLLBACK,
+    CONFIG_SLOT_SHELL,
 } config_slot_kind;
 
 typedef struct {
@@ -79,11 +93,13 @@ typedef struct {
 
 /* The settings, in the order they are shown. */
 typedef enum {
+    CONFIG_SETTING_SHELL,
     CONFIG_SETTING_FONT,
     CONFIG_SETTING_FALLBACKS,
     CONFIG_SETTING_SIZE,
     CONFIG_SETTING_PAD,
     CONFIG_SETTING_OPACITY,
+    CONFIG_SETTING_SCROLLBACK,
     CONFIG_SETTING_FG,
     CONFIG_SETTING_BG,
     CONFIG_SETTING_CURSOR,
@@ -100,6 +116,7 @@ typedef struct {
 static str ConfigFontFamilyName(const font_family *f);
 static void ConfigDefault(config *c);
 static bool ConfigFamily(const config *c, str *out);
+static bool ConfigShell(const config *c, config_shell *out);
 static font_request ConfigFonts(const config *c, str names[CONFIG_MAX_FONT_FALLBACKS + 1]);
 static config_error ConfigErrorAt(str src, size_t at);
 static int ConfigParse(str src, const config *base, config *out, config_error *err);

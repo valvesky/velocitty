@@ -84,6 +84,9 @@ typedef enum {
 typedef struct {
     main_cli        cli;
     config          config;
+    config_shell    shell; /* The config's. */
+    bool            has_shell;
+    tab            *first; /* Started while the window opens. */
     window          window;
     tabs            tabs;
     frame           frame;
@@ -350,15 +353,48 @@ MainRebindFonts(main_app *a)
     return 0;
 }
 
+/* The command of new tabs. NULL is the platform's shell. */
+static const char *const *
+MainShell(const main_app *a)
+{
+    return a->cli.cmd ? a->cli.cmd : a->has_shell ? a->shell.argv : NULL;
+}
+
+static void
+MainShowTitles(main_app *a)
+{
+#if PLATFORM_HAS_TABS
+    TabsDraw(&a->window);
+#endif
+    PlatformWindowSetTitle(&a->window, a->tabs.shown->title);
+}
+
+/* Show the names that have turned up. */
+static void
+MainNames(main_app *a, bool wait)
+{
+    bool found = false;
+
+    for (int i = 0; i < a->tabs.count; i++) {
+        found |= TabNamed(&a->window, a->tabs.list[i], wait);
+    }
+    if (found) {
+        MainShowTitles(a);
+    }
+}
+
 static int
 MainReload(main_app *a)
 {
+    MainNames(a, true); /* That reads the shell. */
     a->config = ConfigLoad();
+    a->has_shell = ConfigShell(&a->config, &a->shell);
     for (int i = 0; i < a->tabs.count; i++) {
         VtApplyScheme(&a->tabs.list[i]->vt, &a->config.scheme);
     }
     return MainRebindFonts(a);
 }
+
 
 static void
 MainPtyOut(void *ctx, str bytes)
@@ -379,14 +415,6 @@ MainCopyCstr(char *buf, size_t cap, str s)
     buf[n] = 0;
 }
 
-static void
-MainShowTitles(main_app *a)
-{
-#if PLATFORM_HAS_TABS
-    TabsDraw(&a->window);
-#endif
-    PlatformWindowSetTitle(&a->window, a->tabs.shown->title);
-}
 
 static void
 MainDrainHost(main_app *a, tab *t)
@@ -611,6 +639,7 @@ static void
 MainMouseWheel(main_app *a, mouse_wheel w)
 {
     int ticks = w.steps ? w.steps : 1;
+    int lines = ticks * (w.lines == WHEEL_PAGE ? a->tabs.shown->vt.rows : w.lines);
     char buf[INPUT_BUF];
 
     if (a->tabs.shown->vt.mouse != MOUSE_OFF) {
@@ -620,11 +649,11 @@ MainMouseWheel(main_app *a, mouse_wheel w)
     } else if (VtAltScreen(&a->tabs.shown->vt)) {
         str bytes = InputKey(w.up ? KEY_ARROW_UP : KEY_ARROW_DOWN, w.mods, InputModesOf(&a->tabs.shown->vt), 0, buf);
 
-        for (int i = 0; i < ticks; i++) {
+        for (int i = 0; i < lines; i++) {
             MainPtyOut(&a->tabs.shown->pty, bytes);
         }
     } else {
-        VtViewScroll(&a->tabs.shown->vt, w.up ? ticks : -ticks);
+        VtViewScroll(&a->tabs.shown->vt, w.up ? lines : -lines);
         a->need_draw = true;
     }
 }
@@ -640,32 +669,55 @@ MainFocus(main_app *a, bool on)
 }
 
 static tab_options
-MainTabOptions(main_app *a, const char *const *cmd)
+MainTabOptions(const main_app *a, const char *const *cmd, dimensions dims)
 {
-    const framebuffer *fb = PlatformWindowFramebuffer(&a->window);
-
     return (tab_options){
         .cmd = cmd,
         .cwd = a->cli.cwd,
         .title = PLATFORM_HAS_TABS && !strcmp(a->cli.title, MAIN_TITLE) ? NULL : a->cli.title,
-        .dims = MainGridDims(fb->width, fb->height, &a->metrics),
+        .dims = dims,
         .cell_w = a->metrics.cell_w,
         .cell_h = a->metrics.cell_h,
+        .scrollback = a->config.scrollback,
         .scheme = &a->config.scheme,
     };
+}
+
+static dimensions
+MainWindowDims(main_app *a)
+{
+    const framebuffer *fb = PlatformWindowFramebuffer(&a->window);
+
+    return MainGridDims(fb->width, fb->height, &a->metrics);
+}
+
+/* A shell in the config that does not start is a mistake in there. Say so,
+   and start the platform's: without any, there would be no terminal to say
+   it in, or to mend it from. */
+static int
+MainTabOpened(main_app *a, tab *t)
+{
+    if (!TabOpened(t)) {
+        return 0;
+    }
+    if (!a->has_shell || t->how.cmd != a->shell.argv) {
+        return -1;
+    }
+    PlatformDiagnosticsReport("the shell in the config is not used: %s", a->config.shell);
+    return TabRetry(t, NULL);
 }
 
 /* Start a shell in a new last tab, not yet on screen. */
 static tab *
 MainTabOpen(main_app *a, const char *const *cmd)
 {
-    tab_options options = MainTabOptions(a, cmd);
+    tab_options options = MainTabOptions(a, cmd, MainWindowDims(a));
     tab *t = a->tabs.count < PLATFORM_MAX_TABS ? TabStart(&options) : NULL;
 
     if (!t) {
         return NULL;
     }
-    if (TabOpened(t)) {
+    if (MainTabOpened(a, t)) {
         TabFree(t);
         return NULL;
     }
@@ -676,20 +728,6 @@ MainTabOpen(main_app *a, const char *const *cmd)
     TabName(&a->window, t);
     TabNamed(&a->window, t, true);
     return t;
-}
-
-/* Show the names that have turned up. */
-static void
-MainNames(main_app *a, bool wait)
-{
-    bool found = false;
-
-    for (int i = 0; i < a->tabs.count; i++) {
-        found |= TabNamed(&a->window, a->tabs.list[i], wait);
-    }
-    if (found) {
-        MainShowTitles(a);
-    }
 }
 
 #if PLATFORM_HAS_TABS
@@ -720,7 +758,6 @@ MainTabNew(main_app *a, const char *const *cmd)
 
     if (t) {
         MainTabShow(a, t);
-        return;
     }
     VtFeedText(&a->tabs.shown->vt, PlatformDiagnosticsTake());
     a->need_draw = true;
@@ -735,7 +772,7 @@ MainTabEvent(main_app *a, const event *ev)
     MainNames(a, true); /* The shells are looked up once at a time. */
     switch (ev->kind) {
     case EVENT_TAB_NEW:
-        MainTabNew(a, a->cli.cmd);
+        MainTabNew(a, MainShell(a));
         break;
     case EVENT_TAB_PICK:
         picked = PlatformWindowPickShell(&a->window, TabsRect(&a->window, (tab_part){ TAB_PART_NEW, 0 }));
@@ -768,6 +805,7 @@ MainSettingsOpen(main_app *a)
 {
     settings s;
 
+    MainNames(a, true); /* The shells are looked up once at a time. */
     ConfigToSettings(&a->config, &s);
     if (PlatformWindowOpenSettings(&a->window, &s)) {
         a->offered = a->config;
@@ -1115,7 +1153,15 @@ MainLoad(void *ctx)
     main_app *a = ctx;
 
     a->config = ConfigLoad();
+    a->has_shell = ConfigShell(&a->config, &a->shell);
     MainStartupMark(STARTUP_CONFIG);
+#if PLATFORM_LATE_SHOW
+    {
+        tab_options options = MainTabOptions(a, MainShell(a), (dimensions){ .cols = MAIN_COLS, .rows = MAIN_ROWS });
+
+        a->first = TabStart(&options);
+    }
+#endif
 #if defined(__linux__)
     a->display = PlatformDesktopDisplayInit();
 #else
@@ -1145,18 +1191,15 @@ MainOpenHeight(const main_app *a)
 }
 
 #if PLATFORM_LATE_SHOW
-/* Open the window while the shell starts and the fonts load. */
+/* Open the window while the config loads, and with it the shell and the fonts. */
 static int
 MainOpenTab(main_app *a)
 {
-    tab_options options = MainTabOptions(a, a->cli.cmd);
+    platform_thread *load = PlatformThreadStart(MainLoad, a);
+    tab_options options;
     tab *t;
-    platform_thread *load;
     int rc;
 
-    options.dims = (dimensions){ .cols = MAIN_COLS, .rows = MAIN_ROWS };
-    t = TabStart(&options);
-    load = PlatformThreadStart(MainLoad, a);
     rc = PlatformWindowOpen(&a->window, a->cli.title, a->cli.class_name, 0, 0);
 
     if (load) {
@@ -1164,6 +1207,7 @@ MainOpenTab(main_app *a)
     } else {
         MainLoad(a);
     }
+    t = a->first;
     if (!rc) {
         float scale = PlatformWindowScale(&a->window);
 
@@ -1182,7 +1226,7 @@ MainOpenTab(main_app *a)
         }
         return -1;
     }
-    options = MainTabOptions(a, a->cli.cmd);
+    options = MainTabOptions(a, MainShell(a), MainWindowDims(a));
     if (TabsAdd(&a->window, t, &options)) {
         return -1;
     }
@@ -1205,8 +1249,12 @@ MainShow(main_app *a)
 {
     MainDraw(a);
     PlatformWindowShow(&a->window, MainShown, a);
-    if (TabOpened(a->tabs.shown)) {
+    if (MainTabOpened(a, a->tabs.shown)) {
         return -1;
+    }
+    if (a->tabs.shown->how.cmd != MainShell(a)) { /* It took another shell. */
+        TabName(&a->window, a->tabs.shown);
+        VtFeedText(&a->tabs.shown->vt, PlatformDiagnosticsTake());
     }
     MainStartupMark(STARTUP_PTY);
     return 0;
@@ -1221,7 +1269,7 @@ MainOpenTab(main_app *a)
         return -1;
     }
     MainStartupMark(STARTUP_WINDOW);
-    a->tabs.shown = MainTabOpen(a, a->cli.cmd);
+    a->tabs.shown = MainTabOpen(a, MainShell(a));
     if (!a->tabs.shown) {
         return -1;
     }

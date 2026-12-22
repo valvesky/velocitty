@@ -99,6 +99,45 @@ Win32SettingsAddFont(win32_settings *s, const char *family, int id)
     }
 }
 
+/* The shell of that name, or of that command line, or NULL. */
+static const win32_shell *
+Win32SettingsShell(const char *text, bool by_name)
+{
+    char command[SETTING_TEXT_MAX];
+
+    for (int i = 0; i < win32_shells_len; i++) {
+        Win32ShellCommand(&win32_shells[i], command, sizeof command);
+        if (!lstrcmpiA(text, by_name ? win32_shells[i].about.name : command)) {
+            return &win32_shells[i];
+        }
+    }
+    return NULL;
+}
+
+/* The shells here go by their names, others by their command line. */
+static void
+Win32SettingsAddShell(win32_settings *s, const char *command, int id)
+{
+    HWND list = Win32SettingsAdd(s, L"COMBOBOX", "", CBS_DROPDOWN | CBS_AUTOHSCROLL | WS_VSCROLL | WS_TABSTOP, 0, id);
+    COMBOBOXINFO info = { .cbSize = sizeof info };
+    const win32_shell *shell;
+    WCHAR wide[SETTING_TEXT_MAX];
+
+    Win32ShellsFind();
+    for (int i = 0; i < win32_shells_len; i++) {
+        if (Win32Utf8To16(win32_shells[i].about.name, wide, SETTING_TEXT_MAX)) {
+            SendMessageW(list, CB_ADDSTRING, 0, (LPARAM)wide);
+        }
+    }
+    if (GetComboBoxInfo(list, &info)) {
+        SendMessageW(info.hwndItem, EM_SETCUEBANNER, TRUE, (LPARAM)L"Default"); /* TRUE: with the focus as well. */
+    }
+    shell = Win32SettingsShell(command, false);
+    if (Win32Utf8To16(shell ? shell->about.name : command, wide, SETTING_TEXT_MAX)) {
+        SetWindowTextW(list, wide);
+    }
+}
+
 static void
 Win32SettingsAddRow(win32_settings *s, int at)
 {
@@ -113,6 +152,9 @@ Win32SettingsAddRow(win32_settings *s, int at)
         break;
     case SETTING_FONT:
         Win32SettingsAddFont(s, one->text, field);
+        break;
+    case SETTING_SHELL:
+        Win32SettingsAddShell(s, one->text, field);
         break;
     case SETTING_NUMBER:
         Win32SettingsAdd(s, L"EDIT", "", ES_AUTOHSCROLL | WS_TABSTOP, WS_EX_CLIENTEDGE, field);
@@ -130,6 +172,12 @@ Win32SettingsAddRow(win32_settings *s, int at)
         }
         break;
     }
+}
+
+static bool
+Win32SettingsIsList(const setting *one)
+{
+    return one->kind == SETTING_FONT || one->kind == SETTING_SHELL;
 }
 
 static void
@@ -157,17 +205,17 @@ Win32SettingsPlace(win32_settings *s, UINT dpi)
     s->font = Win32UiTextFont(dpi);
     for (int i = 0; i < s->values.len; i++) {
         const setting *one = &s->values.list[i];
-        bool number = one->kind == SETTING_NUMBER, font = one->kind == SETTING_FONT;
+        bool number = one->kind == SETTING_NUMBER, list = Win32SettingsIsList(one);
         int field = SETTINGS_ID(i, SETTINGS_PART_FIELD), each = (SETTINGS_FIELD_W + SETTINGS_GAP) / SETTING_COLORS_MAX;
 
         Win32SettingsMove(s, SETTINGS_ID(i, SETTINGS_PART_LABEL), SETTINGS_MARGIN, y, SETTINGS_LABEL_W, SETTINGS_ROW, dpi);
         /* A list's height is that of what drops down. */
-        Win32SettingsMove(s, field, x, y, number ? SETTINGS_NUMBER_W : SETTINGS_FIELD_W, font ? SETTINGS_DROP : SETTINGS_ROW, dpi);
+        Win32SettingsMove(s, field, x, y, number ? SETTINGS_NUMBER_W : SETTINGS_FIELD_W, list ? SETTINGS_DROP : SETTINGS_ROW, dpi);
         Win32SettingsMove(s, SETTINGS_ID(i, SETTINGS_PART_SPIN), x + SETTINGS_NUMBER_W, y, SETTINGS_SPIN_W, SETTINGS_ROW, dpi);
         for (int c = 0; c < one->colors_len; c++) {
             Win32SettingsMove(s, SETTINGS_ID(i, SETTINGS_PART_COLOR + c), x + c * each, y, each - SETTINGS_GAP, SETTINGS_ROW, dpi);
         }
-        if (font) {
+        if (list) {
             SendDlgItemMessageW(s->hwnd, field, CB_SETEDITSEL, 0, MAKELPARAM(-1, 0)); /* Resized, it selects its text. */
         }
         y += SETTINGS_ROW + SETTINGS_GAP;
@@ -209,7 +257,7 @@ Win32SettingsTheme(win32_settings *s)
     for (int i = 0; i < s->values.len; i++) {
         HWND list = GetDlgItem(s->hwnd, SETTINGS_ID(i, SETTINGS_PART_FIELD));
 
-        if (s->values.list[i].kind == SETTING_FONT && GetComboBoxInfo(list, &info)) {
+        if (Win32SettingsIsList(&s->values.list[i]) && GetComboBoxInfo(list, &info)) {
             Win32SettingsThemeOne(info.hwndList, s->dark); /* A window by itself. */
         }
     }
@@ -285,7 +333,13 @@ Win32SettingsApply(win32_window *w)
         } else if (one->kind != SETTING_COLORS) {
             GetDlgItemTextW(s->hwnd, SETTINGS_ID(i, SETTINGS_PART_FIELD), text, SETTING_TEXT_MAX);
             if (Win32Utf16To8(text, -1, narrow, sizeof narrow)) { /* Else it is too long: keep what there was. */
-                memcpy(one->text, narrow, sizeof narrow);
+                const win32_shell *shell = one->kind == SETTING_SHELL ? Win32SettingsShell(narrow, true) : NULL;
+
+                if (shell) {
+                    Win32ShellCommand(shell, one->text, sizeof one->text);
+                } else {
+                    memcpy(one->text, narrow, sizeof narrow);
+                }
             }
         }
     }
@@ -327,7 +381,7 @@ Win32SettingsCommand(win32_window *w, int id, int code)
         if (code == BN_CLICKED) {
             Win32SettingsPickColor(w, at, part - SETTINGS_PART_COLOR);
         }
-    } else if (s->values.list[at].kind == SETTING_FONT ? code == CBN_EDITCHANGE || code == CBN_SELCHANGE : code == EN_CHANGE) {
+    } else if (Win32SettingsIsList(&s->values.list[at]) ? code == CBN_EDITCHANGE || code == CBN_SELCHANGE : code == EN_CHANGE) {
         Win32SettingsChanged(s, true);
     }
 }

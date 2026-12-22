@@ -120,7 +120,8 @@ selects a line. Releasing the button copies the selection to PRIMARY
 When mouse reporting is enabled (DECSET 1000/1002/1003, SGR/urxvt/pixel
 modes), Shift+drag still selects instead of reporting. Middle-click pastes
 PRIMARY. Wheel events go to the application when reporting, otherwise scroll
-the primary screen history or send arrow keys on the alternate screen.
+the primary screen history or send arrow keys on the alternate screen: a line
+for each notch on Linux, as many as set in the mouse settings on Windows.
 .PP
 Plain-text http://, https:// and www. URLs (opened as http://www.) and
 OSC 8 hyperlinks are underlined;
@@ -212,6 +213,21 @@ and root-level ANSI names are accepted.
 .BR pad " / " padding
 Inner window margin in CSS pixels, all sides. Default: 14. Scaled by the
 output scale factor.
+.TP
+.B scrollback
+Lines a tab keeps, with those on screen. Default: 1000, at most 100000. The
+memory for all of them, 8 bytes a column, is taken as the tab opens. For new
+tabs.
+.TP
+.B shell
+Command line to run when
+.B \-e
+is not given, in place of the default shell. Arguments with spaces go in quotes, and
+backslashes are plain characters: a literal TOML string keeps them so. For example:
+.nf
+shell = '"C:\eProgram Files\eGit\ebin\ebash.exe" \-\-login \-i'
+.fi
+If it cannot be started the default shell is, with a message. For new tabs.
 .PP
 Refresh cadence follows the Hyprland monitor refresh rate, or 60 Hz otherwise.
 .SS [font]
@@ -290,9 +306,11 @@ Linux child program when
 is not given.
 .TP
 .B COMSPEC
-Windows child program when
+Windows child program when neither
 .B \-e
-is not given.
+nor
+.B shell
+in the config is given.
 .TP
 .B APPDATA
 Windows user-config root; USERPROFILE/AppData/Roaming is the fallback.

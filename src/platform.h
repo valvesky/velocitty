@@ -47,6 +47,8 @@
 #define PLATFORM_LATE_SHOW 0
 #endif
 
+#define WHEEL_PAGE UINT8_MAX
+
 #define DESKTOP_MIN_SCALE 0.25f
 #define DESKTOP_MAX_SCALE 8.0f
 
@@ -180,6 +182,7 @@ typedef struct {
     int32_t y;
     key_mod mods;
     uint8_t steps;
+    uint8_t lines; /* Of text to scroll for each step, or WHEEL_PAGE. */
 } mouse_wheel;
 
 typedef struct {
@@ -197,7 +200,8 @@ typedef struct {
 
 typedef enum {
     SETTING_TEXT,
-    SETTING_FONT, /* text is a font family, picked from those installed. */
+    SETTING_FONT,  /* text is a font family, picked from those installed. */
+    SETTING_SHELL, /* text is a command line, picked from the shells installed. Empty for the default. */
     SETTING_NUMBER,
     SETTING_COLORS,
 } setting_kind;

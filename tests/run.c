@@ -6216,9 +6216,11 @@ TestConfigEdit(void)
     };
     static const char *all = "foreground = '#a1a2a3'\nbackground = '#b1b2b3c0'\ncursor = '#c1c2c3'\n[normal]\nblack = '#d00000'\n"
                              "red = '#d10000'\nwhite = '#d70000'\n[bright]\nblack = '#e00000'\nwhite = '#e70000'\n[general]\npad = 77\n"
-                             "[font]\nfamily = 'Q\"\\'\nsize = 8.1\nfallbacks = ['X', 'Y Z']\n";
+                             "scrollback = 5000\nshell = 'x -y'\n[font]\nfamily = 'Q\"\\'\nsize = 8.1\nfallbacks = ['X', 'Y Z']\n";
     config base, want, now;
 
+    CHECK(TestConfigEditIs("[general]\nshell = 'cmd' # here\n", "[general]\nscrollback = 5\nshell = '\"C:\\a b\\x.exe\" -i'\n",
+                           "[general]\nshell = \"\\\"C:\\\\a b\\\\x.exe\\\" -i\" # here\nscrollback = 5\n"));
     CHECK(TestConfigEditIs("a = 1\n", "", "a = 1\n"));
     CHECK(TestConfigEditIs("", "[general]\npad = 3\n", "[general]\npad = 3\n"));
     CHECK(TestConfigEditIs("", "[font]\nsize = 8.1\n", "[font]\nsize = 8.1\n"));
@@ -6301,6 +6303,59 @@ TestConfigEdit(void)
         CHECK(strlen(s->list[CONFIG_SETTING_FALLBACKS].text) == CONFIG_MAX_FONT_FALLBACKS * (CONFIG_MAX_FONT_FAMILY + 2) - 2);
         TestFree(s);
     }
+}
+
+static bool
+TestShellIs(const char *line, const char *a, const char *b, const char *c)
+{
+    const char *want[] = { a, b, c, NULL };
+    config_shell *s = TestMalloc(sizeof *s);
+    config conf;
+    bool ok;
+    int i = 0;
+
+    ConfigDefault(&conf);
+    strcpy(conf.shell, line);
+    ok = ConfigShell(&conf, s) == (a != NULL);
+    for (; ok && a && want[i]; i++) {
+        ok = s->argv[i] && !strcmp(s->argv[i], want[i]);
+    }
+    ok = ok && (!a || !s->argv[i]);
+    TestFree(s);
+    return ok;
+}
+
+static void
+TestConfigShell(void)
+{
+    char src[1200], line[CONFIG_MAX_SHELL + 1];
+    config_shell *s = TestMalloc(sizeof *s);
+    config c;
+    int n = 0;
+
+    CHECK(TestShellIs("", NULL, NULL, NULL) && TestShellIs("  ", NULL, NULL, NULL));
+    CHECK(TestShellIs("pwsh", "pwsh", NULL, NULL) && TestShellIs("  wsl  -d\tUbuntu ", "wsl", "-d", "Ubuntu"));
+    CHECK(TestShellIs("\"C:\\a b\\x.exe\" -i 'c \"d'", "C:\\a b\\x.exe", "-i", "c \"d"));
+    CHECK(TestShellIs("a\"b c\"d '' \"open end", "ab cd", "", "open end"));
+
+    /* As long, and in as many pieces, as it gets. */
+    for (size_t i = 0; i < CONFIG_MAX_SHELL; i++) {
+        line[i] = i % 2 ? ' ' : 'a';
+    }
+    line[CONFIG_MAX_SHELL] = 0;
+    stbsp_snprintf(src, sizeof src, "[general]\nshell = '%s'\n", line);
+    CHECK(TestConfigParse(src, &c) && ConfigShell(&c, s));
+    while (s->argv[n]) {
+        n++;
+    }
+    CHECK(n == CONFIG_MAX_SHELL / 2 && !strcmp(s->argv[n - 1], "a"));
+    stbsp_snprintf(src, sizeof src, "[general]\nshell = '%sa'\n", line);
+    CHECK(!TestConfigParse(src, &c) && !TestConfigParse("[general]\nshell = 1\n", &c));
+
+    CHECK(TestConfigParse("", &c) && c.scrollback == VT_DEFAULT_SCROLLBACK && !c.shell[0]);
+    CHECK(TestConfigParse("[general]\nscrollback = 0\n", &c) && !c.scrollback);
+    CHECK(TestConfigParse("[general]\nscrollback = 4_000_000_000\n", &c) && c.scrollback == CONFIG_MAX_SCROLLBACK);
+    TestFree(s);
 }
 
 static void
@@ -7522,7 +7577,18 @@ TestMainApp(void)
     TestFree(text);
 
     VtFeedText(&a->tabs.shown->vt, STR("\r\n1\r\n2\r\n3\r\n4\r\n5"));
-    ev.wheel = (mouse_wheel){ .up = true, .steps = 1 };
+    ev.wheel = (mouse_wheel){ .up = true, .steps = 1, .lines = 1 };
+    MainDispatch(a, &ev);
+    CHECK(VtScrollOffset(&a->tabs.shown->vt) == 1);
+    ev.wheel.lines = 0;
+    MainDispatch(a, &ev);
+    CHECK(VtScrollOffset(&a->tabs.shown->vt) == 1);
+    VtViewBottom(&a->tabs.shown->vt);
+    VtFeedText(&a->tabs.shown->vt, STR("\r\n6\r\n7\r\n8"));
+    ev.wheel.lines = WHEEL_PAGE;
+    MainDispatch(a, &ev);
+    CHECK(a->tabs.shown->vt.rows == 4 && VtScrollOffset(&a->tabs.shown->vt) == 4);
+    ev.wheel = (mouse_wheel){ .up = false, .steps = 1, .lines = 3 };
     MainDispatch(a, &ev);
     CHECK(VtScrollOffset(&a->tabs.shown->vt) == 1);
     ev = (event){ .kind = EVENT_TEXT_INPUT, .text = "x" };
@@ -7633,6 +7699,23 @@ TestShells(void)
     PlatformShellAbout(other, s);
     CHECK(!strcmp(s->name, "Tool") && !strcmp(s->program, other[0]));
 
+    /* Written as a command line, each comes back as it was. */
+    for (int i = 0; i < win32_shells_len; i++) {
+        config_shell *split = TestMalloc(sizeof *split);
+        config c;
+        int k = 0;
+
+        ConfigDefault(&c);
+        Win32ShellCommand(&win32_shells[i], c.shell, sizeof c.shell);
+        CHECK(ConfigShell(&c, split));
+        while (split->argv[k] && win32_shells[i].argv[k] && !strcmp(split->argv[k], win32_shells[i].argv[k])) {
+            k++;
+        }
+        CHECK(k && !split->argv[k] && !win32_shells[i].argv[k]);
+        CHECK(Win32SettingsShell(c.shell, false) == &win32_shells[i]);
+        CHECK(Win32SettingsShell(win32_shells[i].about.name, true) == &win32_shells[i]);
+        TestFree(split);
+    }
     CHECK(win32_shells_len >= 2 && !PlatformShellArgv(-1) && !PlatformShellArgv(win32_shells_len));
     for (int i = 0; i < win32_shells_len; i++) {
         PlatformShellAbout(PlatformShellArgv(i), s);
@@ -7768,7 +7851,10 @@ TestSettingsWindow(void)
     CHECK(ev.settings->list[CONFIG_SETTING_SIZE].number == 11.5f && ev.settings->list[CONFIG_SETTING_PAD].number == 200);
     CHECK(ev.settings->list[CONFIG_SETTING_OPACITY].number == 100);
     CHECK(!strcmp(ev.settings->list[CONFIG_SETTING_FALLBACKS].text, "Ol\xc3\xa1"));
-    CHECK(!strcmp(ev.settings->list[CONFIG_SETTING_FONT].text, "monospace"));
+    CHECK(!strcmp(ev.settings->list[CONFIG_SETTING_FONT].text, "monospace") && !ev.settings->list[CONFIG_SETTING_SHELL].text[0]);
+    SetDlgItemTextA(hwnd, SETTINGS_ID(CONFIG_SETTING_SHELL, SETTINGS_PART_FIELD), "Command Prompt");
+    SendMessageW(hwnd, WM_COMMAND, SETTINGS_ID_APPLY, 0);
+    CHECK(StrEndsWith(StrCstr(ww->settings.values.list[CONFIG_SETTING_SHELL].text), STR("\\cmd.exe")));
     CHECK(ww->settings.hwnd == hwnd && !IsWindowEnabled(GetDlgItem(hwnd, SETTINGS_ID_APPLY)));
 
     ww->len = 0;
@@ -7787,6 +7873,7 @@ TestSettingsWindow(void)
     TestFree(t.pixels);
     TestFree(t.mask);
 }
+
 #endif
 
 #if defined(__linux__)
@@ -7975,6 +8062,7 @@ main(void)
     TestStrParseFloat();
     TestConfig();
     TestConfigEdit();
+    TestConfigShell();
     TestDrawBox();
     TestDrawSelect();
     TestDrawLinks();

@@ -137,6 +137,18 @@ TabOpened(tab *t)
     return 0;
 }
 
+/* Start another command in a tab whose own did not. */
+static int
+TabRetry(tab *t, const char *const *cmd)
+{
+    TabJoin(&t->naming); /* It reads the command. */
+    TabIconFree(&t->icon);
+    t->named = false;
+    t->how.cmd = cmd;
+    TabOpen(t);
+    return TabOpened(t);
+}
+
 static void
 TabFree(tab *t)
 {
@@ -244,7 +256,7 @@ TabsAdd(window *w, tab *t, const tab_options *o)
         TabFree(t);
         return -1;
     }
-    if (VtInit(&t->vt, o->dims.cols, o->dims.rows, VT_DEFAULT_SCROLLBACK)) {
+    if (VtInit(&t->vt, o->dims.cols, o->dims.rows, o->scrollback)) {
         t->vt.styles = NULL;
         TabFree(t);
         return -1;

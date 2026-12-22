@@ -375,7 +375,9 @@ Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_MOUSEWHEEL: {
         POINT pt = { (short)LOWORD(lparam), (short)HIWORD(lparam) };
         int delta = (short)HIWORD(wparam);
+        UINT lines = 3;
 
+        SystemParametersInfoW(SPI_GETWHEELSCROLLLINES, 0, &lines, 0); /* WHEEL_PAGESCROLL is above any other. */
         if ((delta > 0 && w->wheel < 0) || (delta < 0 && w->wheel > 0)) {
             w->wheel = 0;
         }
@@ -383,7 +385,8 @@ Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         ScreenToClient(hwnd, &pt);
         while (w->wheel >= WHEEL_DELTA || w->wheel <= -WHEEL_DELTA) {
             ev.kind = EVENT_MOUSE_WHEEL;
-            ev.wheel = (mouse_wheel){ w->wheel > 0, pt.x, pt.y - TabsHeight(w->owner), Win32Mods(), 1 };
+            ev.wheel = (mouse_wheel){ w->wheel > 0, pt.x, pt.y - TabsHeight(w->owner), Win32Mods(), 1,
+                                      (uint8_t)(lines < WHEEL_PAGE ? lines : WHEEL_PAGE) };
             Win32Push(w, ev);
             w->wheel += w->wheel > 0 ? -WHEEL_DELTA : WHEEL_DELTA;
         }

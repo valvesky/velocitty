@@ -56,6 +56,7 @@ typedef struct {
     dimensions          dims;
     uint32_t            cell_w;
     uint32_t            cell_h;
+    uint32_t            scrollback;
     const color_scheme *scheme;
 } tab_options;
 
@@ -125,6 +126,7 @@ typedef struct tabs {
 
 static tab *TabStart(const tab_options *o);
 static int TabOpened(tab *t);
+static int TabRetry(tab *t, const char *const *cmd);
 static void TabName(window *w, tab *t);
 static bool TabNamed(window *w, tab *t, bool wait);
 static void TabFree(tab *t);

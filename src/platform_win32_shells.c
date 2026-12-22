@@ -89,6 +89,20 @@ Win32ShellsFind(void)
     }
 }
 
+/* The shell as a command line. The quotes are those that ConfigShell takes. */
+static void
+Win32ShellCommand(const win32_shell *s, char *out, int cap)
+{
+    int n = 0;
+
+    out[0] = 0;
+    for (int i = 0; s->argv[i] && n < cap; i++) {
+        const char *quote = strpbrk(s->argv[i], " \t") ? "\"" : "";
+
+        n += stbsp_snprintf(out + n, cap - n, "%s%s%s%s", i ? " " : "", quote, s->argv[i], quote);
+    }
+}
+
 static bool
 Win32ShellRuns(const win32_shell *s, const char *program, const char *const *argv)
 {

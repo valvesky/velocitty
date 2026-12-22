@@ -591,7 +591,7 @@ X11Translate(window *w, XEvent *xe)
         if (b == Button4 || b == Button5) {
             if (xe->type == ButtonPress) {
                 ev.kind = EVENT_MOUSE_WHEEL;
-                ev.wheel = (mouse_wheel){ b == Button4, xe->xbutton.x, xe->xbutton.y, m, 1 };
+                ev.wheel = (mouse_wheel){ b == Button4, xe->xbutton.x, xe->xbutton.y, m, 1, 1 };
                 LinuxQueuePush(&xw->q, ev);
             }
             break;

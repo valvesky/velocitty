@@ -18,6 +18,46 @@ ConfigDefault(config *c)
     memset(c, 0, sizeof *c);
     GridColorSchemeDefault(&c->scheme);
     c->pad_px = 14;
+    c->scrollback = VT_DEFAULT_SCROLLBACK;
+}
+
+/* Split the shell's command line at spaces outside of quotes. Backslashes are
+   as they are, for paths. A lone path to a file may have spaces unquoted.
+   False without a shell. */
+static bool
+ConfigShell(const config *c, config_shell *out)
+{
+    str s = StrTrim(StrCstr(c->shell));
+    char *to = out->text;
+    int n = 0;
+
+    if (!s.len) {
+        return false;
+    }
+    if (StrContains(s, ' ') && StrToCstr(s, out->text, sizeof out->text) && PlatformFileExists(out->text)) {
+        out->argv[0] = out->text;
+        out->argv[1] = NULL;
+        return true;
+    }
+    for (size_t i = 0; i < s.len;) {
+        char quote = 0;
+
+        if (s.ptr[i] == ' ' || s.ptr[i] == '\t') {
+            i++;
+            continue;
+        }
+        out->argv[n++] = to;
+        for (; i < s.len && (quote || (s.ptr[i] != ' ' && s.ptr[i] != '\t')); i++) {
+            if (quote ? s.ptr[i] == quote : s.ptr[i] == '"' || s.ptr[i] == '\'') {
+                quote = quote ? 0 : s.ptr[i];
+            } else {
+                *to++ = s.ptr[i];
+            }
+        }
+        *to++ = 0;
+    }
+    out->argv[n] = NULL;
+    return true;
 }
 
 static bool
@@ -517,6 +557,12 @@ ConfigSlotOf(str table, str key)
     if (font_table && StrEq(key, STR("fallbacks"))) {
         return (config_slot){ CONFIG_SLOT_FONT_FALLBACKS, 0 };
     }
+    if (general && StrEq(key, STR("scrollback"))) {
+        return (config_slot){ CONFIG_SLOT_SCROLLBACK, 0 };
+    }
+    if (general && StrEq(key, STR("shell"))) {
+        return (config_slot){ CONFIG_SLOT_SHELL, 0 };
+    }
     return ConfigColorSlot(table, key);
 }
 
@@ -712,6 +758,15 @@ ConfigParseKeyValue(config_parser *p, config *c)
     slot = ConfigSlotOf(p->table, key);
     if (slot.kind == CONFIG_SLOT_PAD) {
         if (!ConfigParseInteger(p, &c->pad_px)) {
+            return false;
+        }
+    } else if (slot.kind == CONFIG_SLOT_SCROLLBACK) {
+        if (!ConfigParseInteger(p, &c->scrollback)) {
+            return false;
+        }
+        c->scrollback = c->scrollback < CONFIG_MAX_SCROLLBACK ? c->scrollback : CONFIG_MAX_SCROLLBACK;
+    } else if (slot.kind == CONFIG_SLOT_SHELL) {
+        if (!ConfigParseString(p, &value) || !StrToCstr(value, c->shell, sizeof c->shell)) {
             return false;
         }
     } else if (slot.kind == CONFIG_SLOT_FONT_SIZE) {
@@ -1024,7 +1079,8 @@ ConfigSlotNth(int i)
 {
     static const config_slot_kind kinds[] = {
         CONFIG_SLOT_FG,          CONFIG_SLOT_BG,        CONFIG_SLOT_CURSOR,         CONFIG_SLOT_PAD,
-        CONFIG_SLOT_FONT_FAMILY, CONFIG_SLOT_FONT_SIZE, CONFIG_SLOT_FONT_FALLBACKS,
+        CONFIG_SLOT_FONT_FAMILY, CONFIG_SLOT_FONT_SIZE, CONFIG_SLOT_FONT_FALLBACKS, CONFIG_SLOT_SCROLLBACK,
+        CONFIG_SLOT_SHELL,
     };
     int n = sizeof kinds / sizeof *kinds;
 
@@ -1052,6 +1108,8 @@ ConfigSlotSame(config_slot slot, const config *a, const config *b)
     case CONFIG_SLOT_CURSOR: return ConfigColorEq(a->scheme.cursor, b->scheme.cursor);
     case CONFIG_SLOT_PALETTE: return ConfigColorEq(a->scheme.palette[slot.palette], b->scheme.palette[slot.palette]);
     case CONFIG_SLOT_PAD: return a->pad_px == b->pad_px;
+    case CONFIG_SLOT_SCROLLBACK: return a->scrollback == b->scrollback;
+    case CONFIG_SLOT_SHELL: return !strcmp(a->shell, b->shell);
     case CONFIG_SLOT_FONT_FAMILY: return StrEq(ConfigFontFamilyName(&a->font_family), ConfigFontFamilyName(&b->font_family));
     case CONFIG_SLOT_FONT_SIZE: return a->font_size == b->font_size;
     case CONFIG_SLOT_FONT_FALLBACKS:
@@ -1074,6 +1132,8 @@ ConfigSlotCopy(config_slot slot, config *to, const config *from)
     case CONFIG_SLOT_CURSOR: to->scheme.cursor = from->scheme.cursor; break;
     case CONFIG_SLOT_PALETTE: to->scheme.palette[slot.palette] = from->scheme.palette[slot.palette]; break;
     case CONFIG_SLOT_PAD: to->pad_px = from->pad_px; break;
+    case CONFIG_SLOT_SCROLLBACK: to->scrollback = from->scrollback; break;
+    case CONFIG_SLOT_SHELL: memcpy(to->shell, from->shell, sizeof to->shell); break;
     case CONFIG_SLOT_FONT_FAMILY: to->font_family = from->font_family; break;
     case CONFIG_SLOT_FONT_SIZE: to->font_size = from->font_size; break;
     case CONFIG_SLOT_FONT_FALLBACKS:
@@ -1101,7 +1161,9 @@ ConfigSlotTable(config_slot slot)
 {
     switch (slot.kind) {
     case CONFIG_SLOT_PALETTE: return slot.palette < 8 ? "normal" : "bright";
-    case CONFIG_SLOT_PAD: return "general";
+    case CONFIG_SLOT_PAD:
+    case CONFIG_SLOT_SCROLLBACK:
+    case CONFIG_SLOT_SHELL: return "general";
     case CONFIG_SLOT_FONT_FAMILY:
     case CONFIG_SLOT_FONT_SIZE:
     case CONFIG_SLOT_FONT_FALLBACKS: return "font";
@@ -1175,6 +1237,8 @@ ConfigAppendKey(str_buf *out, config_slot slot, bool meta)
         return (!meta || slot.palette < 8 || StrBufAppend(out, STR("bright_"))) &&
                StrBufAppend(out, StrCstr(config_ansi_names[slot.palette % 8]));
     case CONFIG_SLOT_PAD: return StrBufAppend(out, STR("pad"));
+    case CONFIG_SLOT_SCROLLBACK: return StrBufAppend(out, STR("scrollback"));
+    case CONFIG_SLOT_SHELL: return StrBufAppend(out, STR("shell"));
     case CONFIG_SLOT_FONT_FAMILY: return StrBufAppend(out, STR("family"));
     case CONFIG_SLOT_FONT_SIZE: return StrBufAppend(out, STR("size"));
     case CONFIG_SLOT_FONT_FALLBACKS: return StrBufAppend(out, STR("fallbacks"));
@@ -1191,6 +1255,8 @@ ConfigAppendValue(str_buf *out, config_slot slot, const config *c)
     case CONFIG_SLOT_CURSOR: return ConfigAppendColor(out, c->scheme.cursor, true);
     case CONFIG_SLOT_PALETTE: return ConfigAppendColor(out, c->scheme.palette[slot.palette], false);
     case CONFIG_SLOT_PAD: return StrBufAppendFmt(out, "%u", c->pad_px);
+    case CONFIG_SLOT_SCROLLBACK: return StrBufAppendFmt(out, "%u", c->scrollback);
+    case CONFIG_SLOT_SHELL: return ConfigAppendQuoted(out, StrCstr(c->shell));
     case CONFIG_SLOT_FONT_FAMILY: return ConfigAppendQuoted(out, ConfigFontFamilyName(&c->font_family));
     case CONFIG_SLOT_FONT_SIZE: return ConfigAppendNumber(out, c->font_size);
     case CONFIG_SLOT_FONT_FALLBACKS:
@@ -1411,6 +1477,8 @@ ConfigToSettings(const config *c, settings *s)
     memset(s, 0, sizeof *s);
     s->len = CONFIG_SETTINGS;
     ConfigFamily(c, &family);
+    list[CONFIG_SETTING_SHELL] = (setting){ .kind = SETTING_SHELL, .label = "Shell" };
+    StrToCstr(StrCstr(c->shell), list[CONFIG_SETTING_SHELL].text, SETTING_TEXT_MAX);
     list[CONFIG_SETTING_FONT] = (setting){ .kind = SETTING_FONT, .label = "Font" };
     StrToCstr(family, list[CONFIG_SETTING_FONT].text, SETTING_TEXT_MAX);
     list[CONFIG_SETTING_FALLBACKS] = (setting){ .kind = SETTING_TEXT, .label = "Fallback fonts" };
@@ -1423,6 +1491,7 @@ ConfigToSettings(const config *c, settings *s)
     list[CONFIG_SETTING_SIZE] = ConfigNumber("Font size", c->font_size, 4, 96, 1);
     list[CONFIG_SETTING_PAD] = ConfigNumber("Padding", (float)c->pad_px, 0, 200, 1);
     list[CONFIG_SETTING_OPACITY] = ConfigNumber("Opacity (%)", roundf((float)c->scheme.bg.a * 100 / 255), 10, 100, 5);
+    list[CONFIG_SETTING_SCROLLBACK] = ConfigNumber("Scrollback (lines)", (float)c->scrollback, 0, CONFIG_MAX_SCROLLBACK, 1000);
     list[CONFIG_SETTING_FG] = ConfigColors("Text", &c->scheme.fg, 1);
     list[CONFIG_SETTING_BG] = ConfigColors("Background", &c->scheme.bg, 1);
     list[CONFIG_SETTING_CURSOR] = ConfigColors("Cursor", &c->scheme.cursor, 1);
@@ -1441,6 +1510,12 @@ ConfigFromSettings(const config *base, const settings *s, config *out)
     ConfigToSettings(base, &old);
     was = old.list;
     *out = *base;
+    if (strcmp(is[CONFIG_SETTING_SHELL].text, was[CONFIG_SETTING_SHELL].text)) {
+        StrToCstr(StrTrim(StrCstr(is[CONFIG_SETTING_SHELL].text)), out->shell, sizeof out->shell);
+    }
+    if (is[CONFIG_SETTING_SCROLLBACK].number != was[CONFIG_SETTING_SCROLLBACK].number) {
+        out->scrollback = (uint32_t)roundf(is[CONFIG_SETTING_SCROLLBACK].number);
+    }
     if (strcmp(is[CONFIG_SETTING_FONT].text, was[CONFIG_SETTING_FONT].text)) {
         ConfigFamilyInit(StrTrim(StrCstr(is[CONFIG_SETTING_FONT].text)), &out->font_family);
     }

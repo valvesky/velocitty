@@ -35,17 +35,61 @@
         <code>%APPDATA%\velocitty\config.toml</code> on Windows.</p>
         <p>On Windows, <kbd>Ctrl+,</kbd> or <b>Settings</b> in the menu of the <b>+</b> button opens a window to change
         them in. It saves to the same file, writes only what you changed, and keeps your comments.</p>
+        <p>Changes to the file apply as you save it. If there is a mistake in it, the line is shown in the terminal and
+        the file is not used.</p>
         <pre>foreground = "#ebdbb2"
 background = "#282828"
 
+[normal]
+red = "#cc241d"
+
+[bright]
+red = "#fb4934"
+
 [general]
 pad = 14
+scrollback = 10000
+shell = 'pwsh.exe -NoLogo'
 
 [font]
-family = "monospace"
+family = "Cascadia Mono"
+fallbacks = ["Symbols Nerd Font Mono"]
 size = 16</pre>
         <p>Start from the <a href="https://github.com/valvesky/velocitty/blob/main/assets/example.config.toml">example config</a>
-        for all the colors.</p>
+        for a whole theme.</p>
+
+        <h2>Colors</h2>
+        <p>Colors are <code>"#rrggbb"</code>. These go at the top of the file, before any <code>[table]</code>.</p>
+        <table>
+            <tr><th>Key</th><th>Sets</th></tr>
+            <tr><td><code>foreground</code></td><td>Text, and <code>white</code> unless that is set after it</td></tr>
+            <tr><td><code>background</code></td><td>Background, and <code>black</code> unless that is set after it</td></tr>
+            <tr><td><code>cursor</code></td><td>Cursor</td></tr>
+        </table>
+        <p>For a see-through window, add two more digits to the background: <code>"#282828cc"</code> is 80% opaque.</p>
+        <p><code>[normal]</code> and <code>[bright]</code> have the 16 terminal colors: <code>black</code>,
+        <code>red</code>, <code>green</code>, <code>yellow</code>, <code>blue</code>, <code>magenta</code>,
+        <code>cyan</code> and <code>white</code> in each.</p>
+
+        <h2>[general]</h2>
+        <table>
+            <tr><th>Key</th><th>Default</th><th>Sets</th></tr>
+            <tr><td><code>pad</code></td><td>14</td><td>Space around the text, in pixels</td></tr>
+            <tr><td><code>scrollback</code></td><td>1000</td><td>Lines a tab keeps, up to 100000. More take more memory</td></tr>
+            <tr><td><code>shell</code></td><td>Your system's</td><td>Command line to run in new tabs</td></tr>
+        </table>
+        <p><code>scrollback</code> and <code>shell</code> are for new tabs: those open stay as they are. In
+        <code>shell</code>, put a path with spaces in double quotes, and all of it in single quotes:</p>
+        <pre>shell = '"C:\Program Files\Git\bin\bash.exe" --login -i'</pre>
+
+        <h2>[font]</h2>
+        <table>
+            <tr><th>Key</th><th>Default</th><th>Sets</th></tr>
+            <tr><td><code>family</code></td><td><code>"monospace"</code></td><td>An installed font. The default is the desktop's on
+            Linux, Consolas on Windows</td></tr>
+            <tr><td><code>fallbacks</code></td><td><code>[]</code></td><td>Up to 16 more fonts, for what the first does not have</td></tr>
+            <tr><td><code>size</code></td><td>8 on Linux, 12 on Windows</td><td>Size in points</td></tr>
+        </table>
 
         <footer><a href="https://github.com/valvesky/velocitty">GitHub</a> - <a href="https://github.com/valvesky/velocitty/blob/main/LICENSE">MIT license</a> -
         Icons by <a href="https://fontawesome.com/license/free">Font Awesome</a></footer>

@@ -34,6 +34,10 @@ white = "#ebdbb2"
 
 [general]
 pad = 14
+# Lines a tab keeps, up to 100000. New tabs only, as is the shell.
+scrollback = 1000
+# Command line to run instead of the default shell. Quote what has spaces.
+# shell = 'pwsh.exe -NoLogo'
 
 [font]
 # Linux uses fontconfig; Windows uses installed font families.

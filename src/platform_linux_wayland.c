@@ -1161,7 +1161,7 @@ WaylandWheel(int steps)
     }
     memset(&ev, 0, sizeof ev);
     ev.kind = EVENT_MOUSE_WHEEL;
-    ev.wheel = (mouse_wheel){ steps < 0, 0, 0, WaylandMods(), 1 };
+    ev.wheel = (mouse_wheel){ steps < 0, 0, 0, WaylandMods(), 1, 1 };
     WaylandPoint(wayland.pointer_x, wayland.pointer_y, &ev.wheel.x, &ev.wheel.y);
     for (int i = steps < 0 ? -steps : steps; i > 0; i--) {
         WaylandPush(ev);
