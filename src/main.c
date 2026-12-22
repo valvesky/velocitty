@@ -671,7 +671,7 @@ MainDispatch(main_app *a, const event *ev)
         MainStartupMark(STARTUP_KEY);
         MainFollowOutput(a);
         MainClearSel(a);
-        MainPtyOut(&a->pty, InputKey(ev->key.key, ev->key.mods, InputModesOf(&a->vt), ev->key.cp, buf));
+        MainPtyOut(&a->pty, InputKeyEvent(&ev->key, InputModesOf(&a->vt), buf));
         break;
     case EVENT_TEXT_INPUT:
         MainStartupMark(STARTUP_KEY);

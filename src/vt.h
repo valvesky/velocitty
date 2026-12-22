@@ -159,6 +159,7 @@ typedef struct {
     uint32_t visibility_reports    : 1;
     uint32_t size_notifications    : 1;
     uint32_t ime                   : 1;
+    uint32_t win32_input           : 1;
 } vt_flags;
 
 typedef struct {

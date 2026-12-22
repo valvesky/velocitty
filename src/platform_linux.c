@@ -195,43 +195,32 @@ LinuxSpecialKey(uint32_t sym)
 static void
 LinuxKeyPress(linux_queue *q, uint32_t sym, key_mod m, const char *text, size_t n)
 {
-    key_code key = LinuxSpecialKey(sym);
-    uint32_t lower = sym >= 'A' && sym <= 'Z' ? sym + ('a' - 'A') : sym;
+    key_code key = sym == LINUX_XK_SPACE ? KEY_SPACE : LinuxSpecialKey(sym);
+    bool latin = (sym >= 0x20 && sym <= 0x7E) || (sym >= 0xA0 && sym <= 0xFF);
+    uint32_t cp;
     event ev;
 
     memset(&ev, 0, sizeof ev);
-    if ((m.ctrl && m.shift && !m.alt && lower == 'v') || (m.shift && !m.ctrl && !m.alt && key == KEY_INSERT)) {
-        ev.kind = EVENT_PASTE_REQUEST;
-        ev.paste_from = CLIPBOARD_CLIPBOARD;
+    if (InputShortcut(key, m, sym >= 'A' && sym <= 'Z' ? sym + ('a' - 'A') : sym, &ev)) {
         LinuxQueuePush(q, ev);
         return;
     }
-    if (m.ctrl && m.shift && !m.alt && lower == 'c') {
-        ev.kind = EVENT_COPY_REQUEST;
-        LinuxQueuePush(q, ev);
+    if ((key == KEY_UNKNOWN || key == KEY_SPACE) && !m.ctrl && !m.alt && !m.super) {
+        LinuxQueueText(q, text, n);
         return;
     }
-    if (key != KEY_UNKNOWN) {
+    /* Other layouts give Ctrl+letter only as its control character. */
+    cp = latin ? sym : n == 1 ? (uint8_t)text[0] : 0;
+    if (!latin && cp < 32 && cp > 0 && m.ctrl) {
+        cp += 64;
+    }
+    if (key != KEY_UNKNOWN || (cp > 0 && cp < 256)) {
         ev.kind = EVENT_KEY_PRESS;
-        ev.key = (key_event){ key, m, 0 };
+        ev.key = (key_event){ .key = key, .mods = m, .cp = key == KEY_UNKNOWN || key == KEY_SPACE ? cp : 0 };
         LinuxQueuePush(q, ev);
-        return;
+    } else if (n > 1) {
+        LinuxQueueText(q, text, n);
     }
-    if (m.ctrl || m.alt || m.super) {
-        uint32_t code = n == 1 ? (uint8_t)text[0] : 0;
-
-        if ((code > 0 && code < 128) || (m.ctrl && sym == LINUX_XK_SPACE)) {
-            ev.kind = EVENT_KEY_PRESS;
-            ev.key = (key_event){ sym == LINUX_XK_SPACE ? KEY_SPACE : KEY_UNKNOWN, m,
-                                  code == 0 ? 32 : (code < 32 && m.ctrl ? code + 64 : code) };
-            LinuxQueuePush(q, ev);
-            return;
-        }
-        if (n <= 1) {
-            return;
-        }
-    }
-    LinuxQueueText(q, text, n);
 }
 
 static void

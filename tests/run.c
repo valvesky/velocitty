@@ -7119,6 +7119,44 @@ TestInputKeys(void)
     CHECK(StrEq(InputKey(KEY_HOME, none, (input_modes){ .app_cursor = true }, 0, buf), STR("\x1bOH")));
 }
 
+static void
+TestInputEvents(void)
+{
+    const key_mod ctrl = { .ctrl = 1 }, alt = { .alt = 1 }, ctrl_shift = { .ctrl = 1, .shift = 1 }, ctrl_alt = { .ctrl = 1, .alt = 1 };
+    key_event enter = { .key = KEY_ENTER, .mods = { .shift = 1 }, .vk = 13, .scan = 28, .unit = 13, .state = 0x10 };
+    key_event letter = { .key = KEY_UNKNOWN, .mods = { .super = 1 }, .cp = 'q', .vk = 'Q' };
+    input_modes win32 = { .win32 = true, .modify_other_keys = 1 };
+    test_capture *c = TestMalloc(sizeof *c);
+    char buf[INPUT_BUF];
+    event ev = { 0 };
+
+    CHECK(TestKeyIs(KEY_UNKNOWN, ctrl, 0, 1, '/', STR("\x1f")));
+    CHECK(TestKeyIs(KEY_UNKNOWN, ctrl, 0, 1, '2', (str){ "\0", 1 }));
+    CHECK(TestKeyIs(KEY_UNKNOWN, ctrl, 0, 1, '3', STR("\x1b")));
+    CHECK(TestKeyIs(KEY_UNKNOWN, ctrl, 0, 1, '8', STR("\x7f")));
+    CHECK(TestKeyIs(KEY_UNKNOWN, ctrl_alt, 0, 0, 'a', STR("\x1b\x01")));
+    CHECK(TestKeyIs(KEY_UNKNOWN, alt, 0, 1, 0xE7, STR("\x1b\u00e7")));
+    CHECK(TestKeyIs(KEY_F3, ctrl, 1, 1, 0, STR("\x1b[13;5~")));
+
+    CHECK(StrEq(InputKeyEvent(&enter, win32, buf), STR("\x1b[13;28;13;1;16;1_\x1b[13;28;13;0;16;1_")));
+    CHECK(StrEq(InputKeyEvent(&letter, win32, buf), STR("")));
+    win32.kitty = 1;
+    CHECK(StrEq(InputKeyEvent(&enter, win32, buf), STR("\x1b[13;2u")));
+    enter.mods.shift = 0;
+    win32.kitty = 0;
+    CHECK(StrEq(InputKeyEvent(&enter, win32, buf), STR("\r")));
+
+    CHECK(InputShortcut(KEY_UNKNOWN, ctrl_shift, 'v', &ev) && ev.kind == EVENT_PASTE_REQUEST);
+    CHECK(InputShortcut(KEY_INSERT, (key_mod){ .shift = 1 }, 0, &ev) && ev.kind == EVENT_PASTE_REQUEST);
+    CHECK(InputShortcut(KEY_UNKNOWN, ctrl_shift, 'c', &ev) && ev.kind == EVENT_COPY_REQUEST);
+    CHECK(!InputShortcut(KEY_UNKNOWN, ctrl, 'v', &ev) && !InputShortcut(KEY_UNKNOWN, alt, 'v', &ev));
+
+    c->len = 0;
+    InputPaste(c, TestCaptureWrite, STR("a\n\nb\r\n\r\nc"), (input_modes){ 0 });
+    CHECK(TestCaptureIs(c, STR("a\r\rb\r\rc")));
+    TestFree(c);
+}
+
 static bool
 TestMouseIs(input_modes modes, mouse_report r, uint32_t ox, uint32_t oy, str want)
 {
@@ -7178,7 +7216,7 @@ TestInputTextAndPaste(void)
 
     c->len = 0;
     InputText(c, TestCaptureWrite, STR("aA\U0001F600"), (input_modes){ .kitty = 8 });
-    CHECK(TestCaptureIs(c, STR("\x1b[97u\x1b[65u\x1b[128512u")));
+    CHECK(TestCaptureIs(c, STR("\x1b[97u\x1b[97;2u\x1b[128512u")));
     c->len = 0;
     InputText(c, TestCaptureWrite, STR("aA\U0001F600"), (input_modes){ 0 });
     CHECK(TestCaptureIs(c, STR("aA\U0001F600")));
@@ -7315,6 +7353,34 @@ TestMainApp(void)
     VtFree(&a->vt);
     TestFree(a);
 }
+
+#if defined(_WIN32)
+static void
+TestImagePaste(void)
+{
+    static const uint8_t magic[] = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    uint32_t pixels[4] = { 0x00FF0000, 0x0000FF00, 0x000000FF, 0x00FFFFFF };
+    HBITMAP bitmap = CreateBitmap(2, 2, 1, 32, pixels);
+    WCHAR path[WIN32_FILE_PATH];
+    str_buf text = { 0 };
+    char name[1024] = "";
+    uint8_t *bytes;
+    size_t len = 0;
+
+    CHECK(Win32AppendPath(&text, L"C:\\a\\b.png") && StrEq(StrBufView(&text), STR("C:\\a\\b.png")));
+    CHECK(Win32AppendPath(&text, L"C:\\Ol\u00e1 1.png"));
+    CHECK(StrEq(StrBufView(&text), STR("C:\\a\\b.png \"C:\\Ol\xc3\xa1 1.png\"")));
+    StrBufFree(&text);
+
+    CHECK(bitmap && Win32SaveBitmap(bitmap, path));
+    CHECK(Win32Utf16To8(path, -1, name, sizeof name));
+    bytes = PlatformFileRead(name, 1 << 20, &len);
+    CHECK(bytes && len > 24 && !memcmp(bytes, magic, sizeof magic) && bytes[19] == 2 && bytes[23] == 2);
+    TestFree(bytes);
+    DeleteFileW(path);
+    DeleteObject(bitmap);
+}
+#endif
 
 #if defined(__linux__)
 static bool
@@ -7491,6 +7557,7 @@ main(void)
     TestFontTypeSystem();
 #if defined(_WIN32)
     TestFontCollectionMember();
+    TestImagePaste();
 #endif
     TestFontSource();
     TestDiagnostics();
@@ -7506,6 +7573,7 @@ main(void)
     TestDrawText();
     TestDrawFonts();
     TestInputKeys();
+    TestInputEvents();
     TestInputMouse();
     TestInputTextAndPaste();
     TestMainClicks();

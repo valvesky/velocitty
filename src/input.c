@@ -6,6 +6,7 @@ InputModesOf(const vt_state *vt)
         .kitty = VtKittyKeyboard(vt),
         .modify_other_keys = vt->modify_other_keys,
         .bracket_paste = vt->flags.bracket_paste,
+        .win32 = vt->flags.win32_input,
         .mouse_sgr = vt->flags.mouse_sgr,
         .mouse_pixels = vt->flags.mouse_pixels,
         .mouse_urxvt = vt->flags.mouse_urxvt,
@@ -77,25 +78,30 @@ InputCsi(char buf[INPUT_BUF], uint16_t n, uint8_t mod, char final)
     return numbered ? InputFmt(buf, "\x1b[%u%c", n, final) : InputFmt(buf, "\x1b[%c", final);
 }
 
+/* The CSI number and final byte of each named key. */
+static const struct {
+    uint16_t n;
+    char     final;
+} input_named[] = {
+    [KEY_ESCAPE] = { 27, 'u' },     [KEY_ENTER] = { 13, 'u' },     [KEY_TAB] = { 9, 'u' },        [KEY_BACKSPACE] = { 127, 'u' },
+    [KEY_SPACE] = { 32, 'u' },      [KEY_INSERT] = { 2, '~' },     [KEY_DELETE] = { 3, '~' },     [KEY_PAGE_UP] = { 5, '~' },
+    [KEY_PAGE_DOWN] = { 6, '~' },   [KEY_HOME] = { 1, 'H' },       [KEY_END] = { 1, 'F' },        [KEY_ARROW_UP] = { 1, 'A' },
+    [KEY_ARROW_DOWN] = { 1, 'B' },  [KEY_ARROW_RIGHT] = { 1, 'C' }, [KEY_ARROW_LEFT] = { 1, 'D' }, [KEY_F1] = { 1, 'P' },
+    [KEY_F2] = { 1, 'Q' },          [KEY_F3] = { 1, 'R' },         [KEY_F4] = { 1, 'S' },         [KEY_F5] = { 15, '~' },
+    [KEY_F6] = { 17, '~' },         [KEY_F7] = { 18, '~' },        [KEY_F8] = { 19, '~' },        [KEY_F9] = { 20, '~' },
+    [KEY_F10] = { 21, '~' },        [KEY_F11] = { 23, '~' },       [KEY_F12] = { 24, '~' },
+};
+
 static str
 InputKitty(key_code code, uint8_t mod, uint32_t cp, char buf[INPUT_BUF])
 {
-    static const struct {
-        uint16_t n;
-        char     final;
-    } named[] = {
-        [KEY_ESCAPE] = { 27, 'u' },     [KEY_ENTER] = { 13, 'u' },     [KEY_TAB] = { 9, 'u' },        [KEY_BACKSPACE] = { 127, 'u' },
-        [KEY_SPACE] = { 32, 'u' },      [KEY_INSERT] = { 2, '~' },     [KEY_DELETE] = { 3, '~' },     [KEY_PAGE_UP] = { 5, '~' },
-        [KEY_PAGE_DOWN] = { 6, '~' },   [KEY_HOME] = { 1, 'H' },       [KEY_END] = { 1, 'F' },        [KEY_ARROW_UP] = { 1, 'A' },
-        [KEY_ARROW_DOWN] = { 1, 'B' },  [KEY_ARROW_RIGHT] = { 1, 'C' }, [KEY_ARROW_LEFT] = { 1, 'D' }, [KEY_F1] = { 1, 'P' },
-        [KEY_F2] = { 1, 'Q' },          [KEY_F3] = { 1, 'R' },         [KEY_F4] = { 1, 'S' },         [KEY_F5] = { 15, '~' },
-        [KEY_F6] = { 17, '~' },         [KEY_F7] = { 18, '~' },        [KEY_F8] = { 19, '~' },        [KEY_F9] = { 20, '~' },
-        [KEY_F10] = { 21, '~' },        [KEY_F11] = { 23, '~' },       [KEY_F12] = { 24, '~' },
-    };
     uint32_t n;
 
+    if (code == KEY_F3) {
+        return InputCsi(buf, 13, mod, '~');
+    }
     if (code < KEY_UNKNOWN) {
-        return InputCsi(buf, named[code].n, mod, named[code].final);
+        return InputCsi(buf, input_named[code].n, mod, input_named[code].final);
     }
     n = InputUnicodeOf(cp);
     if (n == 0 || n > 0xffff) {
@@ -111,61 +117,51 @@ InputMok(char buf[INPUT_BUF], uint32_t code, uint8_t mod)
 }
 
 static str
-InputCursor(char buf[INPUT_BUF], char final, uint8_t mod, bool app_cursor)
-{
-    if (mod > 1) {
-        return InputFmt(buf, "\x1b[1;%u%c", mod, final);
-    }
-    return InputBytes(buf, (char[]){ 0x1b, app_cursor ? 'O' : '[', final }, 3);
-}
-
-static str
-InputTilde(char buf[INPUT_BUF], uint16_t n, uint8_t mod)
-{
-    return mod > 1 ? InputFmt(buf, "\x1b[%u;%u~", n, mod) : InputFmt(buf, "\x1b[%u~", n);
-}
-
-static str
-InputSs3(char buf[INPUT_BUF], char final, uint8_t mod)
-{
-    return mod > 1 ? InputFmt(buf, "\x1b[1;%u%c", mod, final) : InputBytes(buf, (char[]){ 0x1b, 'O', final }, 3);
-}
-
-static str
 InputChar(key_mod mods, uint8_t m, uint8_t mok, uint32_t cp, char buf[INPUT_BUF])
 {
+    /* What Ctrl makes of the digits 2 to 8, as on a VT220. */
+    static const char digits[] = { 0x00, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x7f };
     uint32_t n = InputUnicodeOf(cp), n16 = n < 0xffff ? n : 0xffff;
     char c;
 
     if (n == 0) {
         return (str){ "", 0 };
     }
-    if (n > 0xff) {
+    if (n > 0x7f) {
+        if (InputOnlyAlt(mods) && cp < 0x800) {
+            return InputBytes(buf, (char[]){ 0x1b, (char)(0xc0 | cp >> 6), (char)(0x80 | (cp & 0x3f)) }, 3);
+        }
         return m > 1 && mok >= 1 ? InputMok(buf, n16, m) : (str){ "", 0 };
     }
     c = (char)n;
     if (mods.shift && c >= 'a' && c <= 'z') {
         c -= 32;
     }
-    if ((mods.super && mok >= 1) || (mods.ctrl && mods.alt && mok >= 1)) {
+    if ((mods.super || (mods.ctrl && mods.alt)) && mok >= 1) {
         return InputMok(buf, n16, m);
     }
-    if (mods.ctrl && !mods.alt && !mods.super) {
+    if (mods.ctrl && !mods.super) {
+        size_t esc = mods.alt ? 1 : 0;
+
+        buf[0] = 0x1b;
         if (c == ' ') {
-            return InputBytes(buf, "\0", 1);
-        }
-        if (c == '?') {
-            return InputBytes(buf, "\x7f", 1);
-        }
-        if (mok >= 2) {
+            buf[esc] = 0;
+        } else if (c == '?') {
+            buf[esc] = 0x7f;
+        } else if (mok >= 2) {
             return InputMok(buf, n16, m);
+        } else if ((c >= '@' && c <= '_') || (c >= 'a' && c <= 'z')) {
+            buf[esc] = (char)(c & 0x1f);
+        } else if (c >= '2' && c <= '8') {
+            buf[esc] = digits[c - '2'];
+        } else if (c == '/') {
+            buf[esc] = 0x1f;
+        } else {
+            return mok >= 1 ? InputMok(buf, n16, m) : (str){ "", 0 };
         }
-        if ((c >= '@' && c <= '_') || (c >= 'a' && c <= 'z')) {
-            return InputBytes(buf, (char[]){ (char)(c & 0x1f) }, 1);
-        }
-        return mok >= 1 ? InputMok(buf, n16, m) : (str){ "", 0 };
+        return (str){ buf, esc + 1 };
     }
-    if (mods.alt && !mods.ctrl && !mods.super) {
+    if (mods.alt && !mods.super) {
         return InputBytes(buf, (char[]){ 0x1b, c }, 2);
     }
     if (m > 1 && mok >= 1) {
@@ -223,52 +219,13 @@ InputLegacy(key_code code, key_mod mods, uint8_t m, bool app_cursor, uint8_t mok
             return STR("\x1b ");
         }
         return mok >= 1 ? InputMok(buf, 32, m) : STR(" ");
-    case KEY_ARROW_UP:
-        return InputCursor(buf, 'A', m, app_cursor);
-    case KEY_ARROW_DOWN:
-        return InputCursor(buf, 'B', m, app_cursor);
-    case KEY_ARROW_RIGHT:
-        return InputCursor(buf, 'C', m, app_cursor);
-    case KEY_ARROW_LEFT:
-        return InputCursor(buf, 'D', m, app_cursor);
-    case KEY_HOME:
-        return InputCursor(buf, 'H', m, app_cursor);
-    case KEY_END:
-        return InputCursor(buf, 'F', m, app_cursor);
-    case KEY_INSERT:
-        return InputTilde(buf, 2, m);
-    case KEY_DELETE:
-        return InputTilde(buf, 3, m);
-    case KEY_PAGE_UP:
-        return InputTilde(buf, 5, m);
-    case KEY_PAGE_DOWN:
-        return InputTilde(buf, 6, m);
-    case KEY_F1:
-        return InputSs3(buf, 'P', m);
-    case KEY_F2:
-        return InputSs3(buf, 'Q', m);
-    case KEY_F3:
-        return InputSs3(buf, 'R', m);
-    case KEY_F4:
-        return InputSs3(buf, 'S', m);
-    case KEY_F5:
-        return InputTilde(buf, 15, m);
-    case KEY_F6:
-        return InputTilde(buf, 17, m);
-    case KEY_F7:
-        return InputTilde(buf, 18, m);
-    case KEY_F8:
-        return InputTilde(buf, 19, m);
-    case KEY_F9:
-        return InputTilde(buf, 20, m);
-    case KEY_F10:
-        return InputTilde(buf, 21, m);
-    case KEY_F11:
-        return InputTilde(buf, 23, m);
-    case KEY_F12:
-        return InputTilde(buf, 24, m);
-    default:
+    case KEY_UNKNOWN:
         return InputChar(mods, m, mok, cp, buf);
+    default:
+        if (!any && input_named[code].final != '~' && (app_cursor || code >= KEY_F1)) {
+            return InputBytes(buf, (char[]){ 0x1b, 'O', input_named[code].final }, 3);
+        }
+        return InputCsi(buf, input_named[code].n, m, input_named[code].final);
     }
 }
 
@@ -283,6 +240,48 @@ InputKey(key_code code, key_mod mods, input_modes modes, uint32_t cp, char buf[I
         return InputKitty(code, m, cp, buf);
     }
     return InputLegacy(code, mods, m, modes.app_cursor, modes.modify_other_keys, cp, buf);
+}
+
+static str
+InputCsiText(char buf[INPUT_BUF], uint32_t cp)
+{
+    return cp >= 'A' && cp <= 'Z' ? InputFmt(buf, "\x1b[%u;2u", cp + 32) : InputFmt(buf, "\x1b[%uu", cp);
+}
+
+/* ConPTY's own form of a key, press then release. It drops xterm's modified
+   keys, but turns these into whatever the program reads. */
+static str
+InputWin32(const key_event *k, char buf[INPUT_BUF])
+{
+    return InputFmt(buf, "\x1b[%u;%u;%u;1;%u;1_\x1b[%u;%u;%u;0;%u;1_", k->vk, k->scan, k->unit, k->state, k->vk, k->scan,
+                    k->unit, k->state);
+}
+
+static str
+InputKeyEvent(const key_event *k, input_modes modes, char buf[INPUT_BUF])
+{
+    if (modes.win32 && !modes.kitty && k->vk && InputModNumber(k->mods) > 1) {
+        return k->mods.super ? (str){ "", 0 } : InputWin32(k, buf);
+    }
+    return InputKey(k->key, k->mods, modes, k->cp, buf);
+}
+
+/* The copy and paste keys, the same on every platform. */
+static bool
+InputShortcut(key_code key, key_mod mods, uint32_t letter, event *ev)
+{
+    bool ctrl_shift = mods.ctrl && mods.shift && !mods.alt;
+
+    if ((ctrl_shift && letter == 'v') || (mods.shift && !mods.ctrl && !mods.alt && key == KEY_INSERT)) {
+        ev->kind = EVENT_PASTE_REQUEST;
+        ev->paste_from = CLIPBOARD_CLIPBOARD;
+        return true;
+    }
+    if (ctrl_shift && letter == 'c') {
+        ev->kind = EVENT_COPY_REQUEST;
+        return true;
+    }
+    return false;
 }
 
 static void
@@ -303,7 +302,7 @@ InputText(void *ctx, void (*out)(void *ctx, str bytes), str bytes, input_modes m
         } else if (!SimdUtf8DecodeStep(bytes, &i, &cp)) {
             continue;
         }
-        out(ctx, InputFmt(buf, "\x1b[%uu", cp));
+        out(ctx, InputCsiText(buf, cp));
     }
 }
 
@@ -360,22 +359,21 @@ InputPaste(void *ctx, void (*out)(void *ctx, str bytes), str raw, input_modes mo
     }
     for (size_t i = 0; i < raw.len; i++) {
         uint8_t b = (uint8_t)raw.ptr[i];
+        bool lf = b == '\n' && cr;
 
         if ((b < 0x20 && b != '\n' && b != '\r' && b != '\t') || b == 0x7f) {
             continue;
         }
-        if (b == '\n') {
-            if (cr) {
-                continue;
-            }
-            b = '\r';
+        cr = b == '\r';
+        if (lf) {
+            continue;
         }
+        b = b == '\n' ? '\r' : b;
         if (n == sizeof buf) {
             out(ctx, (str){ buf, n });
             n = 0;
         }
         buf[n++] = (char)b;
-        cr = b == '\r';
     }
     if (n) {
         out(ctx, (str){ buf, n });

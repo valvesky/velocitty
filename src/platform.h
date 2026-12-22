@@ -126,6 +126,10 @@ typedef struct {
     key_code key;
     key_mod  mods;
     uint32_t cp;
+    uint16_t vk;    /* Windows only: the rest is the native key record. */
+    uint16_t scan;
+    uint16_t unit;
+    uint16_t state;
 } key_event;
 
 typedef struct {

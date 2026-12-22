@@ -27,9 +27,24 @@
 #define WIN32_BATCH_100NS              10000
 #define WIN32_FILE_PATH                4096
 
+/* GDI+'s flat API, which has no C header. */
+#define WIN32_GDIPLUS_API(X)                                                                                                      \
+    X(GdiplusStartup, (ULONG_PTR *, const win32_gdiplus_input *, void *))                                                         \
+    X(GdipCreateBitmapFromHBITMAP, (HBITMAP, HPALETTE, void **))                                                                  \
+    X(GdipSaveImageToFile, (void *, const WCHAR *, const GUID *, const void *))                                                   \
+    X(GdipDisposeImage, (void *))                                                                                                 \
+    X(GdiplusShutdown, (ULONG_PTR))
+
 typedef HRESULT(WINAPI *win32_create_pc)(COORD, HANDLE, HANDLE, DWORD, void **);
 typedef HRESULT(WINAPI *win32_resize_pc)(void *, COORD);
 typedef void(WINAPI *win32_close_pc)(void *);
+
+typedef struct {
+    UINT32 version;
+    void  *debug;
+    BOOL   no_thread;
+    BOOL   no_codecs;
+} win32_gdiplus_input;
 
 typedef struct {
     HWND     hwnd;
@@ -39,6 +54,7 @@ typedef struct {
     unsigned head;
     unsigned len;
     WCHAR    high_surrogate;
+    bool key_taken; /* The last key-down was sent as a key: skip its WM_CHAR. */
     int      wheel;
     HCURSOR  cursor;
     RECT     ime;
@@ -168,41 +184,42 @@ Win32Resize(win32_window *w, uint32_t width, uint32_t height)
 }
 
 static bool
-Win32KeyDown(WPARAM vk, event *ev)
+Win32KeyDown(WPARAM vk, LPARAM lparam, event *ev)
 {
     key_mod m = Win32Mods();
-    key_code key = Win32SpecialKey(vk);
-    UINT code;
+    key_code key = vk == VK_SPACE ? KEY_SPACE : Win32SpecialKey(vk);
+    UINT code = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_CHAR) & 0x7FFFFFFF, scan = (lparam >> 16) & 0xFF;
+    WCHAR unit[8] = { 0 };
+    BYTE keys[256];
+    int n;
 
-    if ((m.ctrl && m.shift && !m.alt && vk == 'V') || (m.shift && !m.ctrl && !m.alt && vk == VK_INSERT)) {
-        ev->kind = EVENT_PASTE_REQUEST;
-        ev->paste_from = CLIPBOARD_CLIPBOARD;
+    if (InputShortcut(key, m, vk >= 'A' && vk <= 'Z' ? (uint32_t)vk + 32 : 0, ev)) {
         return true;
     }
-    if (m.ctrl && m.shift && !m.alt && vk == 'C') {
-        ev->kind = EVENT_COPY_REQUEST;
-        return true;
-    }
-    if (key != KEY_UNKNOWN) {
-        ev->kind = EVENT_KEY_PRESS;
-        ev->key = (key_event){ key, m, 0 };
-        return true;
-    }
-    if (!m.ctrl && !m.alt && !m.super) {
+    if (!m.ctrl && !m.alt && !m.super && (key == KEY_UNKNOWN || key == KEY_SPACE)) {
         return false;
     }
-    code = MapVirtualKeyW((UINT)vk, MAPVK_VK_TO_CHAR) & 0x7FFFFFFF;
-    if (code >= 'A' && code <= 'Z' && !(m.shift ^ ((GetKeyState(VK_CAPITAL) & 1) != 0))) {
-        code += 'a' - 'A';
+    if (key == KEY_UNKNOWN && !code) {
+        return false;
     }
-    if ((code > 0 && code < 128) || (m.ctrl && vk == VK_SPACE)) {
-        uint32_t cp = code == 0 ? 32 : (code < 32 && m.ctrl ? code + 64 : code);
-
-        ev->kind = EVENT_KEY_PRESS;
-        ev->key = (key_event){ vk == VK_SPACE ? KEY_SPACE : KEY_UNKNOWN, m, cp };
-        return true;
+    /* Flag 4 leaves the layout's pending dead key alone. */
+    n = GetKeyboardState(keys) ? ToUnicode((UINT)vk, scan, keys, unit, 8, 4) : 0;
+    if (key == KEY_UNKNOWN && m.ctrl && m.alt && (n < 0 || (n > 0 && unit[0] >= 32))) {
+        return false; /* Ctrl+Alt standing in for AltGr: WM_CHAR brings the text. */
     }
-    return false;
+    ev->kind = EVENT_KEY_PRESS;
+    ev->key = (key_event){
+        .key = key,
+        .mods = m,
+        .cp = key == KEY_SPACE ? ' ' : key == KEY_UNKNOWN ? (uint32_t)(UINT_PTR)CharLowerW((LPWSTR)(UINT_PTR)code) : 0,
+        .vk = (uint16_t)vk,
+        .scan = (uint16_t)scan,
+        .unit = n > 0 ? unit[0] : 0,
+        .state = (uint16_t)((m.shift ? SHIFT_PRESSED : 0) | (m.ctrl ? LEFT_CTRL_PRESSED : 0) | (m.alt ? LEFT_ALT_PRESSED : 0) |
+                            ((lparam >> 24) & 1 ? ENHANCED_KEY : 0) | (GetKeyState(VK_CAPITAL) & 1 ? CAPSLOCK_ON : 0) |
+                            (GetKeyState(VK_NUMLOCK) & 1 ? NUMLOCK_ON : 0)),
+    };
+    return true;
 }
 
 static void Win32ImeApply(win32_window *ww);
@@ -244,7 +261,8 @@ Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
         if (msg == WM_SYSKEYDOWN && (wparam == VK_F4 || wparam == VK_SPACE)) {
             return DefWindowProcW(hwnd, msg, wparam, lparam);
         }
-        if (Win32KeyDown(wparam, &ev)) {
+        w->key_taken = Win32KeyDown(wparam, lparam, &ev);
+        if (w->key_taken) {
             Win32Push(w, ev);
         }
         return 0;
@@ -271,7 +289,7 @@ Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
             count = 2;
         }
         w->high_surrogate = 0;
-        if (chars[0] < 32 || chars[0] == 0x7F) {
+        if (w->key_taken || chars[0] < 32 || chars[0] == 0x7F) {
             return 0;
         }
         n = Win32Utf16To8(chars, count, ev.text, sizeof ev.text - 1);
@@ -1207,39 +1225,118 @@ PlatformWindowSetClipboard(window *w, str text)
     CloseClipboard();
 }
 
+static bool
+Win32AppendText(str_buf *out, const WCHAR *s)
+{
+    size_t len = wcslen(s);
+    int n = Win32Utf16To8(s, (int)len, NULL, 0);
+
+    if (!len) {
+        return true;
+    }
+    if (len > INT_MAX / 3 || !n || !StrBufReserve(out, (size_t)n)) {
+        return false;
+    }
+    out->len += (size_t)Win32Utf16To8(s, (int)len, out->ptr + out->len, (size_t)n);
+    return true;
+}
+
+/* A path as a shell word, after a space if it is not the first. */
+static bool
+Win32AppendPath(str_buf *out, const WCHAR *path)
+{
+    bool quote = wcspbrk(path, L" &()^;,'`%$@{}[]+=!~") != NULL;
+
+    return (!out->len || StrBufAppend(out, STR(" "))) && (!quote || StrBufAppend(out, STR("\""))) &&
+           Win32AppendText(out, path) && (!quote || StrBufAppend(out, STR("\"")));
+}
+
+/* Write bitmap to a new PNG in the temporary folder. */
+static bool
+Win32SaveBitmap(HBITMAP bitmap, WCHAR path[WIN32_FILE_PATH])
+{
+    static const GUID png = { 0x557CF406, 0x1A04, 0x11D3, { 0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E } };
+    win32_gdiplus_input input = { .version = 1 };
+    HMODULE lib = LoadLibraryExW(L"gdiplus.dll", NULL, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    WCHAR dir[MAX_PATH + 1];
+    ULONG_PTR token;
+    SYSTEMTIME t;
+    void *image = NULL;
+    bool ok = false;
+
+    if (!lib) {
+        return false;
+    }
+#define X(name, args) int(WINAPI *name) args = (int(WINAPI *) args)(void *)GetProcAddress(lib, #name);
+    WIN32_GDIPLUS_API(X)
+#undef X
+    GetLocalTime(&t);
+    if (GdiplusStartup && GdipCreateBitmapFromHBITMAP && GdipSaveImageToFile && GdipDisposeImage && GdiplusShutdown &&
+        GetTempPathW(MAX_PATH + 1, dir) && !GdiplusStartup(&token, &input, NULL)) {
+        swprintf(path, WIN32_FILE_PATH, L"%lsvelocitty-%04d%02d%02d-%02d%02d%02d-%03d.png", dir, t.wYear, t.wMonth, t.wDay,
+                 t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+        if (!GdipCreateBitmapFromHBITMAP(bitmap, NULL, &image)) {
+            ok = !GdipSaveImageToFile(image, path, &png, NULL);
+            GdipDisposeImage(image);
+        }
+        GdiplusShutdown(token);
+    }
+    FreeLibrary(lib);
+    return ok;
+}
+
+/* The open clipboard as text: its text, else the paths of its files, else
+   the path of a PNG of its image. Programs in the terminal can only be sent
+   text, and take an image by its path. */
+static bool
+Win32ClipboardText(str_buf *out)
+{
+    WCHAR path[WIN32_FILE_PATH];
+    const WCHAR *text;
+    HANDLE mem;
+    bool ok = true;
+
+    if ((mem = GetClipboardData(CF_UNICODETEXT))) {
+        text = GlobalLock(mem);
+        ok = text && Win32AppendText(out, text);
+        GlobalUnlock(mem);
+        return ok;
+    }
+    if ((mem = GetClipboardData(CF_HDROP))) {
+        UINT count = DragQueryFileW(mem, UINT_MAX, NULL, 0);
+
+        for (UINT i = 0; i < count && ok; i++) {
+            ok = DragQueryFileW(mem, i, path, WIN32_FILE_PATH) && Win32AppendPath(out, path);
+        }
+        return ok;
+    }
+    mem = GetClipboardData(CF_BITMAP);
+    return mem && Win32SaveBitmap(mem, path) && Win32AppendPath(out, path);
+}
+
 static void
 PlatformWindowRequestPaste(window *w, clipboard from)
 {
     win32_window *ww = w->native;
-    HANDLE mem;
-    const WCHAR *src;
-    char *text;
-    int n;
+    str_buf text = { 0 };
+    bool ok;
     event ev;
 
     if (!ww || from != CLIPBOARD_CLIPBOARD || !OpenClipboard(ww->hwnd)) {
         return;
     }
-    if (!(mem = GetClipboardData(CF_UNICODETEXT)) || !(src = GlobalLock(mem))) {
-        CloseClipboard();
-        return;
-    }
-    n = WideCharToMultiByte(CP_UTF8, 0, src, -1, NULL, 0, NULL, NULL);
-    text = n > 0 ? malloc((size_t)n) : NULL;
-    if (text) {
-        WideCharToMultiByte(CP_UTF8, 0, src, -1, text, n, NULL, NULL);
-    }
-    GlobalUnlock(mem);
+    ok = Win32ClipboardText(&text);
     CloseClipboard();
-    if (!text) {
+    if (!ok || !text.len) {
+        StrBufFree(&text);
         return;
     }
     free(w->paste);
-    w->paste = text;
-    w->paste_len = (size_t)n - 1;
+    w->paste = text.ptr;
+    w->paste_len = text.len;
     memset(&ev, 0, sizeof ev);
     ev.kind = EVENT_PASTE;
-    ev.paste = (str){ w->paste, w->paste_len };
+    ev.paste = StrBufView(&text);
     Win32Push(ww, ev);
 }
 

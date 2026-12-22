@@ -756,6 +756,7 @@ VtResetFields(vt_state *vt)
         .num_lock_modifier = true,
         .meta_esc_prefix = true,
         .sixel_private_palette = true,
+        .win32_input = vt->flags.win32_input,
     };
     vt->link_id = 0;
     vt->cursor_style = CURSOR_STYLE_BLOCK;
@@ -2621,6 +2622,9 @@ VtFlagMode(vt_flags *f, uint32_t mode, int set)
     case 2027: VT_FLAG(grapheme_shaping);
     case 8452: VT_FLAG(sixel_cursor_right);
     case 737769: VT_FLAG(ime);
+#ifdef _WIN32
+    case 9001: VT_FLAG(win32_input);
+#endif
     default: return -1;
     }
 }
