@@ -25,6 +25,17 @@
 #define PLATFORM_HAS_TABS 0
 #endif
 
+/* A platform with settings has the calls under PLATFORM_HAS_SETTINGS below:
+   a window of its own controls to change them in, and a way to save them. */
+#define SETTINGS_MAX       16
+#define SETTING_COLORS_MAX 8
+#define SETTING_TEXT_MAX   2112
+#if defined(_WIN32)
+#define PLATFORM_HAS_SETTINGS 1
+#else
+#define PLATFORM_HAS_SETTINGS 0
+#endif
+
 /* Windows takes longer to start a program than to open a window, so the
    first shell starts before the window, on a thread. The window opens hidden
    and without a size, for PlatformWindowFit to give, and PlatformWindowShow
@@ -147,6 +158,10 @@ typedef enum {
     EVENT_TAB_SELECT, /* at, or the last if negative. */
     EVENT_TAB_CYCLE,  /* step is 1 or -1. */
 #endif
+#if PLATFORM_HAS_SETTINGS
+    EVENT_SETTINGS_OPEN,
+    EVENT_SETTINGS_APPLY, /* settings, as the user left them. */
+#endif
 } event_kind;
 
 typedef struct {
@@ -180,6 +195,31 @@ typedef struct {
     int step;
 } tab_input;
 
+typedef enum {
+    SETTING_TEXT,
+    SETTING_FONT, /* text is a font family, picked from those installed. */
+    SETTING_NUMBER,
+    SETTING_COLORS,
+} setting_kind;
+
+typedef struct {
+    setting_kind       kind;
+    const char        *label;
+    char               text[SETTING_TEXT_MAX];
+    float              number;
+    float              min;
+    float              max;
+    float              step;
+    uint32_t           colors[SETTING_COLORS_MAX]; /* 0xRRGGBB */
+    int                colors_len;
+    const char *const *names; /* Of the colors, for screen readers. The label if NULL. */
+} setting;
+
+typedef struct {
+    setting list[SETTINGS_MAX];
+    int     len;
+} settings;
+
 typedef struct {
     event_kind kind;
     union {
@@ -190,6 +230,8 @@ typedef struct {
         clipboard   paste_from;
         str         paste;
         char        text[64];
+
+        const settings *settings; /* The window's own: read it at once. */
     };
 } event;
 
@@ -287,7 +329,7 @@ static void PlatformMirrorUnmap(uint8_t *p, size_t size);
 static platform_thread *PlatformThreadStart(void (*fn)(void *arg), void *arg);
 static void PlatformThreadJoin(platform_thread *t);
 static void PlatformThreadYield(void);
-static uint8_t *PlatformFileRead(const char *path, size_t max, size_t *len);
+static uint8_t *PlatformFileRead(const char *path, size_t max, size_t *len); /* NULL for an empty file too, with a len of 0. */
 static uint8_t *PlatformFileTakeTemp(const char *path, const char *marker, size_t max, size_t *len);
 static bool PlatformFileExists(const char *path);
 static uint64_t PlatformFileStamp(const char *path);
@@ -308,7 +350,9 @@ static void PlatformWindowPresentRect(window *w, uint32_t y, uint32_t h);
 
 static void PlatformWindowSetTitle(window *w, const char *title);
 static void PlatformWindowSetTextInputRect(window *w, int32_t x, int32_t y, int32_t width, int32_t height);
-static void PlatformWindowSetOpacity(window *w, uint8_t alpha);
+/* How opaque the background colour bg (0xRRGGBB) is. On Linux the whole window
+   fades. */
+static void PlatformWindowSetOpacity(window *w, uint8_t alpha, uint32_t bg);
 static void PlatformWindowSetPointer(window *w, cursor_shape shape);
 static void PlatformWindowSetClipboard(window *w, str text);
 static void PlatformWindowRequestPaste(window *w, clipboard from);
@@ -349,6 +393,16 @@ static bool PlatformUiIcon(const char *file, int32_t size, uint32_t *pixels);
 
 static const char *const *PlatformShellArgv(int at);
 static void PlatformShellAbout(const char *const *argv, tab_shell *out);
+#endif
+
+#if PLATFORM_HAS_SETTINGS
+/* Show s in a window for the user to change. What they settle on comes as an
+   EVENT_SETTINGS_APPLY, maybe more than once. False if none was opened: one
+   that is there already only comes to the front, and keeps what it has. */
+static bool PlatformWindowOpenSettings(window *w, const settings *s);
+
+/* Replace the file whole or not at all, and make the folders it goes in. */
+static bool PlatformFileWrite(const char *path, str bytes);
 #endif
 
 #if defined(__linux__)

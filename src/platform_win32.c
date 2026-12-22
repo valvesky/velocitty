@@ -1,4 +1,5 @@
 #include "platform.h"
+#include "simd.h"
 
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
@@ -8,10 +9,13 @@
 #undef NTDDI_VERSION
 #define NTDDI_VERSION 0x0A000007
 #include <windows.h>
+#include <commctrl.h>
+#include <commdlg.h>
 #include <dwmapi.h>
 #include <imm.h>
 #include <shellapi.h>
 #include <shlobj.h>
+#include <uxtheme.h>
 
 #include <limits.h>
 #include <math.h>
@@ -69,6 +73,16 @@ typedef struct {
     int       height;
 } win32_ui;
 
+/* The settings window. hwnd is NULL while there is none. */
+typedef struct {
+    HWND     hwnd;
+    settings values;
+    HFONT    font;
+    HBRUSH   back; /* The brushes are for the dark theme only. */
+    HBRUSH   field;
+    bool     dark;
+} win32_settings;
+
 typedef struct {
     HWND     hwnd;
     HDC      hdc;
@@ -87,6 +101,11 @@ typedef struct {
     void    *shown_ctx;
     platform_thread *late;
     win32_ui ui;
+    win32_settings settings;
+    uint8_t   alpha;   /* Of the background: below 255 it shows what is behind. */
+    uint32_t  key;     /* The background colour, 0xRRGGBB. */
+    uint32_t *blended; /* Rows of the framebuffer with alpha, while see-through. */
+    size_t    blended_cap;
 } win32_window;
 
 typedef struct {
@@ -222,7 +241,7 @@ Win32KeyDown(WPARAM vk, LPARAM lparam, event *ev)
     WCHAR unit[8] = { 0 };
     BYTE keys[256];
     int n;
-    uint32_t letter = vk >= 'A' && vk <= 'Z' ? (uint32_t)vk + 32 : vk >= '0' && vk <= '9' ? (uint32_t)vk : 0;
+    uint32_t letter = vk >= 'A' && vk <= 'Z' ? (uint32_t)vk + 32 : vk >= '0' && vk <= '9' ? (uint32_t)vk : vk == VK_OEM_COMMA ? ',' : 0;
 
     if (InputShortcut(key, m, letter, ev) || InputTabShortcut(key, m, letter, ev)) {
         return true;
@@ -260,6 +279,7 @@ static void Win32PresentFirst(win32_window *ww);
 
 #include "platform_win32_shells.c"
 #include "platform_win32_frame.c"
+#include "platform_win32_settings.c"
 
 static LRESULT CALLBACK
 Win32WndProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
@@ -706,11 +726,11 @@ Win32ReadRegular(HANDLE h, bool nofollow, size_t max, size_t *len)
             return NULL;
         }
     }
+    *len = n;
     if (!n) {
         free(data);
         return NULL;
     }
-    *len = n;
     return data;
 }
 
@@ -776,6 +796,50 @@ PlatformFileTakeTemp(const char *path, const char *marker, size_t max, size_t *l
     }
     CloseHandle(h);
     return data;
+}
+
+/* The bytes go in a file beside the one they replace, for it to be whole at
+   any time. Of a link, it is the file it leads to that is replaced. */
+static bool
+PlatformFileWrite(const char *path, str bytes)
+{
+    WCHAR to[WIN32_FILE_PATH], from[WIN32_FILE_PATH];
+    HANDLE h = Win32OpenRegular(path, FILE_READ_ATTRIBUTES, 0);
+    DWORD n;
+    bool ok;
+
+    if (h != INVALID_HANDLE_VALUE) {
+        n = GetFinalPathNameByHandleW(h, to, WIN32_FILE_PATH, FILE_NAME_NORMALIZED);
+        CloseHandle(h);
+        if (!n || n >= WIN32_FILE_PATH) {
+            return false;
+        }
+    } else {
+        if (!Win32Utf8To16(path, to, WIN32_FILE_PATH) || !Win32DrivePath(to)) {
+            return false;
+        }
+        for (WCHAR *c = to + 3; *c; c++) {
+            if (*c == '/' || *c == '\\') {
+                *c = 0;
+                CreateDirectoryW(to, NULL); /* The file fails if this does. */
+                *c = '\\';
+            }
+        }
+    }
+    if (swprintf(from, WIN32_FILE_PATH, L"%ls.new", to) < 0) {
+        return false;
+    }
+    h = CreateFileW(from, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        return false;
+    }
+    ok = bytes.len <= MAXDWORD && WriteFile(h, bytes.ptr, (DWORD)bytes.len, &n, NULL) && n == bytes.len && FlushFileBuffers(h);
+    CloseHandle(h);
+    ok = ok && MoveFileExW(from, to, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+    if (!ok) {
+        DeleteFileW(from);
+    }
+    return ok;
 }
 
 static bool
@@ -1094,6 +1158,7 @@ PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_
         return -1;
     }
     ww->owner = w;
+    ww->alpha = 255;
     ww->cursor = LoadCursorW(NULL, (LPCWSTR)IDC_IBEAM);
     w->native = ww;
     if (!Win32Utf8To16(title, name, 1024)) {
@@ -1170,7 +1235,9 @@ PlatformWindowClose(window *w)
         if (ww->late) {
             PlatformThreadJoin(ww->late);
         }
+        Win32SettingsClose(&ww->settings);
         Win32UiFree(&ww->ui);
+        free(ww->blended);
         if (ww->hdc) {
             ReleaseDC(ww->hwnd, ww->hdc);
         }
@@ -1231,6 +1298,31 @@ Win32Present(win32_window *ww, const uint32_t *pixels, int y, uint32_t width, ui
     SetDIBitsToDevice(ww->hdc, 0, y, width, height, 0, 0, 0, height, pixels, &bmi, DIB_RGB_COLORS);
 }
 
+/* Blended a few rows at a time, to stay in the cache. */
+#define WIN32_BLEND_ROWS 32
+
+/* DWM takes premultiplied pixels. Those of the background colour get its alpha,
+   all others stay solid. */
+static void
+Win32Blend(uint32_t *dst, const uint32_t *src, size_t n, uint32_t key, uint8_t alpha)
+{
+    uint32_t back = (uint32_t)alpha << 24 | ((key >> 16 & 0xFF) * alpha + 127) / 255 << 16 |
+                    ((key >> 8 & 0xFF) * alpha + 127) / 255 << 8 | ((key & 0xFF) * alpha + 127) / 255;
+    size_t i = 0;
+
+    for (; i + 8 <= n; i += 8) {
+        simd_u32x8 v, hit;
+
+        memcpy(&v, src + i, sizeof v);
+        hit = (simd_u32x8)((v & 0xFFFFFF) == key);
+        v = (hit & back) | (~hit & (v | 0xFF000000u));
+        memcpy(dst + i, &v, sizeof v);
+    }
+    for (; i < n; i++) {
+        dst[i] = (src[i] & 0xFFFFFF) == key ? back : src[i] | 0xFF000000u;
+    }
+}
+
 static void
 PlatformWindowPresentRect(window *w, uint32_t y, uint32_t h)
 {
@@ -1243,7 +1335,30 @@ PlatformWindowPresentRect(window *w, uint32_t y, uint32_t h)
     if (h > fb->height - y) {
         h = fb->height - y;
     }
-    Win32Present(ww, fb->pixels + (size_t)y * fb->stride, (int)y + TabsHeight(w), fb->width, h, fb->stride);
+    const uint32_t *pixels = fb->pixels + (size_t)y * fb->stride;
+    int top = (int)y + TabsHeight(w);
+    size_t n;
+
+    if (ww->alpha == 255) {
+        Win32Present(ww, pixels, top, fb->width, h, fb->stride);
+        return;
+    }
+    n = (size_t)fb->stride * WIN32_BLEND_ROWS;
+    if (n > ww->blended_cap) {
+        uint32_t *grown = realloc(ww->blended, n * sizeof *grown);
+
+        if (!grown) {
+            return;
+        }
+        ww->blended = grown;
+        ww->blended_cap = n;
+    }
+    for (uint32_t done = 0; done < h; done += WIN32_BLEND_ROWS) {
+        uint32_t rows = h - done < WIN32_BLEND_ROWS ? h - done : WIN32_BLEND_ROWS;
+
+        Win32Blend(ww->blended, pixels + (size_t)done * fb->stride, (size_t)rows * fb->stride, ww->key, ww->alpha);
+        Win32Present(ww, ww->blended, top + (int)done, fb->width, rows, fb->stride);
+    }
 }
 
 static void
@@ -1303,21 +1418,20 @@ PlatformWindowSetTextInputRect(window *w, int32_t x, int32_t y, int32_t width, i
 }
 
 static void
-PlatformWindowSetOpacity(window *w, uint8_t alpha)
+PlatformWindowSetOpacity(window *w, uint8_t alpha, uint32_t bg)
 {
     win32_window *ww = w->native;
-    LONG_PTR ex;
+    /* An empty blur region blurs nothing, but makes DWM honour the alpha. */
+    DWM_BLURBEHIND blur = { .dwFlags = DWM_BB_ENABLE | DWM_BB_BLURREGION, .fEnable = alpha != 255 };
 
     if (!ww) {
         return;
     }
-    ex = GetWindowLongPtrW(ww->hwnd, GWL_EXSTYLE);
-    if (alpha == 255) {
-        SetWindowLongPtrW(ww->hwnd, GWL_EXSTYLE, ex & ~(LONG_PTR)WS_EX_LAYERED);
-    } else {
-        SetWindowLongPtrW(ww->hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED);
-        SetLayeredWindowAttributes(ww->hwnd, 0, alpha, LWA_ALPHA);
-    }
+    ww->alpha = alpha;
+    ww->key = bg;
+    blur.hRgnBlur = CreateRectRgn(0, 0, -1, -1);
+    DwmEnableBlurBehindWindow(ww->hwnd, &blur);
+    DeleteObject(blur.hRgnBlur);
     RedrawWindow(ww->hwnd, NULL, NULL, RDW_INVALIDATE | RDW_FRAME);
 }
 
@@ -1524,6 +1638,9 @@ PlatformWindowPollEvent(window *w, event *ev)
             memset(ev, 0, sizeof *ev);
             ev->kind = EVENT_QUIT;
             return true;
+        }
+        if (ww->settings.hwnd && IsDialogMessageW(ww->settings.hwnd, &msg)) {
+            continue;
         }
         TranslateMessage(&msg);
         DispatchMessageW(&msg);

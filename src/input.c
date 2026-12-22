@@ -281,6 +281,12 @@ InputShortcut(key_code key, key_mod mods, uint32_t letter, event *ev)
         ev->kind = EVENT_COPY_REQUEST;
         return true;
     }
+#if PLATFORM_HAS_SETTINGS
+    if (mods.ctrl && !mods.shift && !mods.alt && !mods.super && letter == ',') {
+        ev->kind = EVENT_SETTINGS_OPEN;
+        return true;
+    }
+#endif
     return false;
 }
 

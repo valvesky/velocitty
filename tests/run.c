@@ -6181,6 +6181,128 @@ TestConfig(void)
     }
 }
 
+/* Whether src, changed to say what over does on top of it, turns into want. */
+static bool
+TestConfigEditIs(const char *src, const char *over, const char *want)
+{
+    str_buf text = { 0 };
+    config c, now;
+    bool ok = StrBufAppend(&text, StrCstr(src)) && TestConfigParse(src, &c) && TestConfigOver(over, &c, &c) && ConfigEdit(&text, &c) &&
+              !ConfigParse(StrBufView(&text), NULL, &now, NULL);
+
+    for (int i = 0; i < CONFIG_SLOTS; i++) {
+        ok = ok && ConfigSlotSame(ConfigSlotNth(i), &c, &now);
+    }
+    if (!ok || !StrEq(StrBufView(&text), StrCstr(want))) {
+        fprintf(stderr, "edited to:\n%.*s\n", (int)text.len, text.ptr);
+        ok = false;
+    }
+    StrBufFree(&text);
+    return ok;
+}
+
+static void
+TestConfigEdit(void)
+{
+    static const char *files[] = {
+        "",
+        "# only a comment",
+        "[general]\npad = 3",
+        "fg = '#abc'\r\n[normal]\r\nwhite = '#111111'\r\n",
+        "white = '#010101'\nforeground = '#020202'\nbright_foreground = '#030303'\n",
+        "[normal]\nwhite = '#111111'\n[colors.primary]\nforeground = '#222222'\nbackground = '#33333380'\n",
+        "[font]\nnormal = { family = 'A', size = 3 }\n[[font]]\nsize = 4\n",
+        "\xef\xbb\xbf[fonts]\nfallbacks = [ 'A', # one\n 'B' ]\nfamily = \"C\\\"D\"\n",
+    };
+    static const char *all = "foreground = '#a1a2a3'\nbackground = '#b1b2b3c0'\ncursor = '#c1c2c3'\n[normal]\nblack = '#d00000'\n"
+                             "red = '#d10000'\nwhite = '#d70000'\n[bright]\nblack = '#e00000'\nwhite = '#e70000'\n[general]\npad = 77\n"
+                             "[font]\nfamily = 'Q\"\\'\nsize = 8.1\nfallbacks = ['X', 'Y Z']\n";
+    config base, want, now;
+
+    CHECK(TestConfigEditIs("a = 1\n", "", "a = 1\n"));
+    CHECK(TestConfigEditIs("", "[general]\npad = 3\n", "[general]\npad = 3\n"));
+    CHECK(TestConfigEditIs("", "[font]\nsize = 8.1\n", "[font]\nsize = 8.1\n"));
+    /* What a key brings along keeps what it had. */
+    CHECK(TestConfigEditIs("", "cursor = '#010203'\n", "cursor = \"#010203\"\n"));
+    CHECK(TestConfigEditIs("", "background = '#010203'\n[normal]\nblack = '#000000'\n",
+                           "background = \"#010203\"\nblack = \"#000000\"\n"));
+    /* In place, with the comments and the rest of the line. */
+    CHECK(TestConfigEditIs("# top\n[general]\n  pad = 14   # px\nother = [1,\n2]\n", "[general]\npad = 9\n",
+                           "# top\n[general]\n  pad = 9   # px\nother = [1,\n2]\n"));
+    CHECK(TestConfigEditIs("[font]\r\nfamily = 'A'\r\n\r\n[other]\r\nx = 1\r\n", "[font]\nsize = 9\n",
+                           "[font]\r\nfamily = 'A'\r\nsize = 9\r\n\r\n[other]\r\nx = 1\r\n"));
+    CHECK(TestConfigEditIs("[colors.bright]\n# none yet", "[bright]\nred = '#010203'\n",
+                           "[colors.bright]\nred = \"#010203\"\n# none yet"));
+    CHECK(TestConfigEditIs("[x]\ny = 1", "[general]\npad = 9\n", "[x]\ny = 1\n\n[general]\npad = 9\n"));
+    CHECK(TestConfigEditIs("[x]\ny = 1\n", "cursor = '#010203'\n", "cursor = \"#010203\"\n\n[x]\ny = 1\n"));
+    /* The last one counts, and one that is brought along has to come after. */
+    CHECK(TestConfigEditIs("[general]\npad = 1\npadding = 2\n", "[general]\npad = 9\n", "[general]\npad = 1\npadding = 9\n"));
+    CHECK(TestConfigEditIs("bright_foreground = '#aaaaaa'\n", "[bright]\nwhite = '#010203'\n",
+                           "bright_foreground = '#aaaaaa'\nbright_white = \"#010203\"\n"));
+    CHECK(TestConfigEditIs("[font]\nnormal = { family = 'A' }\n", "[font]\nfamily = 'B'\n",
+                           "[font]\nnormal = { family = 'A' }\nfamily = \"B\"\n"));
+    CHECK(TestConfigEditIs("[font]\nfallbacks = ['A']\n", "[font]\nfallbacks = []\n", "[font]\nfallbacks = []\n"));
+
+    for (size_t i = 0; i < sizeof files / sizeof *files; i++) {
+        str_buf text = { 0 };
+        size_t once;
+
+        CHECK(StrBufAppend(&text, StrCstr(files[i])) && TestConfigParse(files[i], &want) && TestConfigOver(all, &want, &want));
+        CHECK(ConfigEdit(&text, &want) && !ConfigParse(StrBufView(&text), NULL, &now, NULL));
+        for (int k = 0; k < CONFIG_SLOTS; k++) {
+            CHECK(ConfigSlotSame(ConfigSlotNth(k), &want, &now));
+        }
+        once = text.len;
+        CHECK(ConfigEdit(&text, &want) && text.len == once);
+        StrBufFree(&text);
+    }
+    {
+        str_buf text = { 0 };
+
+        CHECK(StrBufAppend(&text, STR("[general]\npad = 1\n")) && TestConfigParse(all, &want));
+        test_fail_allocs = true;
+        CHECK(!ConfigEdit(&text, &want));
+        test_fail_allocs = false;
+        CHECK(StrEq(StrBufView(&text), STR("[general]\npad = 1\n")));
+        CHECK(StrBufAppend(&text, STR("bad line\n")) && !ConfigEdit(&text, &want));
+        StrBufFree(&text);
+    }
+
+    {
+        settings *s = TestMalloc(sizeof *s);
+
+        CHECK(TestConfigParse(all, &base));
+        ConfigToSettings(&base, s);
+        CHECK(s->len == CONFIG_SETTINGS && s->len <= SETTINGS_MAX && !strcmp(s->list[CONFIG_SETTING_FALLBACKS].text, "X, Y Z"));
+        CHECK(s->list[CONFIG_SETTING_OPACITY].number == 75 && s->list[CONFIG_SETTING_BG].colors[0] == 0xB1B2B3);
+        ConfigFromSettings(&base, s, &now);
+        CHECK(!memcmp(&base.scheme, &now.scheme, sizeof now.scheme) && now.pad_px == 77 && now.font_size == base.font_size);
+        strcpy(s->list[CONFIG_SETTING_FONT].text, " New ");
+        strcpy(s->list[CONFIG_SETTING_FALLBACKS].text, " One,, Two ,");
+        s->list[CONFIG_SETTING_OPACITY].number = 50;
+        s->list[CONFIG_SETTING_BRIGHT].colors[7] = 0x010203;
+        ConfigFromSettings(&base, s, &now);
+        CHECK(TestConfigFamilyIs(&now, "New") && now.font_fallbacks_len == 2 && now.scheme.bg.a == 128);
+        CHECK(StrEq(ConfigFontFamilyName(&now.font_fallbacks[1]), STR("Two")) && TestColorIs(now.scheme.palette[15], 1, 2, 3));
+        CHECK(TestColorIs(now.scheme.bg, 0xb1, 0xb2, 0xb3) && now.scheme.palette[14].r == base.scheme.palette[14].r);
+
+        /* A number out of reach stays, for as long as it is left alone. */
+        CHECK(TestConfigParse("[general]\npad = 4294967295\n", &base));
+        ConfigToSettings(&base, s);
+        ConfigFromSettings(&base, s, &now);
+        CHECK(now.pad_px == UINT32_MAX && s->list[CONFIG_SETTING_PAD].max > 200 && !strcmp(s->list[CONFIG_SETTING_FONT].text, "monospace"));
+
+        base.font_fallbacks_len = CONFIG_MAX_FONT_FALLBACKS;
+        for (int i = 0; i < CONFIG_MAX_FONT_FALLBACKS; i++) {
+            memset(base.font_fallbacks[i].name, 'a', CONFIG_MAX_FONT_FAMILY);
+            base.font_fallbacks[i].len = CONFIG_MAX_FONT_FAMILY;
+        }
+        ConfigToSettings(&base, s);
+        CHECK(strlen(s->list[CONFIG_SETTING_FALLBACKS].text) == CONFIG_MAX_FONT_FALLBACKS * (CONFIG_MAX_FONT_FAMILY + 2) - 2);
+        TestFree(s);
+    }
+}
+
 static void
 TestStrParseFloat(void)
 {
@@ -7195,6 +7317,10 @@ TestInputEvents(void)
     CHECK(InputShortcut(KEY_INSERT, (key_mod){ .shift = 1 }, 0, &ev) && ev.kind == EVENT_PASTE_REQUEST);
     CHECK(InputShortcut(KEY_UNKNOWN, ctrl_shift, 'c', &ev) && ev.kind == EVENT_COPY_REQUEST);
     CHECK(!InputShortcut(KEY_UNKNOWN, ctrl, 'v', &ev) && !InputShortcut(KEY_UNKNOWN, alt, 'v', &ev));
+#if PLATFORM_HAS_SETTINGS
+    CHECK(InputShortcut(KEY_UNKNOWN, ctrl, ',', &ev) && ev.kind == EVENT_SETTINGS_OPEN);
+    CHECK(!InputShortcut(KEY_UNKNOWN, ctrl_shift, ',', &ev) && !InputShortcut(KEY_UNKNOWN, alt, ',', &ev));
+#endif
 
 #if PLATFORM_HAS_TABS
     CHECK(InputTabShortcut(KEY_UNKNOWN, ctrl_shift, 't', &ev) && ev.kind == EVENT_TAB_NEW);
@@ -7542,6 +7668,127 @@ TestImagePaste(void)
 }
 #endif
 
+#if defined(_WIN32)
+static bool
+TestFileIs(const char *path, const char *want)
+{
+    size_t len = SIZE_MAX;
+    uint8_t *bytes = PlatformFileRead(path, 1 << 20, &len);
+    bool ok = bytes ? StrEq((str){ (const char *)bytes, len }, StrCstr(want)) : !len && !*want;
+
+    TestFree(bytes);
+    return ok;
+}
+
+/* In a folder of its own, not the one the settings of whoever runs this are in. */
+static void
+TestConfigSave(void)
+{
+    WCHAR temp[MAX_PATH + 1], root[MAX_PATH + 64], wide[MAX_PATH + 128];
+    char dir[1024], path[1200], old_xdg[SPAWN_PATH_MAX];
+    config old, next;
+    str out;
+    bool had = PlatformEnvGet("XDG_CONFIG_HOME", old_xdg, sizeof old_xdg, &out);
+
+    CHECK(GetTempPathW(MAX_PATH + 1, temp));
+    swprintf(root, MAX_PATH + 64, L"%lsvelocitty-test-%lu", temp, GetCurrentProcessId());
+    CHECK(Win32Utf16To8(root, -1, dir, sizeof dir));
+    CHECK(!PlatformEnvSet("XDG_CONFIG_HOME", dir));
+    stbsp_snprintf(path, sizeof path, "%s/" CONFIG_REL, dir);
+
+    ConfigDefault(&old);
+    next = old;
+    CHECK(ConfigSave(&old, &next) && !PlatformFileExists(path));
+    next.pad_px = 5;
+    CHECK(ConfigSave(&old, &next) && TestFileIs(path, "[general]\npad = 5\n"));
+    CHECK(ConfigLoad().pad_px == 5);
+
+    /* Only what is new is written, over what others wrote since. */
+    CHECK(PlatformFileWrite(path, STR("[general]\npad = 7 # mine\n")));
+    old = next;
+    next.font_size = 11;
+    CHECK(ConfigSave(&old, &next) && TestFileIs(path, "[general]\npad = 7 # mine\n\n[font]\nsize = 11\n"));
+
+    CHECK(PlatformFileWrite(path, STR("")) && TestFileIs(path, ""));
+    old = next;
+    next.pad_px = 6;
+    CHECK(ConfigSave(&old, &next) && TestFileIs(path, "[general]\npad = 6\n"));
+
+    CHECK(PlatformFileWrite(path, STR("not a config\n")));
+    CHECK(!ConfigSave(&old, &next) && TestFileIs(path, "not a config\n"));
+    swprintf(wide, MAX_PATH + 128, L"%ls\\velocitty\\config.toml", root);
+    CHECK(PlatformFileWrite(path, STR("")) && SetFileAttributesW(wide, FILE_ATTRIBUTE_READONLY));
+    CHECK(!ConfigSave(&old, &next) && TestFileIs(path, ""));
+    PlatformDiagnosticsTake();
+    CHECK(!PlatformFileWrite("relative.toml", STR("x")));
+
+    SetFileAttributesW(wide, FILE_ATTRIBUTE_NORMAL);
+    CHECK(DeleteFileW(wide));
+    swprintf(wide, MAX_PATH + 128, L"%ls\\velocitty", root);
+    CHECK(RemoveDirectoryW(wide) && RemoveDirectoryW(root)); /* Nothing else was left in there. */
+    PlatformEnvSet("XDG_CONFIG_HOME", had ? old_xdg : NULL);
+}
+
+static void
+TestSettingsWindow(void)
+{
+    static tabs t = { .scale = 1 };
+    static settings s;
+    /* PlatformInit would ask for the lib folder, which is not beside the tests. */
+    WNDCLASSW wc = { .lpfnWndProc = Win32WndProc, .hInstance = GetModuleHandleW(NULL), .lpszClassName = WIN32_CLASS };
+    window w = { .tabs = &t };
+    win32_window *ww;
+    HWND hwnd;
+    config c;
+    event ev;
+
+    CHECK(RegisterClassW(&wc) && !PlatformWindowOpen(&w, "test", "test", 200, 200));
+    ww = w.native;
+    ConfigDefault(&c);
+    c.font_size = 12;
+    ConfigToSettings(&c, &s);
+    CHECK(PlatformWindowOpenSettings(&w, &s) && !PlatformWindowOpenSettings(&w, &s));
+    hwnd = ww->settings.hwnd;
+    CHECK(hwnd && !IsWindowEnabled(GetDlgItem(hwnd, SETTINGS_ID_APPLY)));
+    ww->len = 0;
+
+    /* The spin steps, and numbers stay within their limits. */
+    SetDlgItemTextA(hwnd, SETTINGS_ID(CONFIG_SETTING_SIZE, SETTINGS_PART_FIELD), "10,5");
+    CHECK(IsWindowEnabled(GetDlgItem(hwnd, SETTINGS_ID_APPLY)));
+    {
+        NMUPDOWN spin = { .hdr = { .code = UDN_DELTAPOS, .idFrom = SETTINGS_ID(CONFIG_SETTING_SIZE, SETTINGS_PART_SPIN) }, .iDelta = 1 };
+
+        SendMessageW(hwnd, WM_NOTIFY, spin.hdr.idFrom, (LPARAM)&spin);
+    }
+    SetDlgItemTextA(hwnd, SETTINGS_ID(CONFIG_SETTING_PAD, SETTINGS_PART_FIELD), "9999");
+    SetDlgItemTextA(hwnd, SETTINGS_ID(CONFIG_SETTING_OPACITY, SETTINGS_PART_FIELD), "what");
+    SetDlgItemTextW(hwnd, SETTINGS_ID(CONFIG_SETTING_FALLBACKS, SETTINGS_PART_FIELD), L"Ol\u00e1");
+    SendMessageW(hwnd, WM_COMMAND, SETTINGS_ID_APPLY, 0);
+    CHECK(PlatformWindowPollEvent(&w, &ev) && ev.kind == EVENT_SETTINGS_APPLY);
+    CHECK(ev.settings->list[CONFIG_SETTING_SIZE].number == 11.5f && ev.settings->list[CONFIG_SETTING_PAD].number == 200);
+    CHECK(ev.settings->list[CONFIG_SETTING_OPACITY].number == 100);
+    CHECK(!strcmp(ev.settings->list[CONFIG_SETTING_FALLBACKS].text, "Ol\xc3\xa1"));
+    CHECK(!strcmp(ev.settings->list[CONFIG_SETTING_FONT].text, "monospace"));
+    CHECK(ww->settings.hwnd == hwnd && !IsWindowEnabled(GetDlgItem(hwnd, SETTINGS_ID_APPLY)));
+
+    ww->len = 0;
+    SendMessageW(hwnd, WM_COMMAND, IDCANCEL, 0);
+    CHECK(!ww->settings.hwnd && !IsWindow(hwnd) && !ww->len);
+    CHECK(PlatformWindowOpenSettings(&w, &s));
+    hwnd = ww->settings.hwnd;
+    ww->len = 0;
+    SendMessageW(hwnd, WM_COMMAND, IDOK, 0);
+    CHECK(!ww->settings.hwnd && ww->len == 1 && ww->queue[ww->head].kind == EVENT_SETTINGS_APPLY);
+    CHECK(PlatformWindowOpenSettings(&w, &s));
+    hwnd = ww->settings.hwnd;
+    PlatformWindowClose(&w);
+    CHECK(!IsWindow(hwnd));
+    PlatformQuit();
+    TestFree(t.pixels);
+    TestFree(t.mask);
+}
+#endif
+
 #if defined(__linux__)
 static bool
 TestDesktopOpens(const char *uri, const char *host, const char *want)
@@ -7720,11 +7967,14 @@ main(void)
     TestFontCollectionMember();
     TestImagePaste();
     TestShells();
+    TestConfigSave();
+    TestSettingsWindow();
 #endif
     TestFontSource();
     TestDiagnostics();
     TestStrParseFloat();
     TestConfig();
+    TestConfigEdit();
     TestDrawBox();
     TestDrawSelect();
     TestDrawLinks();

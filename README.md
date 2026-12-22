@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/chevron.svg" width="128" alt="Velocitty logo">
+<img src="assets/sprite.png" width="120" alt="Velocitty logo">
 
 # Velocitty
 
@@ -17,6 +17,7 @@ Simple fast terminal emulator for Windows and Linux.
 - Low memory consuption.
 - Graphics (kitty protocol)
 - Tabs (Windows)
+- Settings window (Windows)
 
 ## Anti-Features
 - No multiplexing.
@@ -61,6 +62,7 @@ gcc -O2 -o build build.c
 | `Ctrl+Shift+Tab` | Previous tab |   | X |
 | `Ctrl+Alt+1` to `Ctrl+Alt+8` | Go to that tab |   | X |
 | `Ctrl+Alt+9` | Go to the last tab |   | X |
+| `Ctrl+,` | Settings |   | X |
 
 ## Benchmarks
 

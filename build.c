@@ -1,4 +1,4 @@
-#include "vendor/poof/poof.c"
+#include "lib/poof/poof.c"
 
 #include <stdbool.h>
 #include <stdio.h>
@@ -79,11 +79,11 @@ Vendor(void)
 
     snprintf(obj, sizeof obj, "obj/vendor-%s.o", march + strlen("-march="));
     MakeDir("obj");
-    if (PoofStale(obj, "vendor/vendor.c", "vendor/wuffs/wuffs.h", "vendor/wuffs/wuffs-v0.4.c",
-                  "vendor/stb/stb_sprintf.h") &&
+    if (PoofStale(obj, "lib/vendor.c", "lib/wuffs/wuffs.h", "lib/wuffs/wuffs-v0.4.c",
+                  "lib/stb/stb_sprintf.h") &&
         PoofCompile((poof_compile_flags){
             .output = obj,
-            .inputs = { "vendor/vendor.c" },
+            .inputs = { "lib/vendor.c" },
             .flags = {
                 "-c", "-std=gnu99", march, "-w",
 #if defined(_WIN32)
@@ -106,9 +106,9 @@ Vendor(void)
 static const char *
 Late(const char *dll, const char *functions)
 {
-    static char libs[2][64];
+    static char libs[4][64];
     static int len;
-    char *lib = libs[len++ % 2], def[64];
+    char *lib = libs[len++ % 4], def[64];
     FILE *f;
 
     snprintf(lib, sizeof libs[0], "obj/late-%s.a", dll);
@@ -289,12 +289,12 @@ Package(const char *version)
         { "LICENSE", "LICENSE" },
         { "example.config.toml", "assets/example.config.toml" },
         { "share/applications/velocitty.desktop", "assets/velocitty.desktop" },
-        { "share/icons/hicolor/scalable/apps/velocitty.svg", "assets/chevron.svg" },
+        { "share/icons/hicolor/128x128/apps/velocitty.png", "assets/sprite.png" },
         { "share/man/man1/velocitty.1", "assets/velocitty.1" },
     };
     static const char *const dirs[] = {
         "", "/bin", "/share", "/share/applications", "/share/icons", "/share/icons/hicolor",
-        "/share/icons/hicolor/scalable", "/share/icons/hicolor/scalable/apps", "/share/man", "/share/man/man1",
+        "/share/icons/hicolor/128x128", "/share/icons/hicolor/128x128/apps", "/share/man", "/share/man/man1",
     };
     char name[128], stage[256], file[384], tar[320];
 
@@ -337,8 +337,10 @@ Build(const char *output, const char *input, const char *resource, bool gui)
         .inputs = {
             input, Vendor(),
 #if defined(_WIN32)
-            Late("dwmapi", "DwmSetWindowAttribute\n"),
+            Late("comdlg32", "ChooseColorW\n"),
+            Late("dwmapi", "DwmSetWindowAttribute\nDwmEnableBlurBehindWindow\n"),
             Late("shell32", "DragQueryFileW\nSHAppBarMessage\nSHDefExtractIconW\nShellExecuteW\n"),
+            Late("uxtheme", "SetWindowTheme\n"),
 #endif
             resource,
         },
@@ -346,8 +348,8 @@ Build(const char *output, const char *input, const char *resource, bool gui)
         .defines = { release ? "NDEBUG" : "DEBUG" },
         .flags = {
             "-std=gnu99", march, "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-ffp-contract=off",
-            "-isystem", "vendor/wuffs",
-            "-isystem", "vendor/stb",
+            "-isystem", "lib/wuffs",
+            "-isystem", "lib/stb",
 #if defined(_WIN32)
             "-Wa,-muse-unaligned-vector-move",
 #endif

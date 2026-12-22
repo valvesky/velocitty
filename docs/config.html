@@ -1,0 +1,52 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Velocitty - Configuration</title>
+    <link rel="stylesheet" href="style.css">
+    <link rel="icon" href="sprite.png">
+</head>
+<body>
+    <nav>
+        <b>Velocitty</b>
+        <ul>
+            <li><a href="index.html">Home</a></li>
+        </ul>
+        <b>Docs</b>
+        <ul>
+            <li><a href="keybinds.html">Keybinds</a></li>
+            <li><a href="config.html" aria-current="page">Configuration</a></li>
+        </ul>
+        <b>Design notes</b>
+        <ul>
+            <li><a href="design-1.3.1.html">Velocitty 1.3.1</a></li>
+            <li><a href="design-1.3.html">Velocitty 1.3</a></li>
+        </ul>
+        <b>Links</b>
+        <ul>
+            <li><a href="https://github.com/valvesky/velocitty">GitHub</a></li>
+            <li><a href="https://github.com/valvesky/velocitty/releases">Releases</a></li>
+        </ul>
+    </nav>
+    <main>
+        <h1>Configuration</h1>
+        <p>Settings are read from <code>~/.config/velocitty/config.toml</code> on Linux and
+        <code>%APPDATA%\velocitty\config.toml</code> on Windows.</p>
+        <pre>foreground = "#ebdbb2"
+background = "#282828"
+
+[general]
+pad = 14
+
+[font]
+family = "monospace"
+size = 16</pre>
+        <p>Start from the <a href="https://github.com/valvesky/velocitty/blob/main/assets/example.config.toml">example config</a>
+        for all the colors.</p>
+
+        <footer><a href="https://github.com/valvesky/velocitty">GitHub</a> - <a href="https://github.com/valvesky/velocitty/blob/main/LICENSE">MIT license</a> -
+        Icons by <a href="https://fontawesome.com/license/free">Font Awesome</a></footer>
+    </main>
+</body>
+</html>

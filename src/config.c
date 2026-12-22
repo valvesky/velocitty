@@ -499,6 +499,27 @@ ConfigColorSlot(str table, str key)
     return none;
 }
 
+/* What a key in the table sets. */
+static config_slot
+ConfigSlotOf(str table, str key)
+{
+    bool general = ConfigIsGeneral(table), font_table = ConfigIsFontTable(table), root = !table.len;
+
+    if (general && ConfigIsPadKey(key)) {
+        return (config_slot){ CONFIG_SLOT_PAD, 0 };
+    }
+    if ((general || font_table || root) && ConfigIsFontSizeKey(key)) {
+        return (config_slot){ CONFIG_SLOT_FONT_SIZE, 0 };
+    }
+    if ((general || font_table || root) && ConfigIsFontFamilyKey(key)) {
+        return (config_slot){ CONFIG_SLOT_FONT_FAMILY, 0 };
+    }
+    if (font_table && StrEq(key, STR("fallbacks"))) {
+        return (config_slot){ CONFIG_SLOT_FONT_FALLBACKS, 0 };
+    }
+    return ConfigColorSlot(table, key);
+}
+
 static void
 ConfigSlotSet(config_slot slot, color_scheme *s, color c)
 {
@@ -517,7 +538,7 @@ ConfigSlotSet(config_slot slot, color_scheme *s, color c)
         s->palette[15] = c;
         s->cursor = c;
         break;
-    case CONFIG_SLOT_NONE: break;
+    default: break;
     }
 }
 
@@ -623,6 +644,13 @@ ConfigParseFallbacks(config_parser *p, config *c)
     }
 }
 
+/* Alacritty's way to name the font: normal = { family = "Name" } */
+static bool
+ConfigIsFontInline(const config_parser *p, str key)
+{
+    return ConfigIsFontTable(p->table) && StrEq(key, STR("normal")) && ConfigAt(p, '{');
+}
+
 static bool
 ConfigParseFontInline(config_parser *p, config *c)
 {
@@ -668,7 +696,6 @@ ConfigParseFontInline(config_parser *p, config *c)
 static bool
 ConfigParseKeyValue(config_parser *p, config *c)
 {
-    bool general, font_table, settings;
     config_slot slot;
     str key, value;
     color col;
@@ -682,30 +709,27 @@ ConfigParseKeyValue(config_parser *p, config *c)
     }
     p->i++;
     ConfigSkipSpaces(p);
-    general = ConfigIsGeneral(p->table);
-    font_table = ConfigIsFontTable(p->table);
-    settings = general || font_table || !p->table.len;
-    slot = ConfigColorSlot(p->table, key);
-    if (general && ConfigIsPadKey(key)) {
+    slot = ConfigSlotOf(p->table, key);
+    if (slot.kind == CONFIG_SLOT_PAD) {
         if (!ConfigParseInteger(p, &c->pad_px)) {
             return false;
         }
-    } else if (settings && ConfigIsFontSizeKey(key)) {
+    } else if (slot.kind == CONFIG_SLOT_FONT_SIZE) {
         float size;
 
         if (!ConfigParseNumber(p, &size) || size <= 0) {
             return false;
         }
         c->font_size = size;
-    } else if (settings && ConfigIsFontFamilyKey(key)) {
+    } else if (slot.kind == CONFIG_SLOT_FONT_FAMILY) {
         if (!ConfigParseString(p, &value) || !ConfigFamilyInit(value, &c->font_family)) {
             return false;
         }
-    } else if (font_table && StrEq(key, STR("fallbacks"))) {
+    } else if (slot.kind == CONFIG_SLOT_FONT_FALLBACKS) {
         if (!ConfigParseFallbacks(p, c)) {
             return false;
         }
-    } else if (font_table && StrEq(key, STR("normal")) && ConfigAt(p, '{')) {
+    } else if (ConfigIsFontInline(p, key)) {
         if (!ConfigParseFontInline(p, c)) {
             return false;
         }
@@ -991,4 +1015,459 @@ ConfigWatchStamp(void)
         stamp = ConfigMix(stamp, PlatformFileStamp(buf));
     }
     return stamp;
+}
+
+/* The slots a config is made of, in an order in which those that others set
+   along with their own come last. */
+static config_slot
+ConfigSlotNth(int i)
+{
+    static const config_slot_kind kinds[] = {
+        CONFIG_SLOT_FG,          CONFIG_SLOT_BG,        CONFIG_SLOT_CURSOR,         CONFIG_SLOT_PAD,
+        CONFIG_SLOT_FONT_FAMILY, CONFIG_SLOT_FONT_SIZE, CONFIG_SLOT_FONT_FALLBACKS,
+    };
+    int n = sizeof kinds / sizeof *kinds;
+
+    return i < n ? (config_slot){ kinds[i], 0 } : (config_slot){ CONFIG_SLOT_PALETTE, (uint8_t)(i - n) };
+}
+
+static bool
+ConfigSlotEq(config_slot a, config_slot b)
+{
+    return a.kind == b.kind && a.palette == b.palette;
+}
+
+static bool
+ConfigColorEq(color a, color b)
+{
+    return a.r == b.r && a.g == b.g && a.b == b.b;
+}
+
+static bool
+ConfigSlotSame(config_slot slot, const config *a, const config *b)
+{
+    switch (slot.kind) {
+    case CONFIG_SLOT_FG: return ConfigColorEq(a->scheme.fg, b->scheme.fg);
+    case CONFIG_SLOT_BG: return ConfigColorEq(a->scheme.bg, b->scheme.bg) && a->scheme.bg.a == b->scheme.bg.a;
+    case CONFIG_SLOT_CURSOR: return ConfigColorEq(a->scheme.cursor, b->scheme.cursor);
+    case CONFIG_SLOT_PALETTE: return ConfigColorEq(a->scheme.palette[slot.palette], b->scheme.palette[slot.palette]);
+    case CONFIG_SLOT_PAD: return a->pad_px == b->pad_px;
+    case CONFIG_SLOT_FONT_FAMILY: return StrEq(ConfigFontFamilyName(&a->font_family), ConfigFontFamilyName(&b->font_family));
+    case CONFIG_SLOT_FONT_SIZE: return a->font_size == b->font_size;
+    case CONFIG_SLOT_FONT_FALLBACKS:
+        for (int i = 0; i < a->font_fallbacks_len && i < b->font_fallbacks_len; i++) {
+            if (!StrEq(ConfigFontFamilyName(&a->font_fallbacks[i]), ConfigFontFamilyName(&b->font_fallbacks[i]))) {
+                return false;
+            }
+        }
+        return a->font_fallbacks_len == b->font_fallbacks_len;
+    default: return true;
+    }
+}
+
+static void
+ConfigSlotCopy(config_slot slot, config *to, const config *from)
+{
+    switch (slot.kind) {
+    case CONFIG_SLOT_FG: to->scheme.fg = from->scheme.fg; break;
+    case CONFIG_SLOT_BG: to->scheme.bg = from->scheme.bg; break;
+    case CONFIG_SLOT_CURSOR: to->scheme.cursor = from->scheme.cursor; break;
+    case CONFIG_SLOT_PALETTE: to->scheme.palette[slot.palette] = from->scheme.palette[slot.palette]; break;
+    case CONFIG_SLOT_PAD: to->pad_px = from->pad_px; break;
+    case CONFIG_SLOT_FONT_FAMILY: to->font_family = from->font_family; break;
+    case CONFIG_SLOT_FONT_SIZE: to->font_size = from->font_size; break;
+    case CONFIG_SLOT_FONT_FALLBACKS:
+        memcpy(to->font_fallbacks, from->font_fallbacks, sizeof to->font_fallbacks);
+        to->font_fallbacks_len = from->font_fallbacks_len;
+        break;
+    default: break;
+    }
+}
+
+/* Whether a key that sets one slot sets the other along with it: see ConfigSlotSet. */
+static bool
+ConfigSlotCovers(config_slot set, config_slot other)
+{
+    switch (set.kind) {
+    case CONFIG_SLOT_FG: return other.kind == CONFIG_SLOT_PALETTE && other.palette == 7;
+    case CONFIG_SLOT_BG: return other.kind == CONFIG_SLOT_PALETTE && other.palette == 0;
+    case CONFIG_SLOT_BRIGHT_FG: return other.kind == CONFIG_SLOT_CURSOR || (other.kind == CONFIG_SLOT_PALETTE && other.palette == 15);
+    default: return false;
+    }
+}
+
+static const char *
+ConfigSlotTable(config_slot slot)
+{
+    switch (slot.kind) {
+    case CONFIG_SLOT_PALETTE: return slot.palette < 8 ? "normal" : "bright";
+    case CONFIG_SLOT_PAD: return "general";
+    case CONFIG_SLOT_FONT_FAMILY:
+    case CONFIG_SLOT_FONT_SIZE:
+    case CONFIG_SLOT_FONT_FALLBACKS: return "font";
+    default: return "";
+    }
+}
+
+/* Whether that is the slot's table, by any of its names. */
+static bool
+ConfigIsSlotTable(config_slot slot, str table)
+{
+    if (StrEq(table, StrCstr(ConfigSlotTable(slot)))) {
+        return true;
+    }
+    switch (slot.kind) {
+    case CONFIG_SLOT_PALETTE: return StrEq(table, slot.palette < 8 ? STR("colors.normal") : STR("colors.bright"));
+    case CONFIG_SLOT_FONT_FAMILY:
+    case CONFIG_SLOT_FONT_SIZE:
+    case CONFIG_SLOT_FONT_FALLBACKS: return StrEq(table, STR("fonts"));
+    default: return false;
+    }
+}
+
+static bool
+ConfigAppendQuoted(str_buf *out, str s)
+{
+    bool ok = StrBufAppendByte(out, '"');
+
+    for (size_t i = 0; i < s.len; i++) {
+        uint8_t c = (uint8_t)s.ptr[i];
+
+        if (c < 0x20 || c == 0x7F) {
+            ok = ok && StrBufAppendFmt(out, "\\u%04X", c);
+        } else {
+            ok = ok && (!(c == '"' || c == '\\') || StrBufAppendByte(out, '\\')) && StrBufAppendByte(out, (char)c);
+        }
+    }
+    return ok && StrBufAppendByte(out, '"');
+}
+
+static bool
+ConfigAppendColor(str_buf *out, color c, bool alpha)
+{
+    return StrBufAppendFmt(out, "\"#%02x%02x%02x", c.r, c.g, c.b) && (!alpha || c.a == 255 || StrBufAppendFmt(out, "%02x", c.a)) &&
+           StrBufAppendByte(out, '"');
+}
+
+/* In as few digits as read back the same. */
+static bool
+ConfigAppendNumber(str_buf *out, float number)
+{
+    char buf[64];
+    float read;
+    int digits = 6;
+
+    do {
+        stbsp_snprintf(buf, sizeof buf, "%.*g", digits, (double)number);
+    } while (++digits <= 9 && (!StrParseFloat(StrCstr(buf), &read) || read != number));
+    return StrBufAppend(out, StrCstr(buf));
+}
+
+/* A palette key in a table of colors of any kind says so if it is bright. */
+static bool
+ConfigAppendKey(str_buf *out, config_slot slot, bool meta)
+{
+    switch (slot.kind) {
+    case CONFIG_SLOT_FG: return StrBufAppend(out, STR("foreground"));
+    case CONFIG_SLOT_BG: return StrBufAppend(out, STR("background"));
+    case CONFIG_SLOT_CURSOR: return StrBufAppend(out, STR("cursor"));
+    case CONFIG_SLOT_PALETTE:
+        return (!meta || slot.palette < 8 || StrBufAppend(out, STR("bright_"))) &&
+               StrBufAppend(out, StrCstr(config_ansi_names[slot.palette % 8]));
+    case CONFIG_SLOT_PAD: return StrBufAppend(out, STR("pad"));
+    case CONFIG_SLOT_FONT_FAMILY: return StrBufAppend(out, STR("family"));
+    case CONFIG_SLOT_FONT_SIZE: return StrBufAppend(out, STR("size"));
+    case CONFIG_SLOT_FONT_FALLBACKS: return StrBufAppend(out, STR("fallbacks"));
+    default: return false;
+    }
+}
+
+static bool
+ConfigAppendValue(str_buf *out, config_slot slot, const config *c)
+{
+    switch (slot.kind) {
+    case CONFIG_SLOT_FG: return ConfigAppendColor(out, c->scheme.fg, true);
+    case CONFIG_SLOT_BG: return ConfigAppendColor(out, c->scheme.bg, true);
+    case CONFIG_SLOT_CURSOR: return ConfigAppendColor(out, c->scheme.cursor, true);
+    case CONFIG_SLOT_PALETTE: return ConfigAppendColor(out, c->scheme.palette[slot.palette], false);
+    case CONFIG_SLOT_PAD: return StrBufAppendFmt(out, "%u", c->pad_px);
+    case CONFIG_SLOT_FONT_FAMILY: return ConfigAppendQuoted(out, ConfigFontFamilyName(&c->font_family));
+    case CONFIG_SLOT_FONT_SIZE: return ConfigAppendNumber(out, c->font_size);
+    case CONFIG_SLOT_FONT_FALLBACKS:
+        if (!StrBufAppendByte(out, '[')) {
+            return false;
+        }
+        for (int i = 0; i < c->font_fallbacks_len; i++) {
+            if ((i && !StrBufAppend(out, STR(", "))) || !ConfigAppendQuoted(out, ConfigFontFamilyName(&c->font_fallbacks[i]))) {
+                return false;
+            }
+        }
+        return StrBufAppendByte(out, ']');
+    default: return false;
+    }
+}
+
+/* The last key to set a slot is the one that counts. src parses. */
+static config_place
+ConfigFind(str src, config_slot slot)
+{
+    config_parser p = { .src = src, .i = StrStartsWith(src, STR("\xef\xbb\xbf")) ? 3 : 0 };
+    config_place at = { .how = CONFIG_PUT_TABLE, .start = src.len, .end = src.len };
+
+    if (!ConfigSlotTable(slot)[0]) {
+        at = (config_place){ CONFIG_PUT_TOP, p.i, p.i };
+    }
+    for (;;) {
+        size_t start, end;
+        config_slot set;
+        bool covers;
+        str key;
+
+        ConfigSkipSpaceComments(&p);
+        if (p.i >= src.len) {
+            return at;
+        }
+        if (ConfigAt(&p, '[')) {
+            if (!ConfigParseTable(&p)) {
+                return at;
+            }
+            if (at.how <= CONFIG_PUT_LINE && ConfigIsSlotTable(slot, p.table)) {
+                at = (config_place){ CONFIG_PUT_LINE, p.i, p.i };
+            }
+            continue;
+        }
+        if (!ConfigParseKey(&p, &key)) {
+            return at;
+        }
+        ConfigSkipSpaces(&p);
+        p.i++;
+        ConfigSkipSpaces(&p);
+        start = p.i;
+        set = ConfigSlotOf(p.table, key);
+        /* The inline font only counts where the font has no keys of its own. */
+        covers = ConfigSlotCovers(set, slot) || (at.how != CONFIG_PUT_OVER && ConfigIsFontInline(&p, key) &&
+                                                 (slot.kind == CONFIG_SLOT_FONT_FAMILY || slot.kind == CONFIG_SLOT_FONT_SIZE));
+        if (!ConfigSkipValue(&p)) {
+            return at;
+        }
+        end = start + StrTrimRightSet(StrSlice(src, start, p.i), STR(" \t")).len;
+        ConfigExpectEol(&p);
+        if (ConfigSlotEq(set, slot)) {
+            at = (config_place){ CONFIG_PUT_OVER, start, end };
+        } else if (covers) {
+            at = (config_place){ CONFIG_PUT_AFTER, p.i, p.i };
+        } else if (at.how <= CONFIG_PUT_LINE && ConfigIsSlotTable(slot, p.table)) {
+            at = (config_place){ CONFIG_PUT_LINE, p.i, p.i };
+        }
+    }
+}
+
+/* Set one slot to what it is in c. The rest of the text stays as it is. */
+static bool
+ConfigPut(str_buf *text, config_slot slot, const config *c)
+{
+    str src = StrBufView(text), before, after;
+    str eol = StrFindStr(src, STR("\r\n")) != STR_NPOS ? STR("\r\n") : STR("\n");
+    config_place at = ConfigFind(src, slot);
+    str_buf out = { 0 };
+    bool ok;
+
+    before = StrTake(src, at.start);
+    after = StrDrop(src, at.end);
+    ok = StrBufAppend(&out, before);
+    if (at.how != CONFIG_PUT_OVER) {
+        if (at.how != CONFIG_PUT_TOP && before.len && !StrEndsWith(before, STR("\n")) && !StrEndsWith(before, STR("\r"))) {
+            ok = ok && StrBufAppend(&out, eol);
+        }
+        if (at.how == CONFIG_PUT_TABLE) {
+            ok = ok && (!before.len || StrBufAppend(&out, eol)) && StrBufAppendFmt(&out, "[%s]", ConfigSlotTable(slot)) &&
+                 StrBufAppend(&out, eol);
+        }
+        ok = ok && ConfigAppendKey(&out, slot, at.how == CONFIG_PUT_AFTER) && StrBufAppend(&out, STR(" = "));
+    }
+    ok = ok && ConfigAppendValue(&out, slot, c);
+    if (at.how != CONFIG_PUT_OVER) {
+        ok = ok && StrBufAppend(&out, eol) && (at.how != CONFIG_PUT_TOP || !after.len || StrBufAppend(&out, eol));
+    }
+    ok = ok && StrBufAppend(&out, after);
+    if (!ok) {
+        StrBufFree(&out);
+        return false;
+    }
+    StrBufFree(text);
+    *text = out;
+    return true;
+}
+
+/* Change the text of a config file so that it says want, and nothing in it
+   that says so already. */
+static bool
+ConfigEdit(str_buf *text, const config *want)
+{
+    for (int i = 0; i < CONFIG_SLOTS; i++) {
+        config_slot slot = ConfigSlotNth(i);
+        config now;
+
+        if (ConfigParse(StrBufView(text), NULL, &now, NULL)) {
+            return false;
+        }
+        if (!ConfigSlotSame(slot, &now, want) && !ConfigPut(text, slot, want)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+#if PLATFORM_HAS_SETTINGS
+/* Put what differs between the two in the user's file. The rest may be from
+   elsewhere, and does not belong in there. */
+static bool
+ConfigSave(const config *old, const config *next)
+{
+    config_paths paths;
+    config want;
+    const char *path;
+    str_buf text = { 0 };
+    size_t len = SIZE_MAX;
+    uint8_t *bytes;
+    bool changed = false, ok = true;
+
+    ConfigCandidates(&paths);
+    path = ConfigPick(&paths, PlatformFileExists);
+    if (!path) {
+        PlatformDiagnosticsReport("cannot save the settings: there is no folder for them");
+        return false;
+    }
+    bytes = PlatformFileRead(path, CONFIG_MAX_FILE, &len);
+    if (bytes) {
+        ok = StrBufAppend(&text, (str){ (const char *)bytes, len });
+        free(bytes);
+    } else if (len && PlatformFileExists(path)) {
+        ok = false;
+    }
+    if (!ok || ConfigParse(StrBufView(&text), NULL, &want, NULL)) {
+        PlatformDiagnosticsReport("cannot save the settings: %s cannot be read", path);
+        StrBufFree(&text);
+        return false;
+    }
+    for (int i = 0; i < CONFIG_SLOTS; i++) {
+        config_slot slot = ConfigSlotNth(i);
+
+        if (!ConfigSlotSame(slot, old, next)) {
+            ConfigSlotCopy(slot, &want, next);
+            changed = true;
+        }
+    }
+    ok = !changed || (ConfigEdit(&text, &want) && PlatformFileWrite(path, StrBufView(&text)));
+    if (!ok) {
+        PlatformDiagnosticsReport("cannot save the settings: %s cannot be written", path);
+    }
+    StrBufFree(&text);
+    return ok;
+}
+#endif
+
+static uint32_t
+ConfigColorRgb(color c)
+{
+    return (uint32_t)c.r << 16 | (uint32_t)c.g << 8 | c.b;
+}
+
+static void
+ConfigSetRgb(color *c, uint32_t was, uint32_t rgb)
+{
+    if (rgb != was) {
+        *c = (color){ (uint8_t)(rgb >> 16), (uint8_t)(rgb >> 8), (uint8_t)rgb, c->a };
+    }
+}
+
+static setting
+ConfigNumber(const char *label, float number, float min, float max, float step)
+{
+    return (setting){
+        .kind = SETTING_NUMBER, .label = label, .number = number, .step = step,
+        .min = number < min ? number : min, .max = number > max ? number : max,
+    };
+}
+
+static setting
+ConfigColors(const char *label, const color *colors, int n)
+{
+    setting s = { .kind = SETTING_COLORS, .label = label, .colors_len = n, .names = n > 1 ? config_ansi_names : NULL };
+
+    for (int i = 0; i < n; i++) {
+        s.colors[i] = ConfigColorRgb(colors[i]);
+    }
+    return s;
+}
+
+static void
+ConfigToSettings(const config *c, settings *s)
+{
+    setting *list = s->list;
+    str family = STR(FONTSOURCE_DEFAULT_FAMILY);
+    int n = 0;
+
+    memset(s, 0, sizeof *s);
+    s->len = CONFIG_SETTINGS;
+    ConfigFamily(c, &family);
+    list[CONFIG_SETTING_FONT] = (setting){ .kind = SETTING_FONT, .label = "Font" };
+    StrToCstr(family, list[CONFIG_SETTING_FONT].text, SETTING_TEXT_MAX);
+    list[CONFIG_SETTING_FALLBACKS] = (setting){ .kind = SETTING_TEXT, .label = "Fallback fonts" };
+    for (int i = 0; i < c->font_fallbacks_len; i++) {
+        str name = ConfigFontFamilyName(&c->font_fallbacks[i]);
+
+        n += stbsp_snprintf(list[CONFIG_SETTING_FALLBACKS].text + n, SETTING_TEXT_MAX - n, "%s%.*s", i ? ", " : "", (int)name.len,
+                            name.ptr);
+    }
+    list[CONFIG_SETTING_SIZE] = ConfigNumber("Font size", c->font_size, 4, 96, 1);
+    list[CONFIG_SETTING_PAD] = ConfigNumber("Padding", (float)c->pad_px, 0, 200, 1);
+    list[CONFIG_SETTING_OPACITY] = ConfigNumber("Opacity (%)", roundf((float)c->scheme.bg.a * 100 / 255), 10, 100, 5);
+    list[CONFIG_SETTING_FG] = ConfigColors("Text", &c->scheme.fg, 1);
+    list[CONFIG_SETTING_BG] = ConfigColors("Background", &c->scheme.bg, 1);
+    list[CONFIG_SETTING_CURSOR] = ConfigColors("Cursor", &c->scheme.cursor, 1);
+    list[CONFIG_SETTING_NORMAL] = ConfigColors("Normal colors", c->scheme.palette, 8);
+    list[CONFIG_SETTING_BRIGHT] = ConfigColors("Bright colors", c->scheme.palette + 8, 8);
+}
+
+/* base with what was changed in its settings. */
+static void
+ConfigFromSettings(const config *base, const settings *s, config *out)
+{
+    const setting *is = s->list, *was;
+    settings old;
+    str rest, name;
+
+    ConfigToSettings(base, &old);
+    was = old.list;
+    *out = *base;
+    if (strcmp(is[CONFIG_SETTING_FONT].text, was[CONFIG_SETTING_FONT].text)) {
+        ConfigFamilyInit(StrTrim(StrCstr(is[CONFIG_SETTING_FONT].text)), &out->font_family);
+    }
+    if (strcmp(is[CONFIG_SETTING_FALLBACKS].text, was[CONFIG_SETTING_FALLBACKS].text)) {
+        rest = StrCstr(is[CONFIG_SETTING_FALLBACKS].text);
+        out->font_fallbacks_len = 0;
+        while (out->font_fallbacks_len < CONFIG_MAX_FONT_FALLBACKS && StrSplit(&rest, ',', &name)) {
+            name = StrTrim(name);
+            if (name.len && ConfigFamilyInit(name, &out->font_fallbacks[out->font_fallbacks_len])) {
+                out->font_fallbacks_len++;
+            }
+        }
+    }
+    if (is[CONFIG_SETTING_SIZE].number != was[CONFIG_SETTING_SIZE].number) {
+        out->font_size = is[CONFIG_SETTING_SIZE].number;
+    }
+    if (is[CONFIG_SETTING_PAD].number != was[CONFIG_SETTING_PAD].number) {
+        out->pad_px = (uint32_t)roundf(is[CONFIG_SETTING_PAD].number);
+    }
+    if (is[CONFIG_SETTING_OPACITY].number != was[CONFIG_SETTING_OPACITY].number) {
+        out->scheme.bg.a = (uint8_t)roundf(is[CONFIG_SETTING_OPACITY].number * 255 / 100);
+    }
+    ConfigSetRgb(&out->scheme.fg, was[CONFIG_SETTING_FG].colors[0], is[CONFIG_SETTING_FG].colors[0]);
+    ConfigSetRgb(&out->scheme.bg, was[CONFIG_SETTING_BG].colors[0], is[CONFIG_SETTING_BG].colors[0]);
+    ConfigSetRgb(&out->scheme.cursor, was[CONFIG_SETTING_CURSOR].colors[0], is[CONFIG_SETTING_CURSOR].colors[0]);
+    for (int i = 0; i < 8; i++) {
+        ConfigSetRgb(&out->scheme.palette[i], was[CONFIG_SETTING_NORMAL].colors[i], is[CONFIG_SETTING_NORMAL].colors[i]);
+        ConfigSetRgb(&out->scheme.palette[8 + i], was[CONFIG_SETTING_BRIGHT].colors[i], is[CONFIG_SETTING_BRIGHT].colors[i]);
+    }
 }

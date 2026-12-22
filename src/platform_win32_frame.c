@@ -5,6 +5,40 @@
 #define FRAME_DWM_DARK    20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */
 #define FRAME_SYMBOL      10
 #define FRAME_SYMBOL_NEW  12
+#define FRAME_SETTINGS    (SHELLS_MAX + 1) /* In the menu of shells. */
+
+/* The manifest gives windows made while it is on today's controls. GCC links
+   its own as the program's, so ours has to be asked for. */
+typedef struct {
+    HANDLE    context;
+    ULONG_PTR cookie;
+} win32_styles;
+
+static win32_styles
+Win32StylesOn(void)
+{
+    WCHAR path[MAX_PATH];
+    ACTCTXW context = { .cbSize = sizeof context, .dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID, .lpSource = path,
+                        .lpResourceName = MAKEINTRESOURCEW(WIN32_MANIFEST_ID) };
+    win32_styles s = { INVALID_HANDLE_VALUE, 0 };
+
+    if (GetModuleFileNameW(NULL, path, MAX_PATH)) {
+        s.context = CreateActCtxW(&context);
+    }
+    if (s.context != INVALID_HANDLE_VALUE) {
+        ActivateActCtx(s.context, &s.cookie);
+    }
+    return s;
+}
+
+static void
+Win32StylesOff(win32_styles s)
+{
+    if (s.context != INVALID_HANDLE_VALUE) {
+        DeactivateActCtx(0, s.cookie);
+        ReleaseActCtx(s.context);
+    }
+}
 
 static HFONT
 Win32UiSymbolFont(const WCHAR *name, UINT dpi, int size)
@@ -288,7 +322,8 @@ PlatformWindowPresentTabs(window *w, const uint32_t *pixels, uint32_t width, uin
     }
 }
 
-/* Ask for a shell in a menu under anchor. -1 if none was picked. */
+/* Ask for a shell in a menu under anchor. -1 if none was picked. The
+   settings are in there too, and come as an event. */
 static int
 PlatformWindowPickShell(window *w, ui_rect anchor)
 {
@@ -315,6 +350,8 @@ PlatformWindowPickShell(window *w, ui_rect anchor)
         item.hbmpItem = icons[i];
         InsertMenuItemW(menu, (UINT)i, TRUE, &item);
     }
+    AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(menu, MF_STRING, FRAME_SETTINGS, L"Settings\tCtrl+,");
     MapWindowPoints(ww->hwnd, NULL, (POINT *)&r, 2);
     keep.rcExclude = r;
     picked = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN | TPM_TOPALIGN | TPM_VERTICAL, r.left,
@@ -328,19 +365,30 @@ PlatformWindowPickShell(window *w, ui_rect anchor)
         PeekMessageW(&msg, ww->hwnd, WM_LBUTTONDOWN, WM_LBUTTONDOWN, PM_REMOVE);
     }
     TabsHover(w);
+    if (picked == FRAME_SETTINGS) {
+        Win32Push(ww, (event){ .kind = EVENT_SETTINGS_OPEN });
+        return -1;
+    }
     return picked - 1;
 }
 
-static void
-Win32FrameTheme(win32_window *w)
+/* Give the window's title bar the theme of apps, and tell whether it is dark. */
+static bool
+Win32FrameDark(HWND hwnd)
 {
     DWORD light = 1, size = sizeof light;
     BOOL dark;
 
     RegGetValueW(HKEY_CURRENT_USER, FRAME_PERSONALIZE, L"AppsUseLightTheme", RRF_RT_REG_DWORD, NULL, &light, &size);
     dark = !light;
-    DwmSetWindowAttribute(w->hwnd, FRAME_DWM_DARK, &dark, sizeof dark);
-    TabsSetLight(w->owner, light != 0);
+    DwmSetWindowAttribute(hwnd, FRAME_DWM_DARK, &dark, sizeof dark);
+    return dark;
+}
+
+static void
+Win32FrameTheme(win32_window *w)
+{
+    TabsSetLight(w->owner, !Win32FrameDark(w->hwnd));
 }
 
 static int
@@ -428,29 +476,15 @@ Win32FrameButton(win32_window *w, UINT msg, WPARAM hit)
 static bool
 Win32FrameConfirm(win32_window *w)
 {
-    WCHAR path[MAX_PATH];
-    ACTCTXW context = { .cbSize = sizeof context, .dwFlags = ACTCTX_FLAG_RESOURCE_NAME_VALID, .lpSource = path,
-                        .lpResourceName = MAKEINTRESOURCEW(WIN32_MANIFEST_ID) };
-    HANDLE themed = INVALID_HANDLE_VALUE;
-    ULONG_PTR cookie = 0;
+    win32_styles styles;
     int answer;
 
     if (w->owner->tabs->count < 2) {
         return true;
     }
-    /* The manifest gives the box today's buttons. GCC links its own as the
-       program's, so ours has to be asked for. */
-    if (GetModuleFileNameW(NULL, path, MAX_PATH)) {
-        themed = CreateActCtxW(&context);
-    }
-    if (themed != INVALID_HANDLE_VALUE) {
-        ActivateActCtx(themed, &cookie);
-    }
+    styles = Win32StylesOn();
     answer = MessageBoxW(w->hwnd, L"Do you want to close all tabs?", L"Velocitty", MB_OKCANCEL | MB_ICONWARNING);
-    if (themed != INVALID_HANDLE_VALUE) {
-        DeactivateActCtx(0, cookie);
-        ReleaseActCtx(themed);
-    }
+    Win32StylesOff(styles);
     return answer == IDOK;
 }
 

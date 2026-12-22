@@ -96,8 +96,12 @@ typedef struct {
     uint64_t        starting; /* When it began, 0 once the shell's first text is up. */
     bool            need_draw;
     bool            need_layout;
+    bool            need_reload;
     bool            focused;
     presenter       presenter;
+#if PLATFORM_HAS_SETTINGS
+    config          offered; /* What the settings window started from. */
+#endif
 } main_app;
 
 static const char *const startup_names[] = {
@@ -758,6 +762,33 @@ MainTabEvent(main_app *a, const event *ev)
 }
 #endif
 
+#if PLATFORM_HAS_SETTINGS
+static void
+MainSettingsOpen(main_app *a)
+{
+    settings s;
+
+    ConfigToSettings(&a->config, &s);
+    if (PlatformWindowOpenSettings(&a->window, &s)) {
+        a->offered = a->config;
+    }
+}
+
+/* The file has the settings: save them there, and load it again. That also
+   shows what went wrong, if it did. */
+static void
+MainSettingsApply(main_app *a, const settings *s)
+{
+    config next;
+
+    ConfigFromSettings(&a->offered, s, &next);
+    if (ConfigSave(&a->offered, &next)) {
+        a->offered = next;
+    }
+    a->need_reload = true;
+}
+#endif
+
 /* Drop the tabs that are done. The window goes with the last one. */
 static void
 MainReapTabs(main_app *a)
@@ -850,6 +881,14 @@ MainDispatch(main_app *a, const event *ev)
     case EVENT_TAB_SELECT:
     case EVENT_TAB_CYCLE:
         MainTabEvent(a, ev);
+        break;
+#endif
+#if PLATFORM_HAS_SETTINGS
+    case EVENT_SETTINGS_OPEN:
+        MainSettingsOpen(a);
+        break;
+    case EVENT_SETTINGS_APPLY:
+        MainSettingsApply(a, ev->settings);
         break;
 #endif
     }
@@ -969,6 +1008,7 @@ MainRun(main_app *a)
     uint64_t last_watch = PlatformTime();
     uint32_t sync_hold = 0;
     uint8_t last_alpha = 255;
+    uint32_t last_bg = 0;
     int32_t last_ime[4] = { -1, -1, -1, -1 };
     bool reload = false, rebind = false;
 
@@ -997,7 +1037,8 @@ MainRun(main_app *a)
             MainReadDisplay(a, MAIN_READ_POLL);
             reload = reload || ConfigWatchStamp() != stamp;
         }
-        if (reload) {
+        if (reload || a->need_reload) {
+            a->need_reload = false;
             if (MainReload(a)) {
                 return -1;
             }
@@ -1034,9 +1075,15 @@ MainRun(main_app *a)
             MainStartupMark(STARTUP_OUTPUT);
         }
         MainDrainHost(a, from.tab);
-        if (a->tabs.shown->vt.scheme.bg.a != last_alpha) {
-            last_alpha = a->tabs.shown->vt.scheme.bg.a;
-            PlatformWindowSetOpacity(&a->window, last_alpha);
+        {
+            uint8_t alpha = a->tabs.shown->vt.scheme.bg.a;
+            uint32_t bg = DrawPadColor(&a->tabs.shown->vt) & 0xFFFFFF;
+
+            if (alpha != last_alpha || bg != last_bg) {
+                last_alpha = alpha;
+                last_bg = bg;
+                PlatformWindowSetOpacity(&a->window, alpha, bg);
+            }
         }
         TabFlushReply(from.tab);
         PlatformPtyFlush(&from.tab->pty);

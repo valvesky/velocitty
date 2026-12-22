@@ -105,6 +105,10 @@ Show the next or the previous tab.
 .TP
 .B Ctrl+Alt+1 " to " Ctrl+Alt+8 ", " Ctrl+Alt+9
 Show that tab, or the last.
+.TP
+.B Ctrl+,
+Open the settings, which are also in the menu of the + button. See
+.BR CONFIGURATION .
 .PP
 Other keys are sent as VT sequences (including application-cursor keys when
 the application has enabled them).
@@ -177,6 +181,11 @@ exists, otherwise 8 pt (12 pt on Windows). The default family is
 fontconfig
 .RB ( "omarchy font current" )
 on Linux, or Consolas on Windows.
+.PP
+On Windows, the settings window changes the file that is in use, or makes the
+first in this order if there is none. It writes only the settings that were
+changed, and keeps comments and all else in the file. A file that fails to
+parse is not written to.
 .SS Colors
 Root or
 .B [colors]

@@ -452,11 +452,11 @@ LinuxReadRegular(int fd, size_t max, size_t *len)
             return NULL;
         }
     }
+    *len = n;
     if (!n) {
         free(data);
         return NULL;
     }
-    *len = n;
     return data;
 }
 
@@ -1228,8 +1228,9 @@ PlatformWindowSetTextInputRect(window *w, int32_t x, int32_t y, int32_t width, i
 }
 
 static void
-PlatformWindowSetOpacity(window *w, uint8_t alpha)
+PlatformWindowSetOpacity(window *w, uint8_t alpha, uint32_t bg)
 {
+    (void)bg;
     if (!w->native) {
         return;
     }
