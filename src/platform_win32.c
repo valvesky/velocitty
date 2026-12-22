@@ -1133,7 +1133,8 @@ Win32PresentFirst(win32_window *ww)
 {
     RECT r;
 
-    if (ww->shown && !ww->presented && GetClientRect(ww->hwnd, &r) && (uint32_t)r.right == ww->owner->fb.width) {
+    if (ww->shown && !ww->presented && GetClientRect(ww->hwnd, &r) && (uint32_t)r.right == ww->owner->fb.width &&
+        (uint32_t)(r.bottom - TabsHeight(ww->owner)) == ww->owner->fb.height) {
         PlatformWindowPresent(ww->owner);
         ww->presented = true;
         ww->shown(ww->shown_ctx);

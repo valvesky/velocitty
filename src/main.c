@@ -1212,6 +1212,9 @@ static void
 MainClose(main_app *a)
 {
     DrawFrameFree(&a->frame);
+    for (int i = 0; i < a->tabs.count; i++) {
+        TabNamed(&a->window, a->tabs.list[i], true); /* Its thread uses the window. */
+    }
     PlatformWindowClose(&a->window);
     TabsFree(&a->tabs);
     if (a->has_fonts) {
