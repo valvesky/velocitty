@@ -2692,9 +2692,11 @@ TestKittyMemoryFailures(void)
         for (size_t reserve = STEP; drawn < 2 && reserve < 64 * STEP; reserve += STEP) {
             kitty_store s = TestStore();
             const kitty_image *img;
+            size_t open;
 
             s.async_decode = k % 2;
             TestArenaReserve(reserve);
+            open = TestArenasOpen(); /* Blocks that are not ours can have that size too. */
             GraphicsKittyStoreFeed(&s, (str){ seq, n }, (kitty_cursor){ 0 }, 8, 8, 0, NULL);
             CHECK(!s.chunks.base && !s.assembling);
             GraphicsKittyStoreDecodeVisible(&s, 0, 0, 8);
@@ -2709,7 +2711,7 @@ TestKittyMemoryFailures(void)
                 failed++;
             }
             GraphicsKittyStoreRelease(&s);
-            CHECK(!TestArenasOpen());
+            CHECK(TestArenasOpen() == open);
             TestArenaReserve((size_t)64 << 30);
         }
         CHECK(failed && drawn);
