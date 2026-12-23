@@ -29,6 +29,8 @@ static str StrCstr(const char *s);
 static str StrSlice(str s, size_t start, size_t end);
 static str StrDrop(str s, size_t n);
 static str StrTake(str s, size_t n);
+/* The same, but not half a character at the end. */
+static str StrTakeUtf8(str s, size_t n);
 static str StrDropLast(str s, size_t n);
 static bool StrEq(str a, str b);
 static bool StrEqNoCase(str a, str b);

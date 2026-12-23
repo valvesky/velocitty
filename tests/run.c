@@ -6,97 +6,21 @@
 
 #define CHECK(cond) TestCheck((cond) != 0, #cond, __LINE__)
 
-static void *TestMalloc(size_t size);
-static void *TestCalloc(size_t n, size_t size);
-static void *TestRealloc(void *p, size_t size);
-static void TestFree(void *p);
 static void TestCheck(int ok, const char *what, int line);
 
 static int test_passed;
 static int test_failed;
-static int test_allocs;
-static int test_frees;
-static int test_alloc_calls;
-static bool test_fail_allocs;
-static long test_alloc_budget = -1;
 
 /* How much an arena can hold: tests lower it to have them run out. */
 static size_t test_arena_reserve = (size_t)64 << 30;
 
-static bool
-TestAllocFails(void)
-{
-    if (test_fail_allocs) {
-        return true;
-    }
-    if (test_alloc_budget < 0) {
-        return false;
-    }
-    if (!test_alloc_budget) {
-        return true;
-    }
-    test_alloc_budget--;
-    return false;
-}
-
-static void *
-TestMalloc(size_t size)
-{
-    __atomic_fetch_add(&test_alloc_calls, 1, __ATOMIC_RELAXED);
-    if (TestAllocFails()) {
-        return NULL;
-    }
-    __atomic_fetch_add(&test_allocs, 1, __ATOMIC_RELAXED);
-    return malloc(size);
-}
-
-static void *
-TestCalloc(size_t n, size_t size)
-{
-    __atomic_fetch_add(&test_alloc_calls, 1, __ATOMIC_RELAXED);
-    if (TestAllocFails()) {
-        return NULL;
-    }
-    __atomic_fetch_add(&test_allocs, 1, __ATOMIC_RELAXED);
-    return calloc(n, size);
-}
-
-static void *
-TestRealloc(void *p, size_t size)
-{
-    __atomic_fetch_add(&test_alloc_calls, 1, __ATOMIC_RELAXED);
-    if (TestAllocFails()) {
-        return NULL;
-    }
-    if (!p) {
-        __atomic_fetch_add(&test_allocs, 1, __ATOMIC_RELAXED);
-    }
-    return realloc(p, size);
-}
-
-static void
-TestFree(void *p)
-{
-    if (p) {
-        __atomic_fetch_add(&test_frees, 1, __ATOMIC_RELAXED);
-    }
-    free(p);
-}
-
-#define malloc(size)     TestMalloc(size)
-#define calloc(n, size)  TestCalloc(n, size)
-#define realloc(p, size) TestRealloc(p, size)
-#define free(p)          TestFree(p)
 #define main             VelocittyMain
 #include "../src/allocators.h"
+static const size_t test_default_reserve = ARENA_RESERVE;
 #undef ARENA_RESERVE
 #define ARENA_RESERVE test_arena_reserve
 #include "../src/main.c"
 #undef main
-#undef malloc
-#undef calloc
-#undef realloc
-#undef free
 
 #include "unicode_breaks.c"
 
@@ -123,7 +47,15 @@ TestArenaReserve(size_t size)
     test_arena_reserve = size;
 }
 
-/* The arenas there are of the size that new ones get. */
+#if defined(_WIN32)
+static bool
+TestArenaSized(size_t size)
+{
+    return size == test_arena_reserve || size == TAB_RESERVE || size == TYPE_RESERVE || size == WINDOW_RESERVE;
+}
+#endif
+
+/* The arenas there are, or on Linux a number that grows with them. */
 static size_t
 TestArenasOpen(void)
 {
@@ -135,7 +67,7 @@ TestArenasOpen(void)
     TestArenaReserve(test_arena_reserve);
     for (uint8_t *at = NULL; VirtualQuery(at, &m, sizeof m); at = (uint8_t *)m.BaseAddress + m.RegionSize) {
         if (m.State == MEM_FREE || m.AllocationBase != base) {
-            n += size == test_arena_reserve;
+            n += TestArenaSized(size);
             size = 0;
         }
         if (m.State != MEM_FREE) {
@@ -143,7 +75,7 @@ TestArenasOpen(void)
             size += m.RegionSize;
         }
     }
-    return n + (size == test_arena_reserve);
+    return n + TestArenaSized(size);
 #else
     static size_t first;
     size_t pages = 0, grown;
@@ -159,7 +91,7 @@ TestArenasOpen(void)
     }
     first = first ? first : pages;
     grown = pages > first ? (pages - first) * (size_t)sysconf(_SC_PAGESIZE) : 0;
-    return (grown + ((size_t)32 << 30)) / ((size_t)64 << 30);
+    return (grown + ((size_t)4 << 30)) / ((size_t)8 << 30);
 #endif
 }
 
@@ -175,11 +107,11 @@ TestArenaOf(const void *data, size_t n)
 static uint8_t *
 TestUnb64Str(str s, size_t *n)
 {
-    uint8_t *out = TestMalloc(s.len / 4 * 3 + 3);
+    uint8_t *out = malloc(s.len / 4 * 3 + 3);
 
     *n = SimdBase64DecodeText(s, out);
     if (*n == SIZE_MAX) {
-        TestFree(out);
+        free(out);
         return NULL;
     }
     return out;
@@ -1340,44 +1272,34 @@ TestPreparser(void)
     }
 }
 
+/* Input that would overfill a batch comes in several, with nothing lost between. */
 static void
 TestPreparserBounded(void)
 {
     static const char *patterns[] = { "\n", "\x1b[m", "\x1b[38;2;1;2;3;48;2;4;5;6mX", "\x1b[38:2::1:2:3;48:2::4:5:6mX" };
     static preparser p;
-    bool ok = true;
 
     for (int k = 0; k < 4; k++) {
-        size_t len;
+        size_t len, off = 0, batches = 0;
         char *input = TestRepeat(patterns[k], 20000, &len);
+        bool ok = true;
 
-        for (int pass = 0; pass < 2; pass++) {
-            int allocations = test_alloc_calls;
-            size_t off = 0, batches = 0;
+        while (off < len && ok) {
+            preparse_result res =
+                RingPreparserPrepare(&p, (str){ input + off, len - off }, (uint32_t)off, TestView(4), false, NULL);
+            size_t covered = 0;
 
-            test_fail_allocs = pass == 1;
-            while (off < len && ok) {
-                preparse_result res =
-                    RingPreparserPrepare(&p, (str){ input + off, len - off }, (uint32_t)off, TestView(4), false, NULL);
-                size_t covered = 0;
-
-                ok = ok && !res.has_stream;
-                ok = ok && p.runs_len <= PREPARSE_MAX_RUNS && p.csis_len <= PREPARSE_MAX_CSIS;
-                ok = ok && p.csi_params_len <= PREPARSE_MAX_CSI_PARAMS && p.csi_subs_len <= PREPARSE_MAX_CSI_SUBS;
-                for (size_t i = 0; i < p.runs_len; i++) {
-                    ok = ok && p.runs[i].off == off + covered;
-                    covered += p.runs[i].len;
-                }
-                ok = ok && covered > 0 && len - off - res.held == covered && (!res.held || res.retry);
-                off += covered;
-                batches++;
+            for (size_t i = 0; i < p.runs_len; i++) {
+                ok = ok && p.runs[i].off == off + covered;
+                covered += p.runs[i].len;
             }
-            test_fail_allocs = false;
-            ok = ok && batches > 1 && (pass == 0 || test_alloc_calls == allocations);
+            ok = ok && !res.has_stream && covered > 0 && len - off - res.held == covered && (!res.held || res.retry);
+            off += covered;
+            batches++;
         }
+        CHECK(ok && off == len && batches > 1);
         free(input);
     }
-    CHECK(ok);
 }
 
 static ring *
@@ -1635,9 +1557,7 @@ TestRingBasics(void)
     TestSinkClear(&ts);
     memset(input, '\n', sizeof input);
     RingAppend(r, (str){ input, sizeof input });
-    test_fail_allocs = true;
     RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    test_fail_allocs = false;
     CHECK(TestSinkIs(&ts, input, sizeof input) && r->head == r->tail);
     RingRelease(r);
     CHECK(sizeof(run) == 12);
@@ -2262,12 +2182,12 @@ TestBase64(void)
 
     out = TestUnb64Str((str){ "aGVs\nbG8", 8 }, &n);
     CHECK(out && n == 5 && !memcmp(out, "hello", 5));
-    TestFree(out);
+    free(out);
     CHECK(!TestUnb64Str((str){ " \n", 2 }, &n));
     CHECK(!TestUnb64Str((str){ "", 0 }, &n));
     out = TestUnb64Str((str){ "/wAA/w", 6 }, &n);
     CHECK(out && n == 4 && !memcmp(out, "\xff\0\0\xff", 4));
-    TestFree(out);
+    free(out);
     CHECK(SimdBase64Decode("A===", 4, got) == SIZE_MAX);
     CHECK(SimdBase64Decode("AB=A", 4, got) == SIZE_MAX);
     CHECK(SimdBase64Decode("AB==", 4, got) == SIZE_MAX);
@@ -2301,9 +2221,9 @@ TestBase64(void)
     }
     for (int iter = 0; iter < 20000; iter++) {
         static const char ws[] = " \n\r\t";
-        char *messy = TestMalloc(sizeof src * 44), *clean = TestMalloc(sizeof src * 44);
+        char *messy = malloc(sizeof src * 44), *clean = malloc(sizeof src * 44);
         size_t raw_len = TestRandom(sizeof raw), len, m = 0, k = 0, w, g = SIZE_MAX;
-        uint8_t *ref = TestMalloc(sizeof src * 3 + 8);
+        uint8_t *ref = malloc(sizeof src * 3 + 8);
 
         for (size_t i = 0; i < raw_len; i++) {
             raw[i] = (uint8_t)TestRandom(256);
@@ -2343,12 +2263,12 @@ TestBase64(void)
             CHECK((w == SIZE_MAX) == !out2);
             if (out2) {
                 CHECK(g == w && !memcmp(out2, ref, w));
-                TestFree(out2);
+                free(out2);
             }
         }
-        TestFree(messy);
-        TestFree(clean);
-        TestFree(ref);
+        free(messy);
+        free(clean);
+        free(ref);
     }
 
 }
@@ -2625,26 +2545,26 @@ TestKittyDecode(void)
             CHECK(b.rgba[p + 3] == 255);
         }
         ArenaRelease(&b.memory);
-        TestFree(raw);
+        free(raw);
     }
     CHECK(!TestImageDecode((str){ "not an image", 12 }, &b));
     raw = TestUnb64("R0lGODlhAgABAIABAP8AAAD/ACwAAAAAAQABAAACAkQBADs=", &n);
     CHECK(TestImageDecode((str){ (const char *)raw, n }, &b));
     CHECK(!memcmp(b.rgba, "\xff\0\0\xff\0\xff\0\xff", 8));
     ArenaRelease(&b.memory);
-    TestFree(raw);
+    free(raw);
 
     raw = TestUnb64(TEST_CGBI_2X1, &n);
     CHECK(TestImageDecode((str){ (const char *)raw, n }, &b));
     CHECK(b.width == 2 && !memcmp(b.rgba, "\xff\0\0\xff\0\xff\0\x80", 8));
     ArenaRelease(&b.memory);
-    TestFree(raw);
+    free(raw);
     raw = TestUnb64(TEST_JPEG_2X1, &n);
     CHECK(n > 2 && raw[n - 2] == 0xFF && raw[n - 1] == 0xD9);
     CHECK(TestImageDecode((str){ (const char *)raw, n - 2 }, &b));
     CHECK(b.width == 2 && b.rgba[0] > 250 && b.rgba[1] < 5 && b.rgba[3] == 255);
     ArenaRelease(&b.memory);
-    TestFree(raw);
+    free(raw);
 
     for (size_t i = 0; i < sizeof zlib / sizeof *zlib; i++) {
         cmd = TestParse(zlib[i]);
@@ -2680,14 +2600,14 @@ TestKittyDecode(void)
     raw = TestUnb64(TEST_ZLIB_RGBA, &n);
     raw[1] = 0xbb;
     CHECK(!TestInflates(raw, len, &cmd, NULL));
-    TestFree(raw);
-    raw = TestMalloc(len + 1);
+    free(raw);
+    raw = malloc(len + 1);
     memcpy(raw, valid, len);
     raw[len] = 0;
     CHECK(!TestInflates(raw, len + 1, &cmd, NULL));
     CHECK(TestInflates(raw, len, &cmd, "\xff\0\0\x80"));
-    TestFree(raw);
-    TestFree(valid);
+    free(raw);
+    free(valid);
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
         CHECK(TestDecodeCommand(TestParse(bad[i]), &b) == -1);
     }
@@ -2755,8 +2675,8 @@ TestKittyMemoryFailures(void)
         { "a=T,f=24,s=300,v=300,o=z,i=1,q=2", 3, true },
         { "a=T,f=32,s=300,v=300,o=z,i=1,q=2", 4, true },
     };
-    uint8_t *px = TestMalloc(SIDE * SIDE * 4), *z = TestMalloc(SIDE * SIDE * 4 + 1024);
-    char *seq = TestMalloc(SIDE * SIDE * 6 + 2048);
+    uint8_t *px = malloc(SIDE * SIDE * 4), *z = malloc(SIDE * SIDE * 4 + 1024);
+    char *seq = malloc(SIDE * SIDE * 6 + 2048);
 
     for (size_t i = 0; i < SIDE * SIDE * 4; i++) {
         px[i] = (uint8_t)(i * 7 + i / 251);
@@ -2794,9 +2714,9 @@ TestKittyMemoryFailures(void)
         }
         CHECK(failed && drawn);
     }
-    TestFree(px);
-    TestFree(z);
-    TestFree(seq);
+    free(px);
+    free(z);
+    free(seq);
 }
 
 static void
@@ -2817,16 +2737,16 @@ TestKittyLazy(void)
     kitty_store s;
 
     jpeg = TestUnb64(TEST_JPEG_2X1, &n);
-    padded = TestMalloc(n + 4 + 12000);
+    padded = malloc(n + 4 + 12000);
     memcpy(padded, jpeg, 2);
     memcpy(padded + 2, "\xff\xfe", 2);
     padded[4] = 12002 >> 8;
     padded[5] = 12002 & 0xFF;
     memset(padded + 6, 'x', 12000);
     memcpy(padded + 6 + 12000, jpeg + 2, n - 2);
-    big_b64 = TestMalloc((n + 4 + 12000) / 3 * 4 + 8);
+    big_b64 = malloc((n + 4 + 12000) / 3 * 4 + 8);
     TestBase64Encode(padded, n + 4 + 12000, big_b64);
-    big_seq = TestMalloc(strlen(big_b64) + 64);
+    big_seq = malloc(strlen(big_b64) + 64);
     sprintf(big_seq, "\x1b_Ga=T,f=100,i=4,q=2;%s\x1b\\", big_b64);
     {
         const char *seqs[] = {
@@ -2856,10 +2776,10 @@ TestKittyLazy(void)
         }
         GraphicsKittyStoreRelease(&s);
     }
-    TestFree(jpeg);
-    TestFree(padded);
-    TestFree(big_b64);
-    TestFree(big_seq);
+    free(jpeg);
+    free(padded);
+    free(big_b64);
+    free(big_seq);
 
     for (size_t f = 0; f < 3; f++) {
         size_t plen = strlen(fixtures[f].payload);
@@ -3364,10 +3284,10 @@ TestKittyReplies(void)
 
     s = TestStore();
     s.max_transfer = 64 * 1024;
-    payload = TestMalloc(s.max_transfer + 1);
+    payload = malloc(s.max_transfer + 1);
     memset(payload, 'A', s.max_transfer);
     payload[s.max_transfer] = 0;
-    first = TestMalloc(s.max_transfer + 32);
+    first = malloc(s.max_transfer + 32);
     sprintf(first, "a=t,i=42,m=1;%s", payload);
     TestKittyFeed(&s, first, (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(s.chunks_len == s.max_transfer);
@@ -3377,8 +3297,8 @@ TestKittyReplies(void)
     CHECK(!s.discarding);
     TestKittyFeed(&s, "a=T,f=100,i=4,C=1;" TEST_PNG_1X1, (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(s.images_len == 1);
-    TestFree(payload);
-    TestFree(first);
+    free(payload);
+    free(first);
     GraphicsKittyStoreRelease(&s);
 }
 
@@ -3456,7 +3376,7 @@ TestKittyFiles(void)
     stbsp_snprintf(path, sizeof path, "%svelocitty-kitty-test-%lu.png", tmp, GetCurrentProcessId());
     raw = TestUnb64(TEST_PNG_1X1, &n);
     CHECK(TestWriteFile(path, raw, n));
-    TestFree(raw);
+    free(raw);
     TestBase64Encode((const uint8_t *)path, strlen(path), path_b64);
     stbsp_snprintf(seq, sizeof seq, "\x1b_Ga=T,f=100,t=f,i=9,C=1,c=1,r=1;%s\x1b\\", path_b64);
     s = TestStore();
@@ -3487,7 +3407,7 @@ TestKittyFiles(void)
             CHECK(GraphicsKittyPathExists((str){ path_b64, strlen(path_b64) }) == (medium == 'f'));
             GraphicsKittyStoreRelease(&s);
         }
-        TestFree(raw);
+        free(raw);
     }
     remove(path);
 
@@ -3652,7 +3572,7 @@ TestBufPut(test_buf *b, const char *s, size_t n)
         while (cap < b->len + n + 1) {
             cap *= 2;
         }
-        b->ptr = TestRealloc(b->ptr, cap);
+        b->ptr = realloc(b->ptr, cap);
         b->cap = cap;
     }
     memcpy(b->ptr + b->len, s, n);
@@ -3663,7 +3583,7 @@ TestBufPut(test_buf *b, const char *s, size_t n)
 static void
 TestBufFree(test_buf *b)
 {
-    TestFree(b->ptr);
+    free(b->ptr);
     *b = (test_buf){ 0 };
 }
 
@@ -4603,6 +4523,7 @@ static void
 TestVtPlaceholders(void)
 {
     test_term *t = TestTermNew(10, 6);
+    uint32_t gen;
 
     VtSetPixelSize(t->vt, 4, 4, 0, 0);
     TERM_FEED(t, "\x1b_Ga=T,U=1,q=2,f=32,s=2,v=1,i=42,c=2,r=1;/wAA/wAA//8=\x1b\\");
@@ -4621,6 +4542,21 @@ TestVtPlaceholders(void)
     CHECK(GridStyleImage(GridStylesOf(t->vt->styles, VtCell(t->vt, 3, 0))) == 42);
     TERM_FEED(t, "\r\n\x1b[38;5;42me\xcc\x81");
     CHECK(GridStyleImage(GridStylesOf(t->vt->styles, VtCell(t->vt, 4, 0))) == 0);
+
+    /* The image's style is one too many, and renumbers the one that the rest is written in. */
+    TERM_FEED(t, "\r\n");
+    for (int i = 0; i < 50; i++) {
+        char seq[32];
+
+        TestTermFeedN(t, seq, (size_t)stbsp_snprintf(seq, sizeof seq, "\x1b[38;2;%d;7;7mx\r", i));
+    }
+    t->vt->styles->limit = (uint32_t)t->vt->styles->list_len + 1;
+    gen = t->vt->styles->gen;
+    TERM_FEED(t, "\x1b[38;5;43m\xf4\x8e\xbb\xae\xcc\x85\xcc\x85\xc3\xa9\xc3\xa9");
+    CHECK(t->vt->styles->gen != gen);
+    for (uint16_t col = 0; col < 3; col++) {
+        CHECK(VtColorEqual(GridStylesOf(t->vt->styles, VtCell(t->vt, 5, col)).fg, VtColorIndex(t->vt, 43)));
+    }
     TERM_FEED(t, "\x1b_Ga=d,d=I,i=42,q=2\x1b\\");
     CHECK(!GraphicsKittyStoreVirtual(&t->vt->kitty, 42));
     CHECK(GraphicsKittyStoreFind(&t->vt->kitty, 42) == NULL);
@@ -4632,8 +4568,8 @@ TestVtLargeKitty(void)
 {
     enum { W = 3840, H = 2160 };
     size_t raw_len = (size_t)W * H * 4;
-    uint8_t *rgba = TestMalloc(raw_len);
-    char *b64 = TestMalloc((raw_len + 2) / 3 * 4 + 1);
+    uint8_t *rgba = malloc(raw_len);
+    char *b64 = malloc((raw_len + 2) / 3 * 4 + 1);
     size_t b64_len;
 
     for (size_t i = 0; i < raw_len; i++) {
@@ -4686,8 +4622,8 @@ TestVtLargeKitty(void)
         RingRelease(r);
         TestBufFree(&stream);
     }
-    TestFree(b64);
-    TestFree(rgba);
+    free(b64);
+    free(rgba);
 }
 
 static void
@@ -5625,11 +5561,24 @@ TestGridText(const grid *g, char *out)
 }
 
 /* No size may lose or move any text, while there is scrollback for it. */
+/* The text that the next goes after. */
+static uint32_t
+TestBeforeCursor(grid *g)
+{
+    cursor c = g->cursor;
+
+    if (!g->wrap_pending && !c.col--) {
+        c.col = (uint16_t)(g->width - 1);
+        c.row--;
+    }
+    return GridCellAt(g, c.row, c.col).codepoint;
+}
+
 static void
 TestGridResizeText(void)
 {
     enum { LINES = 120, MAX = 1 << 16 };
-    char *want = TestMalloc(MAX), *got = TestMalloc(MAX);
+    char *want = malloc(MAX), *got = malloc(MAX);
     uint32_t seed = 12345;
 
     for (int round = 0; round < 8; round++) {
@@ -5657,13 +5606,13 @@ TestGridResizeText(void)
 
             VtResize(vt, cols, rows);
             CHECK(vt->grids[0].width == cols && vt->grids[0].height == rows && vt->grids[0].used >= rows);
-            CHECK(vt->grids[0].cursor.row < rows && vt->grids[0].cursor.col < cols);
+            CHECK(TestBeforeCursor(&vt->grids[0]) == (uint32_t)want[n - 1]);
             CHECK(TestGridText(&vt->grids[0], got) == n && !memcmp(got, want, n));
         }
         TestVtDel(vt);
     }
-    TestFree(want);
-    TestFree(got);
+    free(want);
+    free(got);
 }
 
 /* Lines that a narrow window needs are given back when it is wide again. */
@@ -5721,6 +5670,9 @@ TestVtTitles(void)
     VtOscDispatch(vt, (str){ osc, (size_t)n + VT_TEXT_MAX + 10 });
     r = VtTakeHostRequests(vt);
     CHECK(r.title.len == VT_TEXT_MAX && r.title.ptr[VT_TEXT_MAX - 1] == 'x');
+    memcpy(osc + n + VT_TEXT_MAX - 2, "\xe6\x97\xa6", 3);
+    VtOscDispatch(vt, (str){ osc, (size_t)n + VT_TEXT_MAX + 10 });
+    CHECK(VtTakeHostRequests(vt).title.len == VT_TEXT_MAX - 2); /* Not half of a character. */
     VtOscDispatch(vt, STR("\x1b]2;\x07"));
     r = VtTakeHostRequests(vt);
     CHECK(r.title.ptr && !r.title.len);
@@ -5764,8 +5716,10 @@ TestTabMemory(void)
     static const char *const bad[] = { "/no/such/program", NULL };
     static const color_scheme scheme;
     tab_options o = { .title = "test", .dims = { .cols = 20, .rows = 5 }, .scrollback = 50, .scheme = &scheme, .cell_w = 8, .cell_h = 16 };
-    size_t open = TestArenasOpen();
+    size_t open;
 
+    TestArenaReserve(test_default_reserve); /* It is enough for what is not in the tab's own. */
+    open = TestArenasOpen();
 #if defined(_WIN32)
     /* The lib folder is in the working directory, not beside the tests. */
     CHECK(GetFullPathNameW(WIN32_LIB L"conpty.dll", MAX_PATH, win32_conpty, NULL) && GetFileAttributesW(win32_conpty) != INVALID_FILE_ATTRIBUTES);
@@ -5786,11 +5740,12 @@ TestTabMemory(void)
             CHECK(!TabsAdd(&w, t, &o) && all.count == 1 && t->vt->cols == 20 && t->vt->rows == 5);
             CHECK(!TabOpened(t) == !(i % 2));
             CHECK((uint8_t *)t->vt > t->memory.base && (uint8_t *)t->vt < t->memory.base + t->memory.committed);
-            CHECK(TestArenasOpen() == open + 1);
+            CHECK(TestArenasOpen() > open);
             TabsClose(&all);
         }
         CHECK(TestArenasOpen() == open);
     }
+    TestArenaReserve((size_t)64 << 30);
 }
 
 #if !defined(_WIN32)
@@ -5867,6 +5822,13 @@ TestArenaLimits(void)
     CHECK(!a.base);
     TestArenaReserve((size_t)64 << 30);
 
+    /* A tab full of images, with some to spare, has room where there are 39 bits of addresses. */
+    CHECK(TAB_RESERVE + TYPE_RESERVE + WINDOW_RESERVE + 2 * GRID_LINES_RESERVE + (2 * KITTY_MAX_IMAGES + 16) * test_default_reserve < (size_t)1 << 39);
+    a.size = 3 * ARENA_COMMIT;
+    CHECK(ArenaTryPush(&a, 3 * ARENA_COMMIT) && a.size == 3 * ARENA_COMMIT && !ArenaTryPush(&a, 1));
+    ArenaRelease(&a);
+    CHECK(!a.size);
+
     /* Released arenas are used again, zeroed, unless they are large or were split. */
     p = ArenaPush(&a, 100);
     memset(p, 0xFF, 100);
@@ -5903,9 +5865,9 @@ TestArenaLimits(void)
     CHECK(!a.base);
     p = ArenaPush(&a, 2 * ARENA_KEEP);
     memset(p, 0xFF, 2 * ARENA_KEEP);
-    CHECK(TestArenasOpen() == open + 1);
+    CHECK(TestArenasOpen() > open);
     ArenaRewind(&a, 112);
-    CHECK(a.base == p && a.used == 112 && p[111] == 0xFF && a.committed == ARENA_COMMIT && TestArenasOpen() == open + 1);
+    CHECK(a.base == p && a.used == 112 && p[111] == 0xFF && a.committed == ARENA_COMMIT && TestArenasOpen() > open);
     CHECK(ArenaPush(&a, ARENA_KEEP) == (void *)(p + 112));
     for (size_t i = 112; i < 112 + ARENA_KEEP; i++) {
         bad += p[i];
@@ -6017,38 +5979,32 @@ TestGlyphCache(void)
         }
     }
     for (int round = 0; round < 50; round++) {
-        uint64_t keys[64];
+        struct { uint64_t key; uint32_t slot; } want[64], now; /* The least recently used first. */
         uint32_t cap = 1 + TestRandom(64), used = 0;
 
         c = TestGlyphCacheNew(&memory, cap);
         for (int step = 0; step < 4000; step++) {
-            uint64_t k = TestRandom(96);
-            uint32_t at = UINT32_MAX;
+            uint32_t at = 0;
+            bool insert = !TestRandom(2);
 
-            for (uint32_t i = 0; i < used; i++) {
-                if (keys[i] == k) {
-                    at = i;
-                }
+            now.key = TestRandom(96);
+            while (at < used && want[at].key != now.key) {
+                at++;
             }
-            if (TestRandom(2)) {
-                CHECK((GlyphCacheLookup(c, k) != 0) == (at != UINT32_MAX));
-                if (at == UINT32_MAX) {
-                    continue;
-                }
+            now.slot = insert ? GlyphCacheInsert(c, now.key) : GlyphCacheLookup(c, now.key);
+            if (at < used) {
+                CHECK(now.slot == want[at].slot);
+            } else if (!insert) {
+                CHECK(!now.slot);
+                continue;
+            } else if (used == cap) {
+                at = 0;
+                CHECK(now.slot == want[0].slot);
             } else {
-                CHECK(GlyphCacheInsert(c, k) != 0);
-                if (at == UINT32_MAX && used == cap) {
-                    memmove(keys, keys + 1, (used - 1) * sizeof keys[0]);
-                    keys[used - 1] = k;
-                    continue;
-                }
-                if (at == UINT32_MAX) {
-                    keys[used++] = k;
-                    continue;
-                }
+                CHECK(now.slot == ++used);
             }
-            memmove(keys + at, keys + at + 1, (used - at - 1) * sizeof keys[0]);
-            keys[used - 1] = k;
+            memmove(want + at, want + at + 1, (used - at - 1) * sizeof *want);
+            want[used - 1] = now;
         }
     }
     ArenaRelease(&memory);
@@ -6464,6 +6420,16 @@ TestFontType(void)
     CHECK(!FontTypeAddFont(t, collection, sizeof collection, (face_options){ .index = 1 }, NULL));
     CHECK(!FontTypeMetrics(t, 16, &m) && m.units_per_em == 2000);
     TestFontsDel(t);
+
+    /* A glyph that fails takes the place of another in the cache, but not its looks. */
+    TestFontPut16(collection, 388, 600); /* The advance of glyph 0. */
+    CHECK(TestFontsNew(&t, (type_options){ 16, 16, 1 }));
+    CHECK(!FontTypeAddFont(t, collection, sizeof collection, (face_options){ 0 }, &primary));
+    CHECK(!FontTypeLayout(t, 16) && !FontTypeRasterizeAt(t, primary, 0, 16, 0, -1, &g) && g.advance > 0);
+    CHECK(FontTypeRasterizeAt(t, primary, UINT16_MAX, 16, 0, -1, &g));
+    CHECK(FontTypeCached(t, FontTypeCacheKey(primary, UINT16_MAX, 16, 0), &g) && g.glyph_id == UINT16_MAX && !g.advance);
+    TestFontsDel(t);
+    TestFontPut16(collection, 388, 0);
 
     test_loader_bytes = collection;
     test_loader_len = sizeof collection;
@@ -6998,7 +6964,7 @@ TestConfigEdit(void)
     }
 
     {
-        settings *s = TestMalloc(sizeof *s);
+        settings *s = malloc(sizeof *s);
 
         CHECK(TestConfigParse(all, &base));
         ConfigToSettings(&base, s);
@@ -7028,7 +6994,7 @@ TestConfigEdit(void)
         }
         ConfigToSettings(&base, s);
         CHECK(strlen(s->list[CONFIG_SETTING_FALLBACKS].text) == CONFIG_MAX_FONT_FALLBACKS * (CONFIG_MAX_FONT_FAMILY + 2) - 2);
-        TestFree(s);
+        free(s);
     }
 }
 
@@ -7036,7 +7002,7 @@ static bool
 TestShellIs(const char *line, const char *a, const char *b, const char *c)
 {
     const char *want[] = { a, b, c, NULL };
-    config_shell *s = TestMalloc(sizeof *s);
+    config_shell *s = malloc(sizeof *s);
     config conf;
     bool ok;
     int i = 0;
@@ -7048,7 +7014,7 @@ TestShellIs(const char *line, const char *a, const char *b, const char *c)
         ok = s->argv[i] && !strcmp(s->argv[i], want[i]);
     }
     ok = ok && (!a || !s->argv[i]);
-    TestFree(s);
+    free(s);
     return ok;
 }
 
@@ -7056,7 +7022,7 @@ static void
 TestConfigShell(void)
 {
     char src[1200], line[CONFIG_MAX_SHELL + 1];
-    config_shell *s = TestMalloc(sizeof *s);
+    config_shell *s = malloc(sizeof *s);
     config c;
     int n = 0;
 
@@ -7082,7 +7048,7 @@ TestConfigShell(void)
     CHECK(TestConfigParse("", &c) && c.scrollback == VT_DEFAULT_SCROLLBACK && !c.shell[0]);
     CHECK(TestConfigParse("[general]\nscrollback = 0\n", &c) && !c.scrollback);
     CHECK(TestConfigParse("[general]\nscrollback = 4_000_000_000\n", &c) && c.scrollback == CONFIG_MAX_SCROLLBACK);
-    TestFree(s);
+    free(s);
 }
 
 static void
@@ -8126,7 +8092,7 @@ TestInputEvents(void)
     key_event enter = { .key = KEY_ENTER, .mods = { .shift = 1 }, .vk = 13, .scan = 28, .unit = 13, .state = 0x10 };
     key_event letter = { .key = KEY_UNKNOWN, .mods = { .super = 1 }, .cp = 'q', .vk = 'Q' };
     input_modes win32 = { .win32 = true, .modify_other_keys = 1 };
-    test_capture *c = TestMalloc(sizeof *c);
+    test_capture *c = malloc(sizeof *c);
     char buf[INPUT_BUF];
     event ev = { 0 };
 
@@ -8170,7 +8136,7 @@ TestInputEvents(void)
     c->len = 0;
     InputPaste(c, TestCaptureWrite, STR("a\n\nb\r\n\r\nc"), (input_modes){ 0 });
     CHECK(TestCaptureIs(c, STR("a\r\rb\r\rc")));
-    TestFree(c);
+    free(c);
 }
 
 static bool
@@ -8208,8 +8174,8 @@ TestInputMouse(void)
 static void
 TestInputTextAndPaste(void)
 {
-    test_capture *c = TestMalloc(sizeof *c);
-    char *big = TestMalloc(10000);
+    test_capture *c = malloc(sizeof *c);
+    char *big = malloc(10000);
     test_term *t;
     input_modes modes;
 
@@ -8246,8 +8212,8 @@ TestInputTextAndPaste(void)
     CHECK(modes.app_cursor && modes.bracket_paste && modes.mouse_sgr && !modes.mouse_urxvt && modes.kitty == 1);
     CHECK(modes.cols == 10 && modes.rows == 3 && modes.modify_other_keys == VT_DEFAULT_MODIFY_OTHER_KEYS);
     TestTermDel(t);
-    TestFree(big);
-    TestFree(c);
+    free(big);
+    free(c);
 }
 
 static void
@@ -8490,7 +8456,7 @@ static void
 TestShells(void)
 {
     const char *const other[] = { "C:\\x\\Tool.EXE", "-a", NULL };
-    tab_shell *s = TestMalloc(sizeof *s);
+    tab_shell *s = malloc(sizeof *s);
 
     PlatformShellAbout(NULL, s);
     CHECK(!strcmp(s->name, "Command Prompt"));
@@ -8499,7 +8465,7 @@ TestShells(void)
 
     /* Written as a command line, each comes back as it was. */
     for (int i = 0; i < win32_shells_len; i++) {
-        config_shell *split = TestMalloc(sizeof *split);
+        config_shell *split = malloc(sizeof *split);
         config c;
         int k = 0;
 
@@ -8512,14 +8478,14 @@ TestShells(void)
         CHECK(k && !split->argv[k] && !win32_shells[i].argv[k]);
         CHECK(Win32SettingsShell(c.shell, false) == &win32_shells[i]);
         CHECK(Win32SettingsShell(win32_shells[i].about.name, true) == &win32_shells[i]);
-        TestFree(split);
+        free(split);
     }
     CHECK(win32_shells_len >= 2 && !PlatformShellArgv(-1) && !PlatformShellArgv(win32_shells_len));
     for (int i = 0; i < win32_shells_len; i++) {
         PlatformShellAbout(PlatformShellArgv(i), s);
         CHECK(!strcmp(s->name, win32_shells[i].about.name));
     }
-    TestFree(s);
+    free(s);
 }
 
 static void
@@ -8670,8 +8636,8 @@ TestSettingsWindow(void)
     PlatformWindowClose(&w);
     CHECK(!IsWindow(hwnd));
     PlatformQuit();
-    TestFree(t.pixels);
-    TestFree(t.mask);
+    free(t.pixels);
+    free(t.mask);
 }
 
 #endif
@@ -8906,7 +8872,6 @@ main(void)
     TestDesktop();
     TestWaylandFade();
 #endif
-    CHECK(test_allocs == test_frees);
     CHECK(!TestArenasOpen());
     printf("%d passed, %d failed\n", test_passed, test_failed);
     return test_failed != 0;

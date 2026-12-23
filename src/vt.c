@@ -292,7 +292,8 @@ VtClipboardsAny(clipboards c)
 static void
 VtTextSet(vt_text *t, str s)
 {
-    t->len = MIN(s.len, sizeof t->text);
+    s = StrTakeUtf8(s, sizeof t->text);
+    t->len = s.len;
     if (t->len) {
         memcpy(t->text, s.ptr, t->len);
     }
@@ -1312,6 +1313,9 @@ VtPrintUtf8Fast(vt_state *vt, const utf8_mode mode, const bool paint, const bool
                     e++;
                 }
                 VtJoinMarks(vt, buf + at, e - at);
+                if (paint && vt->join.base == KITTY_PLACEHOLDER) {
+                    id = VtPenId(vt); /* The image's style may have moved it. */
+                }
                 k = e;
                 continue;
             }

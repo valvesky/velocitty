@@ -61,6 +61,7 @@
 
 #define WINDOW_FB_RESERVE    ((size_t)4 << 30) /* of addresses */
 #define WINDOW_PASTE_RESERVE ((size_t)1 << 30)
+#define WINDOW_RESERVE       ((size_t)10 << 30) /* for all of a window */
 
 #define IDENTITY_TERM      "xterm-256color"
 #define IDENTITY_PROGRAM   "velocitty"

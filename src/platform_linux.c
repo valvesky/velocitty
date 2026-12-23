@@ -1129,7 +1129,7 @@ static int
 PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_t width, uint32_t height)
 {
     assert(linux_kind != LINUX_BACKEND_NONE);
-    *w = (window){ .tabs = w->tabs };
+    *w = (window){ .tabs = w->tabs, .memory.size = WINDOW_RESERVE };
     w->fb_memory = ArenaSplit(&w->memory, WINDOW_FB_RESERVE);
     w->paste.memory = ArenaSplit(&w->memory, WINDOW_PASTE_RESERVE);
     if (linux_kind == LINUX_BACKEND_WAYLAND) {

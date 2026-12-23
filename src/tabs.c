@@ -36,7 +36,7 @@ TabNameRun(void *ctx)
 static tab *
 TabStart(const tab_options *o)
 {
-    arena memory = { 0 };
+    arena memory = { .size = TAB_RESERVE };
     tab *t = ArenaPush(&memory, sizeof *t);
 
     t->pty.memory = ArenaSplit(&memory, TAB_PTY_RESERVE); /* TabOpen uses it on a thread. */
@@ -149,17 +149,18 @@ TabClose(tab *t)
 static void
 TabSetTitle(tab *t, str title)
 {
-    str program = StrCstr(t->shell.program);
+    str program = StrCstr(t->shell.program), name = { 0 };
 
     if (!title.len) {
         title = StrCstr(t->shell.name);
     }
     if (program.len && title.len >= program.len && StrEqNoCase(StrTake(title, program.len), program)) {
         title = StrDrop(title, program.len);
-        stbsp_snprintf(t->title, sizeof t->title, "%s%.*s", t->shell.name, (int)title.len, title.ptr);
-        return;
+        name = StrCstr(t->shell.name);
     }
-    stbsp_snprintf(t->title, sizeof t->title, "%.*s", (int)title.len, title.len ? title.ptr : "");
+    title = StrTakeUtf8(title, sizeof t->title - 1 - name.len);
+    stbsp_snprintf(t->title, sizeof t->title, "%.*s%.*s", (int)name.len, name.len ? name.ptr : "", (int)title.len,
+                   title.len ? title.ptr : "");
 }
 
 /* Neither a drag nor a multi-click sequence may span focus changes. */

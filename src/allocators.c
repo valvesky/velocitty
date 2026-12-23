@@ -50,9 +50,10 @@ ArenaKeepSpare(const arena *a)
 static bool
 ArenaFits(arena *a, size_t at, size_t size)
 {
-    if (!a->base && !ArenaTakeSpare(a)) {
-        a->base = PlatformMemoryReserve(ARENA_RESERVE);
-        a->size = a->base ? ARENA_RESERVE : 0;
+    if (!a->base && (a->size || !ArenaTakeSpare(a))) {
+        a->size = a->size ? a->size : ARENA_RESERVE;
+        a->base = PlatformMemoryReserve(a->size);
+        a->size = a->base ? a->size : 0;
     }
     assert(at <= a->size);
     return size <= a->size - at;
@@ -138,7 +139,7 @@ static void
 ArenaRelease(arena *a)
 {
     if (a->base) {
-        bool small = a->committed && !a->split && a->committed <= ARENA_KEEP;
+        bool small = a->size == ARENA_RESERVE && a->committed && !a->split && a->committed <= ARENA_KEEP;
 
         if (small) {
             ArenaRewind(a, 0);

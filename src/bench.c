@@ -989,7 +989,7 @@ BenchTermInit(bench_term *t, bool draws)
     if (!t->ring) {
         BenchDie("cannot create a terminal");
     }
-    t->memory = (arena){ 0 };
+    t->memory = (arena){ .size = TAB_RESERVE };
     t->vt = VtPlaceInMemory((vt_params){ bench_opt.cols, bench_opt.rows, VT_DEFAULT_SCROLLBACK }, &t->memory);
     VtSetPixelSize(t->vt, bench_cell_w, bench_cell_h, w, h);
     t->frame = (frame){ 0 };
@@ -1551,7 +1551,7 @@ static int
 BenchTerminalStream(void)
 {
     static char buf[BENCH_PIECE];
-    arena memory = { 0 };
+    arena memory = { .size = TAB_RESERVE };
     vt_state *vt;
     ring *r = BenchRing();
     FILE *f;

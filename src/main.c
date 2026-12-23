@@ -228,7 +228,7 @@ static bool
 MainLoadFonts(main_app *a)
 {
     str names[CONFIG_MAX_FONT_FALLBACKS + 1];
-    arena memory = { 0 };
+    arena memory = { .size = TYPE_RESERVE };
     type_context *next = FontTypePlaceInMemory(FontTypeDefaultOptions(), &memory);
 
     if (FontSourceBind(next, ConfigFonts(&a->config, names))) {
@@ -390,7 +390,7 @@ MainPtyOut(void *ctx, str bytes)
 static void
 MainCopyCstr(char *buf, size_t cap, str s)
 {
-    size_t n = MIN(s.len, cap - 1);
+    size_t n = StrTakeUtf8(s, cap - 1).len;
 
     if (n) {
         memcpy(buf, s.ptr, n);

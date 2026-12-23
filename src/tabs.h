@@ -15,6 +15,7 @@ and look similar to Windows Terminal.
 #define TAB_TITLE_MAX        256
 #define TAB_BACKGROUND_BYTES (1u << 20)
 #define TAB_PTY_RESERVE      ((size_t)1 << 30) /* of addresses */
+#define TAB_RESERVE          ((size_t)52 << 30) /* for all of a tab */
 
 #define TABS_HEIGHT       40
 #define TABS_MAXIMIZED    32

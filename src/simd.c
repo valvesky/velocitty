@@ -691,9 +691,10 @@ SimdWidenPairs(void *dst, const uint8_t *src, size_t n, uint32_t high)
 
     for (; i + 8 <= n; i += 8) {
         uint16x8_t w = vmovl_u8(vld1_u8(src + i));
+        uint32x4x2_t lo = { { vmovl_u16(vget_low_u16(w)), ids } }, hi = { { vmovl_u16(vget_high_u16(w)), ids } };
 
-        vst2q_u32((uint32_t *)(out + i * 8), (uint32x4x2_t){ { vmovl_u16(vget_low_u16(w)), ids } });
-        vst2q_u32((uint32_t *)(out + i * 8 + 32), (uint32x4x2_t){ { vmovl_u16(vget_high_u16(w)), ids } });
+        vst2q_u32((uint32_t *)(out + i * 8), lo);
+        vst2q_u32((uint32_t *)(out + i * 8 + 32), hi);
     }
 #endif
     for (; i < n; i++) {

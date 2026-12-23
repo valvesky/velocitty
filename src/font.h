@@ -28,6 +28,7 @@
 #define TYPE_FILES_RESERVE      ((size_t)8 << 30) /* of addresses, for font files */
 #define TYPE_GLYPHS_RESERVE     ((size_t)2 << 30)
 #define TYPE_LIST_RESERVE       ((size_t)64 << 20)
+#define TYPE_RESERVE            ((size_t)13 << 30) /* for all of a type_context */
 #define TYPE_NAME_MAX           256
 #define TYPE_MIN_MONO_TILES     64
 #define TYPE_MIN_COLOR_TILES    16

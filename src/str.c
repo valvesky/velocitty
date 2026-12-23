@@ -38,6 +38,18 @@ StrTake(str s, size_t n)
     return (str){ s.ptr, MIN(n, s.len) };
 }
 
+static str
+StrTakeUtf8(str s, size_t n)
+{
+    if (n >= s.len) {
+        return s;
+    }
+    while (n && ((uint8_t)s.ptr[n] & 0xC0) == 0x80) {
+        n--;
+    }
+    return StrTake(s, n);
+}
+
 static inline __attribute__((always_inline)) str
 StrDropLast(str s, size_t n)
 {

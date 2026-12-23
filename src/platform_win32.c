@@ -1178,7 +1178,7 @@ PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_
 
     assert(w->tabs); /* The window procedure goes by it from the first message. */
     (void)class_name;
-    *w = (window){ .tabs = w->tabs };
+    *w = (window){ .tabs = w->tabs, .memory.size = WINDOW_RESERVE };
     ww = ArenaPush(&w->memory, sizeof *ww);
     w->fb_memory = ArenaSplit(&w->memory, WINDOW_FB_RESERVE);
     w->paste.memory = ArenaSplit(&w->memory, WINDOW_PASTE_RESERVE);

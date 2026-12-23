@@ -11,7 +11,7 @@ Grid of cells that is displayed on the screen.
 #define CLUSTERS_DEFAULT_LIMIT (1u << 12)
 #define CLUSTERS_MAX_IDS       ((1u << 21) - CLUSTER_BASE)
 #define STYLES_DEFAULT_LIMIT   (1u << 16)
-#define STYLES_MAX_IDS         (1u << 27)
+#define STYLES_MAX_IDS         (1u << 26) /* The map of more would outgrow STYLES_RESERVE. */
 #define STYLES_RESERVE         ((size_t)4 << 30) /* of addresses, for each of its arrays */
 #define GRID_LINES_RESERVE     ((size_t)8 << 30) /* of addresses, for either half of its lines */
 #define STYLES_CACHE_BITS      5

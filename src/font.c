@@ -1361,6 +1361,9 @@ FontTypeRasterizeAt(type_context *t, font_id id, uint16_t gid, uint16_t size_u, 
         rc = FontRasterizeInto(f, gid, size_u, GlyphAtlasTilePixels(t->atlas, tile), t->atlas->width,
                                (uint16_t)t->atlas->tile_w, (uint16_t)t->atlas->tile_h, &t->scratch, &b);
         if (rc) {
+            if (fixed < 0) {
+                t->cache_glyphs[slot] = (glyph){ .font_id = id, .glyph_id = gid }; /* Not what was there. */
+            }
             return rc;
         }
         assert(!b.pixels); /* It is in the atlas already. */

@@ -9,6 +9,9 @@ when the arena does.
 
 Memory that runs out ends the program, so these do not fail. The Try ones
 do: they are for sizes that come from outside.
+
+An arena that needs more addresses than ARENA_RESERVE starts with their number as its
+size. Some systems have only 512 GB of them, so the others are to be small.
 */
 #include <stdbool.h>
 #include <stddef.h>
@@ -16,7 +19,7 @@ do: they are for sizes that come from outside.
 
 #define ARENA_ALIGN   16
 #define ARENA_COMMIT  ((size_t)64 << 10)
-#define ARENA_RESERVE ((size_t)64 << 30) /* of addresses: only what is pushed takes memory */
+#define ARENA_RESERVE ((size_t)2 << 30)  /* of addresses: only what is pushed takes memory */
 #define ARENA_KEEP    ((size_t)1 << 20)  /* more than this goes back to the system */
 #define ARENA_SPARES  4 /* released arenas kept for new ones, if they are no larger than that */
 

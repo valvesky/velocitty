@@ -1069,7 +1069,7 @@ GridResizeReflow(grid *g, uint16_t new_cols, uint16_t new_rows, grid_anchor *anc
     uint32_t old_total = old.used;
     int64_t oldest_line = (int64_t)old.base - hist;
     uint32_t oldest = (old.head + old.cap - hist) % old.cap;
-    arena scratch = { 0 };
+    arena scratch = { .size = 2 * GRID_LINES_RESERVE };
     /* The cursor, the saved one, and then anchors. */
     size_t n = na + 2;
     grid_anchor *all = ArenaPush(&scratch, n * sizeof *all);
