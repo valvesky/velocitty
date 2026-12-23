@@ -356,14 +356,14 @@ TabsHeight(const window *w)
 static int32_t
 TabsMinWidth(const window *w)
 {
-    return TabsPx(w, TABS_LEFT + TABS_TAB_MIN + TABS_NEW_GAP + TABS_NEW_W + TABS_GRIP + 3 * TABS_CAPTION_W);
+    return TabsPx(w, TABS_LEFT + TABS_TAB_MIN + TABS_NEW_GAP + TABS_NEW_W + TABS_GRIP + TABS_CAPTIONS * TABS_CAPTION_W);
 }
 
 static int32_t
 TabsEach(const window *w)
 {
     const tabs *t = w->tabs;
-    int32_t room = t->width - TabsPx(w, TABS_LEFT + TABS_NEW_GAP + TABS_NEW_W + TABS_GRIP + 3 * TABS_CAPTION_W);
+    int32_t room = t->width - TabsPx(w, TABS_LEFT + TABS_NEW_GAP + TABS_NEW_W + TABS_GRIP + TABS_CAPTIONS * TABS_CAPTION_W);
     int32_t each = t->count ? room / t->count : room, most = TabsPx(w, TABS_TAB_W);
 
     return each > most ? most : MAX(each, 1);
@@ -397,6 +397,7 @@ TabsRect(const window *w, tab_part part)
         r.y0 = top + (tab_h - TabsPx(w, TABS_NEW_H)) / 2;
         r.y1 = r.y0 + TabsPx(w, TABS_NEW_H);
         break;
+    case TAB_PART_SETTINGS:
     case TAB_PART_MINIMIZE:
     case TAB_PART_MAXIMIZE:
     case TAB_PART_CLOSE:
@@ -427,7 +428,7 @@ TabsHasCross(const window *w, int at)
 static tab_part
 TabsHit(const window *w, int32_t x, int32_t y)
 {
-    static const tab_part_kind buttons[] = { TAB_PART_MINIMIZE, TAB_PART_MAXIMIZE, TAB_PART_CLOSE, TAB_PART_NEW };
+    static const tab_part_kind buttons[] = { TAB_PART_SETTINGS, TAB_PART_MINIMIZE, TAB_PART_MAXIMIZE, TAB_PART_CLOSE, TAB_PART_NEW };
     const tabs *t = w->tabs;
 
     if (x < 0 || y < 0 || x >= t->width || y >= TabsHeight(w)) {
@@ -695,6 +696,7 @@ TabsDraw(window *w)
     if (shown >= 0) {
         TabsDrawTab(w, shown, ink);
     }
+    TabsDrawButton(w, TAB_PART_SETTINGS, UI_SYMBOL_SETTINGS, ink);
     TabsDrawButton(w, TAB_PART_MINIMIZE, UI_SYMBOL_MINIMIZE, ink);
     TabsDrawButton(w, TAB_PART_MAXIMIZE, PlatformWindowMaximized(w) ? UI_SYMBOL_RESTORE : UI_SYMBOL_MAXIMIZE, ink);
     TabsDrawButton(w, TAB_PART_CLOSE, UI_SYMBOL_CLOSE, ink);
@@ -844,6 +846,8 @@ TabsLift(window *w, int32_t x, int32_t y)
     TabsRelease(w);
     if (TabsPartEq(part, down) && part.kind == TAB_PART_NEW) {
         TabsPush(w, EVENT_TAB_PICK, 0);
+    } else if (TabsPartEq(part, down) && part.kind == TAB_PART_SETTINGS) {
+        TabsPush(w, EVENT_SETTINGS_OPEN, 0);
     } else if (TabsPartEq(part, down) && part.kind == TAB_PART_CROSS) {
         TabsPush(w, EVENT_TAB_CLOSE, part.at);
     }

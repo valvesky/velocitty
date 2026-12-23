@@ -66,7 +66,7 @@ typedef struct {
     UINT      dpi;
     HFONT     text; /* The fonts are NULL until something is drawn with them. */
     HFONT     symbols;
-    HFONT     symbol_new;
+    HFONT     symbols_large;
     HDC       dc;
     HBITMAP   bitmap;
     uint32_t *pixels;
@@ -1199,6 +1199,8 @@ PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_
     }
     ww->hdc = GetDC(ww->hwnd);
     Win32FrameTheme(ww);
+    AppendMenuW(GetSystemMenu(ww->hwnd, FALSE), MF_SEPARATOR, 0, NULL);
+    AppendMenuW(GetSystemMenu(ww->hwnd, FALSE), MF_STRING, FRAME_SC_SETTINGS, L"Settings\tCtrl+,");
     return 0;
 }
 

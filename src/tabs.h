@@ -30,6 +30,7 @@ and look similar to Windows Terminal.
 #define TABS_NEW_H        24
 #define TABS_GRIP         40
 #define TABS_CAPTION_W    46
+#define TABS_CAPTIONS     (TAB_PART_CLOSE - TAB_PART_SETTINGS + 1)
 #define TABS_ICON         16
 #define TABS_ICON_SHOW    80 /* Narrower tabs leave the icon out for the close button. */
 #define TABS_CROSS        24
@@ -94,6 +95,7 @@ typedef enum {
     TAB_PART_CROSS,
     TAB_PART_NEW,
     TAB_PART_GRIP,
+    TAB_PART_SETTINGS,
     TAB_PART_MINIMIZE,
     TAB_PART_MAXIMIZE,
     TAB_PART_CLOSE,

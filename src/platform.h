@@ -284,6 +284,7 @@ typedef struct {
 
 typedef enum {
     UI_SYMBOL_NEW,
+    UI_SYMBOL_SETTINGS,
     UI_SYMBOL_CLOSE,
     UI_SYMBOL_MINIMIZE,
     UI_SYMBOL_MAXIMIZE,

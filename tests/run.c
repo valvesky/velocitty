@@ -1568,7 +1568,7 @@ static void
 TestRingPruning(void)
 {
     static const char *keep[] = { "keep\x1b[3J", "keep\x1b[2;3r\x1b[?6h\x1b[H\x1b[J\x1b[?6l" };
-    static const char *alt[] = { "prompt\x1b[?1049hTUI\x1b[?1049l" "back", "\x1b[?1049hA\x1b[?1049l\x1b[?47hB\x1b[?47l",
+    static const char *alt[] = { ("prompt\x1b[?1049hTUI\x1b[?1049l" "back"), "\x1b[?1049hA\x1b[?1049l\x1b[?47hB\x1b[?47l",
                                  "\x1b[?1047hA\x1b[?1047l\x1b[?1047hB\x1b[?1047l" };
     static const char kitty[] = "\x1b_Ga=T,i=5,m=1;AAAA\x1b\\\x1b_Ga=q,i=6;AAAA\x1b\\\x1b_Gm=0;AAAA\x1b\\"
                                 "\x1b_Ga=T,i=9;AAAA\x1b\\\x1b_Ga=T;AAAA\x1b\\\r\n\r\n\r\n\x1b_Ga=t,i=9;BBBB\x1b\\";
@@ -3218,7 +3218,7 @@ TestKittyDelete(void)
 
         stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=100,i=7,C=1,c=2,r=3,m=1;%.*s\x1b\\", (int)mid, TEST_PNG_1X1);
         CHECK(!TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 8, 0).moved);
-        stbsp_snprintf(buf, sizeof buf, "\x1b_Gm=0;%s\x1b\\", TEST_PNG_1X1 + mid);
+        stbsp_snprintf(buf, sizeof buf, "\x1b_Gm=0;%s\x1b\\", &TEST_PNG_1X1[mid]);
         CHECK(!TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 8, 0).moved);
         CHECK(s.images_len == 1 && s.placements_len == 1 && s.placements[0].image_id == 7);
         CHECK(s.placements[0].size.cols == 2 && s.placements[0].size.rows == 3);
@@ -4859,7 +4859,7 @@ TestVtExtents(void)
     static const char *pieces[] = {
         "hello", " world", "\r\n", "\n", "\t", "\x1b[41m", "\x1b[0m", "\x1b[44;33m", "\x1b[K", "\x1b[1K", "\x1b[2K",
         "\x1b[J", "\x1b[1J", "\x1b[2J", "\x1b[3J", "\x1b[3@", "\x1b[2P", "\x1b[4X", "\x1b[2;5r", "\x1b[r", "\x1b[S",
-        "\x1b[T", "\x1b[2L", "\x1b[M", "\x1b[H", "\x1b[5;9H", "\x1bM", "\x1b" "D", "\x1b[4h", "\x1b[4l", "x\x1b[7b",
+        "\x1b[T", "\x1b[2L", "\x1b[M", "\x1b[H", "\x1b[5;9H", "\x1bM", ("\x1b" "D"), "\x1b[4h", "\x1b[4l", "x\x1b[7b",
         "\xe6\x97\xa6\xe6\xb5\xb7\xf0\x9f\x98\x80", "e\xcc\x81", "\x1b[?1049h", "\x1b[?1049l", "\x1b#8", "\x1b[?7l",
         "\x1b[?7h", "\x1b]11;#102030\x07", "\x1b[2;3;4;6$z", "\x1b[65;2;2;3;5$x", "0123456789012345678901234567890",
     };
@@ -8402,6 +8402,8 @@ TestTabStrip(void)
     CHECK(TabsPartEq(TabsHit(&w, 470, 24), (tab_part){ TAB_PART_CROSS, 1 }));
     CHECK(TabsHit(&w, 745, 24).kind == TAB_PART_NEW && TabsHit(&w, 900, 24).kind == TAB_PART_GRIP);
     CHECK(TabsHit(&w, 1199, 5).kind == TAB_PART_CLOSE && TabsHit(&w, 1130, 5).kind == TAB_PART_MAXIMIZE);
+    CHECK(TabsHit(&w, 1062, 5).kind == TAB_PART_MINIMIZE && TabsHit(&w, 1061, 5).kind == TAB_PART_SETTINGS);
+    CHECK(TabsHit(&w, 1016, 39).kind == TAB_PART_SETTINGS && TabsHit(&w, 1015, 39).kind == TAB_PART_GRIP);
     CHECK(TabsHit(&w, 300, 40).kind == TAB_PART_NONE && TabsHit(&w, -1, 5).kind == TAB_PART_NONE);
 
     TabsPress(&w, 20, 20);
@@ -8593,6 +8595,22 @@ TestSettingsWindow(void)
 
     CHECK(RegisterClassW(&wc) && !PlatformWindowOpen(&w, "test", "test", 200, 200));
     ww = w.native;
+
+    /* The gear, let go of elsewhere and then on it, and the window's menu. */
+    TabsResize(&w, 1200);
+    ww->len = 0;
+    TabsPress(&w, 1030, 20);
+    TabsLift(&w, 900, 20);
+    CHECK(!ww->len);
+    TabsPress(&w, 1030, 20);
+    TabsLift(&w, 1030, 20);
+    CHECK(PlatformWindowPollEvent(&w, &ev) && ev.kind == EVENT_SETTINGS_OPEN);
+    CHECK(GetMenuState(GetSystemMenu(ww->hwnd, FALSE), FRAME_SC_SETTINGS, MF_BYCOMMAND) != (UINT)-1);
+    ww->len = 0;
+    SendMessageW(ww->hwnd, WM_SYSCOMMAND, FRAME_SC_SETTINGS | 2, 0);
+    CHECK(ww->len == 1 && ww->queue[ww->head].kind == EVENT_SETTINGS_OPEN);
+    ww->len = 0;
+
     ConfigDefault(&c);
     c.font_size = 12;
     ConfigToSettings(&c, &s);

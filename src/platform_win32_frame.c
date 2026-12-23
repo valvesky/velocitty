@@ -3,9 +3,10 @@
 
 #define FRAME_PERSONALIZE L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
 #define FRAME_DWM_DARK    20 /* DWMWA_USE_IMMERSIVE_DARK_MODE */
-#define FRAME_SYMBOL      10
-#define FRAME_SYMBOL_NEW  12
-#define FRAME_SETTINGS    (SHELLS_MAX + 1) /* In the menu of shells. */
+#define FRAME_SYMBOL       10
+#define FRAME_SYMBOL_LARGE 12
+#define FRAME_SETTINGS     (SHELLS_MAX + 1) /* In the menu of shells. */
+#define FRAME_SC_SETTINGS  0x10 /* In the window's own menu. Windows takes the low 4 bits. */
 
 /* The manifest gives windows made while it is on today's controls. GCC links
    its own as the program's, so ours has to be asked for. */
@@ -54,7 +55,7 @@ Win32UiFree(win32_ui *ui)
     DeleteObject(ui->bitmap);
     DeleteObject(ui->text);
     DeleteObject(ui->symbols);
-    DeleteObject(ui->symbol_new);
+    DeleteObject(ui->symbols_large);
     memset(ui, 0, sizeof *ui);
 }
 
@@ -200,9 +201,10 @@ PlatformUiSymbol(window *w, ui_symbol symbol, uint8_t *mask, int32_t width, int3
 {
     static const WCHAR chars[] = {
         [UI_SYMBOL_NEW] = 0xE710,      [UI_SYMBOL_CLOSE] = 0xE8BB,   [UI_SYMBOL_MINIMIZE] = 0xE921,
-        [UI_SYMBOL_MAXIMIZE] = 0xE922, [UI_SYMBOL_RESTORE] = 0xE923,
+        [UI_SYMBOL_MAXIMIZE] = 0xE922, [UI_SYMBOL_RESTORE] = 0xE923, [UI_SYMBOL_SETTINGS] = 0xE713,
     };
     win32_window *ww = w->native;
+    bool large = symbol == UI_SYMBOL_NEW || symbol == UI_SYMBOL_SETTINGS;
 
     assert((unsigned)symbol < sizeof chars / sizeof *chars);
     if (!ww) {
@@ -215,9 +217,9 @@ PlatformUiSymbol(window *w, ui_symbol symbol, uint8_t *mask, int32_t width, int3
 
         ReleaseDC(NULL, dc);
         ww->ui.symbols = Win32UiSymbolFont(name, ww->ui.dpi, FRAME_SYMBOL);
-        ww->ui.symbol_new = Win32UiSymbolFont(name, ww->ui.dpi, FRAME_SYMBOL_NEW);
+        ww->ui.symbols_large = Win32UiSymbolFont(name, ww->ui.dpi, FRAME_SYMBOL_LARGE);
     }
-    return Win32UiMask(&ww->ui, symbol == UI_SYMBOL_NEW ? ww->ui.symbol_new : ww->ui.symbols, NULL, chars[symbol], mask, width, height);
+    return Win32UiMask(&ww->ui, large ? ww->ui.symbols_large : ww->ui.symbols, NULL, chars[symbol], mask, width, height);
 }
 
 static HICON
@@ -475,6 +477,27 @@ Win32FrameButton(win32_window *w, UINT msg, WPARAM hit)
     return kind != TAB_PART_NONE;
 }
 
+/* The window's own menu, at a point of the strip. Windows opens it only on
+   what it takes for a title bar, which the tabs and buttons are not. */
+static void
+Win32FrameMenu(win32_window *w, POINT at)
+{
+    HMENU menu = GetSystemMenu(w->hwnd, FALSE);
+    UINT whole = IsZoomed(w->hwnd) ? MF_ENABLED : MF_GRAYED, part = IsZoomed(w->hwnd) ? MF_GRAYED : MF_ENABLED;
+    int picked;
+
+    EnableMenuItem(menu, SC_RESTORE, whole);
+    EnableMenuItem(menu, SC_MOVE, part);
+    EnableMenuItem(menu, SC_SIZE, part);
+    EnableMenuItem(menu, SC_MAXIMIZE, part);
+    ClientToScreen(w->hwnd, &at);
+    picked = (int)TrackPopupMenuEx(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON, at.x, at.y, w->hwnd, NULL);
+    if (picked) {
+        PostMessageW(w->hwnd, WM_SYSCOMMAND, (WPARAM)picked, MAKELPARAM(at.x, at.y));
+    }
+    TabsHover(w->owner);
+}
+
 /* Ask before a close takes several shells with it. */
 static bool
 Win32FrameConfirm(win32_window *w)
@@ -574,7 +597,15 @@ Win32FrameMessage(win32_window *w, UINT msg, WPARAM wparam, LPARAM lparam, LRESU
             TabsPress(o, pt.x, pt.y);
         } else if (msg == WM_MBUTTONUP) {
             TabsMiddle(o, pt.x, pt.y);
+        } else if (msg == WM_RBUTTONUP) {
+            Win32FrameMenu(w, pt);
         }
+        return true;
+    case WM_SYSCOMMAND:
+        if ((wparam & 0xFFF0) != FRAME_SC_SETTINGS) {
+            return false;
+        }
+        Win32Push(w, (event){ .kind = EVENT_SETTINGS_OPEN });
         return true;
     default:
         return false;
