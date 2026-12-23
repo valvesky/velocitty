@@ -1,4 +1,5 @@
 #include "allocators.h"
+#include "num.h"
 #include "platform.h"
 
 #include <assert.h>
@@ -60,7 +61,7 @@ ArenaFits(arena *a, size_t at, size_t size)
 }
 
 static void *
-ArenaTryPush(arena *a, size_t size)
+ArenaTryPushRaw(arena *a, size_t size)
 {
     size_t at = a->used, used, end;
 
@@ -80,9 +81,32 @@ ArenaTryPush(arena *a, size_t size)
 }
 
 static void *
+ArenaTryPush(arena *a, size_t size)
+{
+    size_t at = a->used;
+    void *p = ArenaTryPushRaw(a, size);
+
+    if (p && at < a->dirty) {
+        memset(p, 0, MIN(a->used, a->dirty) - at);
+    }
+    return p;
+}
+
+static void *
 ArenaPush(arena *a, size_t size)
 {
     void *p = ArenaTryPush(a, size);
+
+    if (!p) {
+        PlatformFatal("out of memory");
+    }
+    return p;
+}
+
+static void *
+ArenaPushRaw(arena *a, size_t size)
+{
+    void *p = ArenaTryPushRaw(a, size);
 
     if (!p) {
         PlatformFatal("out of memory");
@@ -127,12 +151,25 @@ ArenaRewind(arena *a, size_t used)
     if (a->split || a->used - used > ARENA_KEEP) {
         PlatformMemoryDecommit(a->base + keep, a->committed - keep);
         a->committed = a->used = keep;
+        a->dirty = MIN(a->dirty, keep);
         a->split = a->split && used;
     }
     if (used < a->used) {
         memset(a->base + used, 0, a->used - used);
         a->used = used;
     }
+}
+
+static void
+ArenaDrop(arena *a, size_t used)
+{
+    assert(used <= a->used);
+    if (a->split || a->used - used > ARENA_KEEP) {
+        ArenaRewind(a, used);
+        return;
+    }
+    a->dirty = MAX(a->dirty, a->used);
+    a->used = used;
 }
 
 static void

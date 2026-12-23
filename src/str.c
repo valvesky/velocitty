@@ -376,12 +376,17 @@ StrParseFloat(str s, float *out)
 static inline uint64_t
 StrHash(str s)
 {
-    uint64_t h = 0xcbf29ce484222325ull;
+    uint64_t h = NumHash(0, s.len), v = 0;
+    size_t i = 0;
 
-    for (size_t i = 0; i < s.len; i++) {
-        h = (h ^ (uint8_t)s.ptr[i]) * 1099511628211ull;
+    for (; i + sizeof v <= s.len; i += sizeof v) {
+        memcpy(&v, s.ptr + i, sizeof v);
+        h = NumHash(h, v);
     }
-    return h;
+    for (v = 0; i < s.len; i++) {
+        v = v << 8 | (uint8_t)s.ptr[i];
+    }
+    return NumHash(h, v);
 }
 
 static bool

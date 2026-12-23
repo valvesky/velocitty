@@ -28,6 +28,7 @@ typedef struct {
     size_t   size;
     size_t   used;
     size_t   committed;
+    size_t   dirty; /* up to where there may be other than zeros past used */
     bool     split; /* not all of committed is memory */
 } arena;
 
@@ -43,6 +44,11 @@ static bool ArenaTryGrow(arena *a, size_t size);
 /* Take back what was pushed since used was this. The system gets the memory, unless
    it is little. */
 static void ArenaRewind(arena *a, size_t used);
+
+/* For what is over soon and needs no zeros, as with malloc. Dropping it is quicker
+   than rewinding: only what ArenaPush hands out of it later is zeroed. */
+static void *ArenaPushRaw(arena *a, size_t size);
+static void ArenaDrop(arena *a, size_t used);
 
 /* Not for those that were split off: they go with the arena they are in. */
 static void ArenaRelease(arena *a);

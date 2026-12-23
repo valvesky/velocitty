@@ -85,6 +85,14 @@ For a change in startup time, launch the old and the new build in turns:
 `velocitty-bench +terminal-stream --data=FILE` works like `ghostty-bench`, and
 `velocitty-bench +generate WORKLOAD` writes the output to feed other terminals.
 
+To time whole terminals, run `velocitty-bench +terminal` inside one, or let it launch several in turns:
+
+```sh
+./velocitty-bench +versus "velocitty=./velocitty -e" "xterm=xterm -e"
+```
+
+The [benchmarking page](docs/benchmarking_categories.html) explains every category.
+
 ## Contributing
 
 Follow [style guide](STYLE.md)

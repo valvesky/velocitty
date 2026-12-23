@@ -57,6 +57,9 @@
 #define MAIN_CELL_W   8
 #define MAIN_CELL_H   16
 #define MAIN_HZ       60
+#define MAIN_IDLE_HZ  30 /* How often to look at all that wakes nobody. */
+#define MAIN_SYNC_NS  1000000000u
+#define MAIN_SLACK_NS 1000000u /* Waits are in whole milliseconds, and end late. */
 #define MAIN_CLICK_MS 500
 #define MAIN_WATCH_NS 250000000u
 #define MAIN_START_NS 2000000000u
@@ -98,6 +101,7 @@ typedef struct {
     tab            *first; /* Started while the window opens. */
     window          window;
     tabs            tabs;
+    tab            *reading;
     frame           frame;
     type_context   *fonts; /* NULL without any */
     arena           fonts_memory;
@@ -922,13 +926,24 @@ MainDrain(main_app *a)
     }
 }
 
-static void
+static bool
 MainPump(void *ctx)
 {
     main_app *a = ctx;
 
     MainDrain(a);
     PlatformPtyFlush(&a->tabs.shown->pty);
+    return a->need_draw || a->need_layout || !a->running;
+}
+
+static bool
+MainAnswer(void *ctx)
+{
+    main_app *a = ctx;
+
+    TabFlushReply(a->reading);
+    PlatformPtyFlush(&a->reading->pty);
+    return !a->reading->vt->flags.sync_output;
 }
 
 /* The event pump may put another tab on screen during a read, so a read
@@ -972,6 +987,11 @@ MainDraw(main_app *a)
     DrawFrame(&a->frame, a->tabs.shown->vt, g, a->tabs.shown->mouse.sel);
 #if PLATFORM_HAS_TABS
     TabsSetColor(&a->window, DrawPadColor(a->tabs.shown->vt));
+#endif
+#if PLATFORM_HAS_PICTURE
+    present_origin o = DrawPresentOrigin(MainTarget(a), &a->frame);
+
+    a->window.picture = (picture){ a->frame.pixels, a->frame.width, o.x, o.y, o.w, o.h, DrawPadColor(a->tabs.shown->vt) };
 #endif
     s = DrawPresenterUpdate(&a->presenter, MainTarget(a), &a->frame, DrawPadColor(a->tabs.shown->vt));
     if (s.kind == SHOWN_ALL) {
@@ -1024,14 +1044,14 @@ MainRun(main_app *a)
 {
     uint64_t stamp = ConfigWatchStamp();
     uint64_t last_watch = PlatformTime();
-    uint32_t sync_hold = 0;
+    uint64_t drawn = 0, sync_since = 0;
     uint8_t last_alpha = 255;
     uint32_t last_bg = 0;
     int32_t last_ime[4] = { -1, -1, -1, -1 };
     bool reload = false, rebind = false;
 
     while (a->running) {
-        ring_read_options options = { .pump_ctx = a, .pump = MainPump, .pump_floods = true };
+        ring_read_options options = { .pump_ctx = a, .pump = MainPump, .answer = MainAnswer, .pump_floods = true, .interactive = true };
         main_source from = { a->tabs.shown, &a->window };
         ring_source source = { &from, MainSourceRead, MainSourceWait };
         bool idle;
@@ -1069,8 +1089,10 @@ MainRun(main_app *a)
         if (a->starting && now - a->starting > MAIN_START_NS) {
             a->starting = 0;
         }
-        options.hz = a->starting ? MAIN_START_HZ : a->hz;
-        from.tab = a->tabs.shown;
+        options.hz = a->starting ? MAIN_START_HZ : MAIN_IDLE_HZ;
+        options.due = a->starting ? 0 : drawn + 1000000000u / a->hz - MAIN_SLACK_NS;
+        options.wanted = a->need_draw && !a->tabs.shown->vt->flags.sync_output;
+        from.tab = a->reading = a->tabs.shown;
         sink = VtSink(from.tab->vt);
         if (RingReadSource(from.tab->ring, source, options, &sink)) {
             from.tab->closing = true;
@@ -1103,9 +1125,11 @@ MainRun(main_app *a)
 
         /* A synchronized update holds the frame for at most a second. */
         idle = !a->need_draw;
-        if (a->need_draw && a->tabs.shown->vt->flags.sync_output && sync_hold < a->hz) {
-            sync_hold++;
-        } else if (a->need_draw) {
+        now = PlatformTime();
+        if (a->need_draw && a->tabs.shown->vt->flags.sync_output && (!sync_since || now - sync_since < MAIN_SYNC_NS)) {
+            sync_since = sync_since ? sync_since : now;
+        } else if (a->need_draw && now >= options.due) {
+            drawn = now;
             MainDraw(a);
             MainStartupMark(STARTUP_FRAME);
             if (a->starting && MainHasText(a)) {
@@ -1113,7 +1137,7 @@ MainRun(main_app *a)
                 MainStartupMark(STARTUP_PROMPT);
             }
             MainPlaceIme(a, last_ime);
-            sync_hold = 0;
+            sync_since = 0;
         }
 
         rebind = FontSourceTick(idle);

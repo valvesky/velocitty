@@ -36,6 +36,11 @@
 #define BENCH_SPIN_NS    300000000u
 #define BENCH_LAUNCH_NS  10000000000u
 #define BENCH_MIN_CHANGE 0.02
+#define BENCH_BOLD       "\x1b[1m"
+#define BENCH_DIM        "\x1b[2m"
+#define BENCH_RED        "\x1b[31m"
+#define BENCH_GREEN      "\x1b[32m"
+#define BENCH_PLAIN      "\x1b[0m"
 #define BENCH_STAGES     (STARTUP_PROMPT + 1)
 
 typedef struct {
@@ -52,7 +57,6 @@ typedef struct {
 
 typedef struct {
     const char *name;
-    const char *about;
     void (*run)(void);
 } bench_section;
 
@@ -101,6 +105,13 @@ typedef struct {
     const char *data;
     const char *out;
     bool        drop;
+    /* For whole terminals. */
+    const char *sections;
+    const char *report;   /* Where +versus reads what +terminal found. */
+    uint64_t    launched; /* When, by PlatformTime. */
+    uint32_t    rest;     /* Seconds before each launch. */
+    bool        memory;
+    bool        tty;      /* The output goes to your own terminal. */
 } bench_options;
 
 typedef struct {
@@ -175,8 +186,9 @@ static bool BenchHasCycles(const bench_row *r);
 static bench_stats BenchCost(const bench_row *r);
 static bench_row *BenchRow(const char *section, const char *name, double bytes);
 static void BenchAdd(bench_row *r, double ns, double cycles);
-static void BenchHead(const char *section, const char *about);
-static void BenchPrint(const bench_row *r, const char *extra);
+static void BenchHead(const char *section, const char *titles);
+static const char *BenchStyle(const char *sgr);
+static void BenchPrint(const bench_row *r, const char *titles, const char *extra);
 static void BenchLoad(const char *name);
 static void BenchSave(const char *name);
 
@@ -200,6 +212,8 @@ static void BenchStartup(void);
 static bool BenchLaunch(const char *path, bool self, startup_stage last, uint64_t at[BENCH_STAGES]);
 
 static int BenchTerminalStream(void);
+static int BenchTerminal(int argc, char **argv);
+static int BenchVersus(int argc, char **argv);
 static int BenchWriteWorkload(const char *name);
 static int BenchSuite(int argc, char **argv);
 
@@ -216,16 +230,18 @@ static const bench_workload bench_workloads[] = {
 };
 
 static const bench_section bench_sections[] = {
-    { "parse", "every byte through the parser, nothing drawn", BenchParse },
-    { "flood", "the same, skipping output that is gone before it can be seen, as the app does", BenchFlood },
-    { "frame", "a frame per 16 KiB of output: parse, draw, copy to the window", BenchFrame },
-    { "render", "drawing one frame after a change", BenchRender },
-    { "glyph", "finding or rasterizing one glyph", BenchGlyph },
-    { "startup", "launching the app, up to each step", BenchStartup },
+    { "parse", BenchParse },
+    { "flood", BenchFlood },
+    { "frame", BenchFrame },
+    { "render", BenchRender },
+    { "glyph", BenchGlyph },
+    { "startup", BenchStartup },
 };
 
 static const char bench_usage[] =
     "Usage: velocitty-bench [SECTION...] [OPTIONS]\n"
+    "       velocitty-bench +terminal [SECTION...] [OPTIONS]\n"
+    "       velocitty-bench +versus NAME=COMMAND... [OPTIONS]\n"
     "       velocitty-bench +terminal-stream --data=FILE [OPTIONS]\n"
     "       velocitty-bench +generate WORKLOAD [--mib=N] [--out=FILE]\n"
     "\n"
@@ -243,6 +259,20 @@ static const char bench_usage[] =
     "The change is in processor cycles, or in time for startup. For startup, use\n"
     "--against: the times of two separate runs differ more than two builds do.\n"
     "\n"
+    "+terminal times the terminal it runs in, whichever that is, as kitten\n"
+    "__benchmark__ does. It fills the scrollback, so give it a window of its own.\n"
+    "Its sections are parse, render and latency.\n"
+    "\n"
+    "+versus launches terminals in turns and runs +terminal in each. A COMMAND ends\n"
+    "where the program to run in the terminal would follow. One called\n"
+    "pty-only is no terminal at all, and shows what the pty takes by itself.\n"
+    "  velocitty-bench +versus \"velocitty=velocitty -e\" \"xterm=xterm -e\"\n"
+    "  --sections=A,B   only these: startup, parse, render, latency, memory\n"
+    "  --runs=N         launches of each terminal (default 5, at most 20)\n"
+    "  --mib=N          output per case (default 8)\n"
+    "  --grid=COLSxROWS terminal size (default 120x30)\n"
+    "  --rest=N         seconds of rest before each launch, for a laptop that gets hot\n"
+    "\n"
     "+terminal-stream parses a file (- for stdin) once and prints nothing, as\n"
     "ghostty-bench does. Time it with hyperfine.\n"
     "  --terminal-cols=N, --terminal-rows=N  terminal size (default 120x80)\n"
@@ -257,7 +287,11 @@ static bench_base bench_bases[BENCH_MAX_ROWS];
 static int bench_bases_len;
 static uint32_t bench_cell_w = 8;
 static uint32_t bench_cell_h = 16;
+static bool bench_styled;     /* Results go to a terminal, not to a file. */
+static const char *bench_head; /* The section to name above the next row. */
 static const char *bench_self;
+static FILE *bench_report;           /* Of +terminal, for +versus. */
+static char bench_temp[SPAWN_PATH_MAX]; /* Removed at the end. */
 
 static void
 BenchDie(const char *fmt, ...)
@@ -265,6 +299,18 @@ BenchDie(const char *fmt, ...)
     va_list ap;
 
     fflush(stdout);
+    /* The window this is in closes, and what it says with it. */
+    if (bench_report) {
+        fputs("error ", bench_report);
+        va_start(ap, fmt);
+        vfprintf(bench_report, fmt, ap);
+        va_end(ap);
+        fputc('\n', bench_report);
+        fclose(bench_report);
+    }
+    if (bench_temp[0]) {
+        remove(bench_temp);
+    }
     fputs("velocitty-bench: ", stderr);
     va_start(ap, fmt);
     vfprintf(stderr, fmt, ap);
@@ -604,7 +650,8 @@ BenchGenEscape(bench_gen *g)
         for (uint32_t i = 0; i < n; i++) {
             raw[i] = (uint8_t)BenchNext(g);
         }
-        BenchPut(g, STR("\x1b]52;c;"));
+        /* Not your clipboard: a command that no terminal has. */
+        BenchPut(g, bench_opt.tty ? STR("\x1b]7752;c;") : STR("\x1b]52;c;"));
         BenchPutBase64(g, raw, n);
         BenchPut(g, STR("\x07"));
         break;
@@ -786,20 +833,47 @@ BenchAdd(bench_row *r, double ns, double cycles)
 }
 
 static void
-BenchHead(const char *section, const char *about)
+BenchStyleInit(void)
 {
-    printf("\n%s: %s\n", section, about);
+#if defined(_WIN32)
+    HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    DWORD mode;
+
+    bench_styled = GetConsoleMode(out, &mode) && SetConsoleMode(out, mode | ENABLE_PROCESSED_OUTPUT | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+#else
+    bench_styled = isatty(STDOUT_FILENO);
+#endif
+}
+
+static const char *
+BenchStyle(const char *sgr)
+{
+    return bench_styled ? sgr : "";
+}
+
+static void
+BenchHead(const char *section, const char *titles)
+{
+    printf("\n%s", BenchStyle(BENCH_BOLD));
+    for (const char *s = section; *s; s++) {
+        putchar(*s >= 'a' && *s <= 'z' ? *s - 'a' + 'A' : *s);
+    }
+    printf("%s\n%s%s%s\n", BenchStyle(BENCH_PLAIN), BenchStyle(BENCH_DIM), titles, BenchStyle(BENCH_PLAIN));
+    for (size_t i = strlen(titles); i; i--) {
+        putchar('-');
+    }
+    putchar('\n');
 }
 
 static void
 BenchPrintTime(double ns)
 {
     if (ns < 1e3) {
-        printf(" %7.1f ns", ns);
+        printf("  %7.1f ns", ns);
     } else if (ns < 1e6) {
-        printf(" %7.1f us", ns / 1e3);
+        printf("  %7.1f us", ns / 1e3);
     } else {
-        printf(" %7.2f ms", ns / 1e6);
+        printf("  %7.2f ms", ns / 1e6);
     }
 }
 
@@ -807,30 +881,40 @@ static void
 BenchPrintCycles(double n)
 {
     if (n < 1e4) {
-        printf(" %7.1f  cycles", n);
+        printf("  %9.1f ", n);
     } else if (n < 1e7) {
-        printf(" %7.1f kcycles", n / 1e3);
+        printf("  %9.1fk", n / 1e3);
     } else {
-        printf(" %7.1f Mcycles", n / 1e6);
+        printf("  %9.1fM", n / 1e6);
     }
 }
 
+/* titles are those of the columns in extra. */
 static void
-BenchPrint(const bench_row *r, const char *extra)
+BenchPrint(const bench_row *r, const char *titles, const char *extra)
 {
     bench_stats cost = BenchCost(r), time = BenchStatsOf(r->ns, r->n);
 
-    printf("  %-10s", strchr(r->name, '/') + 1);
+    if (bench_head) {
+        char line[160];
+
+        stbsp_snprintf(line, sizeof line, "%-10s  %10s%s%s  %7s%s%s", "case", "time", r->bytes > 0 ? "      MiB/s" : "",
+                       !BenchHasCycles(r) ? "" : r->bytes > 0 ? "  cycles/byte" : "      cycles ", "spread", titles,
+                       bench_bases_len ? "   change" : "");
+        BenchHead(bench_head, line);
+        bench_head = NULL;
+    }
+    printf("%-10s", strchr(r->name, '/') + 1);
     BenchPrintTime(time.median);
     if (r->bytes > 0) {
-        printf(" %7.1f MiB/s %7.2f cycles/byte", r->bytes / 1048576 / (time.median / 1e9), cost.median / r->bytes);
+        printf("  %9.1f", r->bytes / 1048576 / (time.median / 1e9));
+    }
+    if (r->bytes > 0 && BenchHasCycles(r)) {
+        printf("  %11.2f", cost.median / r->bytes);
     } else if (BenchHasCycles(r)) {
         BenchPrintCycles(cost.median);
     }
-    printf("  +-%4.1f%%", cost.spread * 100);
-    if (*extra) {
-        printf("  %s", extra);
-    }
+    printf("  %6.1f%%%s", cost.spread * 100, extra);
     for (int i = 0; i < bench_bases_len; i++) {
         const bench_base *b = &bench_bases[i];
 
@@ -840,7 +924,7 @@ BenchPrint(const bench_row *r, const char *extra)
 
             printf("  %+6.1f%%", change * 100);
             if (fabs(change) >= MAX(noise, BENCH_MIN_CHANGE)) {
-                printf(change < 0 ? " FASTER" : " SLOWER");
+                printf("  %s%s%s", BenchStyle(change < 0 ? BENCH_GREEN : BENCH_RED), change < 0 ? "faster" : "slower", BenchStyle(BENCH_PLAIN));
             }
             break;
         }
@@ -996,7 +1080,7 @@ BenchTermInit(bench_term *t, bool draws)
     if (draws) {
         DrawFrameFit(&t->frame, t->vt);
     }
-    t->pixels = draws ? BenchAlloc((size_t)w * h * sizeof *t->pixels) : NULL;
+    t->pixels = draws && !PLATFORM_HAS_PICTURE ? BenchAlloc((size_t)w * h * sizeof *t->pixels) : NULL;
 }
 
 static void
@@ -1083,7 +1167,7 @@ BenchParseWith(const char *section, bool exact)
     }
     for (int i = 0; i < N; i++) {
         if (rows[i]) {
-            BenchPrint(rows[i], "");
+            BenchPrint(rows[i], "", "");
             BenchTermFree(&terms[i]);
             ArenaRelease(&data[i].memory);
         }
@@ -1149,8 +1233,8 @@ BenchFrame(void)
             }
         }
         all = (stage[0] + stage[1] + stage[2]) / 100;
-        stbsp_snprintf(extra, sizeof extra, "parse %2.0f%% draw %2.0f%% copy %2.0f%%", stage[0] / all, stage[1] / all, stage[2] / all);
-        BenchPrint(row, extra);
+        stbsp_snprintf(extra, sizeof extra, "  %4.0f%%  %4.0f%%  %4.0f%%", stage[0] / all, stage[1] / all, stage[2] / all);
+        BenchPrint(row, "  parse   draw   copy", extra);
         BenchTermFree(t);
         free(t);
         ArenaRelease(&data.memory);
@@ -1252,7 +1336,7 @@ BenchRender(void)
     }
     for (int i = 0; i < BENCH_DRAW_CASES; i++) {
         if (rows[i]) {
-            BenchPrint(rows[i], "");
+            BenchPrint(rows[i], "", "");
         }
     }
     BenchTermFree(t);
@@ -1326,7 +1410,7 @@ BenchGlyph(void)
     }
     for (int i = 0; i < N; i++) {
         if (rows[i]) {
-            BenchPrint(rows[i], "");
+            BenchPrint(rows[i], "", "");
         }
     }
 }
@@ -1541,9 +1625,9 @@ BenchStartup(void)
             b->spread = s.spread;
         }
         s = BenchCost(rows[i]);
-        stbsp_snprintf(extra, sizeof extra, "p95 %6.1f ms  step %+6.1f ms", s.p95 / 1e6, (s.median - before) / 1e6);
+        stbsp_snprintf(extra, sizeof extra, "  %7.1f ms  %+7.1f ms", s.p95 / 1e6, (s.median - before) / 1e6);
         before = s.median;
-        BenchPrint(rows[i], extra);
+        BenchPrint(rows[i], "         p95        step", extra);
     }
 }
 
@@ -1656,7 +1740,7 @@ BenchSuite(int argc, char **argv)
     }
     for (int k = 0; k < N; k++) {
         if (!any || wanted[k]) {
-            BenchHead(bench_sections[k].name, bench_sections[k].about);
+            bench_head = bench_sections[k].name;
             bench_sections[k].run();
         }
     }
@@ -1668,6 +1752,8 @@ BenchSuite(int argc, char **argv)
     }
     return 0;
 }
+
+#include "bench_terminal.c"
 
 static uint32_t
 BenchNumber(const char *arg, const char *v, uint32_t min, uint32_t max)
@@ -1708,11 +1794,17 @@ main(int argc, char **argv)
     }
 #endif
     bench_self = self;
+    BenchStyleInit();
     if (action && !strcmp(action, "+app")) {
         return MainVelocitty(argc - 1, argv + 1);
     }
     if (action && !strcmp(action, "+terminal-stream")) {
         bench_opt.rows = 80;
+    }
+    if (action && (!strcmp(action, "+terminal") || !strcmp(action, "+versus"))) {
+        bench_opt.runs = 5;
+        bench_opt.bytes = 8u << 20;
+        bench_opt.rows = 30;
     }
     for (int i = action ? 2 : 1; i < argc; i++) {
         const char *a = argv[i], *v;
@@ -1752,6 +1844,14 @@ main(int argc, char **argv)
             bench_opt.data = v;
         } else if ((v = BenchValue(a, "--out"))) {
             bench_opt.out = v;
+        } else if ((v = BenchValue(a, "--sections"))) {
+            bench_opt.sections = v;
+        } else if ((v = BenchValue(a, "--rest"))) {
+            bench_opt.rest = BenchNumber(a, v, 0, 600);
+        } else if ((v = BenchValue(a, "--report"))) {
+            bench_opt.report = v;
+        } else if ((v = BenchValue(a, "--launched"))) {
+            bench_opt.launched = strtoull(v, NULL, 10);
         } else if (a[0] == '-') {
             BenchDie("unknown option %s; see --help", a);
         } else {
@@ -1763,6 +1863,12 @@ main(int argc, char **argv)
     }
     if (!strcmp(action, "+terminal-stream")) {
         return BenchTerminalStream();
+    }
+    if (!strcmp(action, "+terminal")) {
+        return BenchTerminal(rest, argv);
+    }
+    if (!strcmp(action, "+versus")) {
+        return BenchVersus(rest, argv);
     }
     if (!strcmp(action, "+generate")) {
         return BenchWriteWorkload(rest ? argv[0] : NULL);

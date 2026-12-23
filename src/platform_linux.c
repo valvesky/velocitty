@@ -632,7 +632,7 @@ LinuxFontFamilyIs(const fc_pattern *match, const char *family)
     return false;
 }
 
-static uint8_t *
+static const uint8_t *
 PlatformFontLoad(arena *a, const char *family, bool bold, bool italic, bool exact, size_t max, size_t *len, uint32_t *index)
 {
     char pattern[LINUX_PATTERN_MAX], path[SPAWN_PATH_MAX];

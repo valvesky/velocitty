@@ -44,8 +44,11 @@
    screen, well before Windows is done showing the window. */
 #if defined(_WIN32)
 #define PLATFORM_LATE_SHOW 1
+/* A window shows its picture, and has no pixels of its own to copy a frame to. */
+#define PLATFORM_HAS_PICTURE 1
 #else
 #define PLATFORM_LATE_SHOW 0
+#define PLATFORM_HAS_PICTURE 0
 #endif
 
 #define WHEEL_PAGE UINT8_MAX
@@ -258,11 +261,24 @@ typedef struct {
     const char        *program;
 } spawn_options;
 
+typedef struct picture {
+    const uint32_t *pixels;
+    uint32_t        stride;
+    uint32_t        x; /* Where it goes in the window. */
+    uint32_t        y;
+    uint32_t        w;
+    uint32_t        h;
+    uint32_t        back; /* What is around it. */
+} picture;
+
 typedef struct {
     arena        memory; /* for all of this */
     void        *native;
     framebuffer  fb;
     arena        fb_memory;
+#if PLATFORM_HAS_PICTURE
+    picture      picture;
+#endif
     str_buf      paste; /* What the event has. */
     struct tabs *tabs;  /* Set before the window opens. */
 } window;
@@ -355,7 +371,7 @@ static uint8_t *PlatformFileRead(arena *a, const char *path, size_t max, size_t 
 static uint8_t *PlatformFileTakeTemp(arena *a, const char *path, const char *marker, size_t max, size_t *len);
 static bool PlatformFileExists(const char *path);
 static uint64_t PlatformFileStamp(const char *path);
-static uint8_t *PlatformFontLoad(arena *a, const char *family, bool bold, bool italic, bool exact, size_t max, size_t *len, uint32_t *index);
+static const uint8_t *PlatformFontLoad(arena *a, const char *family, bool bold, bool italic, bool exact, size_t max, size_t *len, uint32_t *index);
 
 static int PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_t width, uint32_t height);
 #if PLATFORM_LATE_SHOW

@@ -225,6 +225,7 @@ TabServe(tab *t)
     VtCollectImages(t->vt);
     RingDrain(t->ring, sink, DRAIN_FRAME);
     t->ring->fed = false;
+    PlatformPtyFlush(&t->pty);
 }
 
 /* Give a new tab its screen and the last place, or close it. */

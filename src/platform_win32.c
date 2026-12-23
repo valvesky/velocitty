@@ -29,7 +29,10 @@
 #define WIN32_QUEUE                    256
 #define WIN32_PIPE_BUFFER              (4u << 20)
 #define WIN32_WRITE_RING               (1u << 20)
-#define WIN32_FONT_TTCF                0x66637474u
+#define WIN32_INPUT_BUFFER             (64u << 10)
+#define WIN32_READ_AHEAD               (64u << 10)
+#define WIN32_FONT_FILES               64
+#define WIN32_FONT_TABLES              128
 #define WIN32_CMDLINE                  32768
 #define WIN32_ICON_ID                  1
 #define WIN32_MANIFEST_ID              2
@@ -112,22 +115,23 @@ typedef struct {
     HANDLE           proc;
     HANDLE           in_w;
     HANDLE           out_r;
-    HANDLE           writer;
     HANDLE           closer;
     HANDLE           ready;
-    HANDLE           batch;
+    HANDLE           timer; /* Finer than the system's timeouts. */
     HANDLE           rdone;
-    HANDLE           wake;
-    HANDLE           wspace;
+    HANDLE           wdone;
     void            *pc;
-    CRITICAL_SECTION lock;
-    OVERLAPPED       zero;
+    OVERLAPPED       ahead; /* A read into rbuf, for while there is nothing to do. */
     OVERLAPPED       rov;
-    bool             zero_pending;
+    OVERLAPPED       wov;
+    bool             reading; /* ahead is under way. */
+    bool             writing; /* wov is, with what is at whead. */
     bool             streaming;
     bool             eof;
-    bool             quit;
     bool             closing;
+    uint8_t         *rbuf;
+    size_t           roff;
+    size_t           rlen;
     uint8_t         *wbuf;
     size_t           whead;
     size_t           wlen;
@@ -233,11 +237,10 @@ Win32Resize(win32_window *w, uint32_t width, uint32_t height)
     if (width == fb->width && height == fb->height) {
         return false;
     }
-    ArenaRewind(&w->owner->fb_memory, 0);
-    fb->pixels = ArenaPush(&w->owner->fb_memory, (size_t)width * height * sizeof *fb->pixels);
     fb->width = width;
     fb->height = height;
     fb->stride = width;
+    w->owner->picture = (picture){ 0 }; /* It was for the old size. */
     return true;
 }
 
@@ -283,7 +286,7 @@ Win32KeyDown(WPARAM vk, LPARAM lparam, event *ev)
 
 static void Win32ImeApply(win32_window *ww);
 static bool Win32FontFaceMatches(HDC dc, const WCHAR *name, const WCHAR *actual);
-static void Win32Present(win32_window *ww, const uint32_t *pixels, int y, uint32_t width, uint32_t height, uint32_t stride);
+static void Win32Present(win32_window *ww, const uint32_t *pixels, int x, int y, uint32_t width, uint32_t height, uint32_t stride);
 static void Win32PresentFirst(win32_window *ww);
 
 #include "platform_win32_shells.c"
@@ -956,36 +959,105 @@ Win32FontCollectionMember(const uint8_t *ttc, size_t ttc_len, const uint8_t *dir
     return false;
 }
 
-static uint8_t *
-Win32FontCollection(arena *a, HDC dc, DWORD ttc, size_t max, size_t *len, uint32_t *index)
+/* What GetFontRealizationInfo and GetFontFileInfo fill in. No header has them. */
+typedef struct win32_font_info {
+    DWORD size;
+    DWORD flags;
+    DWORD cache;
+    DWORD instance;
+    DWORD files;
+    WORD  face;
+    WORD  simulations;
+} win32_font_info;
+
+typedef struct win32_font_file {
+    FILETIME       written;
+    LARGE_INTEGER  size;
+    WCHAR          path[MAX_PATH * 2];
+    const uint8_t *data;
+} win32_font_file;
+
+typedef BOOL(WINAPI *win32_get_font_info)(HDC dc, win32_font_info *info);
+typedef BOOL(WINAPI *win32_get_font_file)(DWORD instance, DWORD index, void *file, SIZE_T len, SIZE_T *need);
+
+/* Map the file of the font in dc, so that all windows share its pages. It stays
+   mapped until the process ends: another type_context may want it again. */
+static const uint8_t *
+Win32FontMap(HDC dc, size_t max, size_t *len)
 {
-    uint8_t head[12], *dir, *data;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static win32_font_file files[WIN32_FONT_FILES];
+    static size_t files_len;
+    HMODULE gdi = GetModuleHandleW(L"gdi32.dll");
+    win32_get_font_info get_info = (win32_get_font_info)(void *)GetProcAddress(gdi, "GetFontRealizationInfo");
+    win32_get_font_file get_file = (win32_get_font_file)(void *)GetProcAddress(gdi, "GetFontFileInfo");
+    win32_font_info info = { .size = sizeof info };
+    win32_font_file f = { 0 };
+    HANDLE file, map;
+    SIZE_T need;
+
+    if (!get_info || !get_file || !get_info(dc, &info) || info.files != 1 ||
+        !get_file(info.instance, 0, &f, offsetof(win32_font_file, data), &need) || f.size.QuadPart <= 0 ||
+        (uint64_t)f.size.QuadPart > max) {
+        return NULL;
+    }
+    AcquireSRWLockExclusive(&lock);
+    for (size_t i = 0; i < files_len && !f.data; i++) {
+        if (!lstrcmpiW(files[i].path, f.path) && files[i].size.QuadPart == f.size.QuadPart) {
+            f.data = files[i].data;
+        }
+    }
+    if (!f.data) {
+        file = CreateFileW(f.path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, NULL, OPEN_EXISTING, 0, NULL);
+        if (file != INVALID_HANDLE_VALUE) {
+            /* The whole file: its size may no longer be what GDI saw. */
+            if (GetFileSizeEx(file, &f.size) && f.size.QuadPart > 0 && (uint64_t)f.size.QuadPart <= max &&
+                (map = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL))) {
+                f.data = MapViewOfFile(map, FILE_MAP_READ, 0, 0, 0);
+                CloseHandle(map);
+            }
+            CloseHandle(file);
+        }
+        if (f.data && files_len < WIN32_FONT_FILES) {
+            files[files_len++] = f;
+        }
+    }
+    ReleaseSRWLockExclusive(&lock);
+    *len = f.data ? (size_t)f.size.QuadPart : 0;
+    return f.data;
+}
+
+static const uint8_t *
+Win32FontData(HDC dc, size_t max, size_t *len, uint32_t *index)
+{
+    const uint8_t *data = Win32FontMap(dc, max, len);
+    uint8_t dir[12 + 16 * WIN32_FONT_TABLES];
     DWORD dir_len;
 
-    if (ttc > max || ttc < 12 || GetFontData(dc, 0, 0, head, 12) != 12) {
+    if (!data || *len < 12 || memcmp(data, "ttcf", 4)) {
+        return data;
+    }
+    if (GetFontData(dc, 0, 0, dir, 12) != 12) {
         return NULL;
     }
-    dir_len = 12 + 16 * ((DWORD)head[4] << 8 | head[5]);
-    data = ArenaTryPush(a, ttc);
-    dir = ArenaTryPush(a, dir_len);
-    if (!data || !dir || GetFontData(dc, 0, 0, dir, dir_len) != dir_len || GetFontData(dc, WIN32_FONT_TTCF, 0, data, ttc) != ttc ||
-        !Win32FontCollectionMember(data, ttc, dir, dir_len, index)) {
+    dir_len = 12 + 16 * ((DWORD)dir[4] << 8 | dir[5]);
+    if (dir_len > sizeof dir || GetFontData(dc, 0, 0, dir, dir_len) != dir_len ||
+        !Win32FontCollectionMember(data, *len, dir, dir_len, index)) {
         return NULL;
     }
-    *len = ttc;
     return data;
 }
 
-static uint8_t *
+static const uint8_t *
 PlatformFontLoad(arena *a, const char *family, bool bold, bool italic, bool exact, size_t max, size_t *len, uint32_t *index)
 {
     WCHAR name[LF_FACESIZE], actual[LF_FACESIZE];
-    uint8_t *data = NULL;
+    const uint8_t *data = NULL;
     HFONT font;
     HGDIOBJ old;
-    DWORD n;
     HDC dc;
 
+    (void)a;
     *index = 0;
     if (!MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, family ? family : "Consolas", -1, name, LF_FACESIZE)) {
         return NULL;
@@ -1002,13 +1074,7 @@ PlatformFontLoad(arena *a, const char *family, bool bold, bool italic, bool exac
     }
     old = SelectObject(dc, font);
     if (!exact || (GetTextFaceW(dc, LF_FACESIZE, actual) && Win32FontFaceMatches(dc, name, actual))) {
-        n = GetFontData(dc, WIN32_FONT_TTCF, 0, NULL, 0);
-        if (n != GDI_ERROR && n) {
-            data = Win32FontCollection(a, dc, n, max, len, index);
-        } else if ((n = GetFontData(dc, 0, 0, NULL, 0)) != GDI_ERROR && n && n <= max && (data = ArenaTryPush(a, n))) {
-            data = GetFontData(dc, 0, 0, data, n) == n ? data : NULL;
-            *len = n;
-        }
+        data = Win32FontData(dc, max, len, index);
     }
     SelectObject(dc, old);
     DeleteObject(font);
@@ -1180,7 +1246,6 @@ PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_
     (void)class_name;
     *w = (window){ .tabs = w->tabs, .memory.size = WINDOW_RESERVE };
     ww = ArenaPush(&w->memory, sizeof *ww);
-    w->fb_memory = ArenaSplit(&w->memory, WINDOW_FB_RESERVE);
     w->paste.memory = ArenaSplit(&w->memory, WINDOW_PASTE_RESERVE);
     ww->blended = ArenaSplit(&w->memory, WINDOW_FB_RESERVE);
     ww->owner = w;
@@ -1215,7 +1280,7 @@ PlatformWindowFit(window *w, uint32_t width, uint32_t height)
     AdjustWindowRectExForDpi(&r, WS_OVERLAPPEDWINDOW & ~(DWORD)WS_CAPTION, FALSE, 0, GetDpiForWindow(ww->hwnd));
     SetWindowPos(ww->hwnd, NULL, 0, 0, r.right - r.left, r.bottom + TabsHeight(ww->owner),
                  SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
-    return w->fb.pixels ? 0 : -1;
+    return w->fb.width ? 0 : -1;
 }
 
 /* Present what is drawn already, once, and only if it still fits: the window
@@ -1225,7 +1290,7 @@ Win32PresentFirst(win32_window *ww)
 {
     RECT r;
 
-    if (ww->shown && !ww->presented && GetClientRect(ww->hwnd, &r) && (uint32_t)r.right == ww->owner->fb.width &&
+    if (ww->shown && !ww->presented && ww->owner->picture.pixels && GetClientRect(ww->hwnd, &r) && (uint32_t)r.right == ww->owner->fb.width &&
         (uint32_t)(r.bottom - TabsHeight(ww->owner)) == ww->owner->fb.height) {
         PlatformWindowPresent(ww->owner);
         ww->presented = true;
@@ -1308,7 +1373,7 @@ PlatformWindowRefreshRate(window *w)
 }
 
 static void
-Win32Present(win32_window *ww, const uint32_t *pixels, int y, uint32_t width, uint32_t height, uint32_t stride)
+Win32Present(win32_window *ww, const uint32_t *pixels, int x, int y, uint32_t width, uint32_t height, uint32_t stride)
 {
     BITMAPINFO bmi;
 
@@ -1319,7 +1384,7 @@ Win32Present(win32_window *ww, const uint32_t *pixels, int y, uint32_t width, ui
     bmi.bmiHeader.biPlanes = 1;
     bmi.bmiHeader.biBitCount = 32;
     bmi.bmiHeader.biCompression = BI_RGB;
-    SetDIBitsToDevice(ww->hdc, 0, y, width, height, 0, 0, 0, height, pixels, &bmi, DIB_RGB_COLORS);
+    SetDIBitsToDevice(ww->hdc, x, y, width, height, 0, 0, 0, height, pixels, &bmi, DIB_RGB_COLORS);
 }
 
 /* Blended a few rows at a time, to stay in the cache. */
@@ -1351,39 +1416,64 @@ static void
 PlatformWindowPresentRect(window *w, uint32_t y, uint32_t h)
 {
     win32_window *ww = w->native;
-    framebuffer *fb = &w->fb;
+    const picture *p = &w->picture;
+    uint32_t top = MAX(y, p->y), end = MIN(y + h, p->y + p->h);
+    const uint32_t *pixels;
+    uint32_t *blended;
 
     assert(ww);
-    if (!fb->pixels || y >= fb->height || !h) {
+    if (!p->pixels || !p->w || top >= end) {
         return;
     }
-    if (h > fb->height - y) {
-        h = fb->height - y;
-    }
-    const uint32_t *pixels = fb->pixels + (size_t)y * fb->stride;
-    int top = (int)y + TabsHeight(w);
-    uint32_t *blended;
-    size_t n;
-
+    pixels = p->pixels + (size_t)(top - p->y) * p->stride;
+    h = end - top;
+    top += (uint32_t)TabsHeight(w);
     if (ww->alpha == 255) {
-        Win32Present(ww, pixels, top, fb->width, h, fb->stride);
+        Win32Present(ww, pixels, (int)p->x, (int)top, p->w, h, p->stride);
         return;
     }
-    n = (size_t)fb->stride * WIN32_BLEND_ROWS;
-    ArenaGrow(&ww->blended, n * sizeof *pixels);
+    ArenaGrow(&ww->blended, (size_t)p->stride * WIN32_BLEND_ROWS * sizeof *pixels);
     blended = (uint32_t *)ww->blended.base;
     for (uint32_t done = 0; done < h; done += WIN32_BLEND_ROWS) {
         uint32_t rows = MIN(h - done, WIN32_BLEND_ROWS);
 
-        Win32Blend(blended, pixels + (size_t)done * fb->stride, (size_t)rows * fb->stride, ww->key, ww->alpha);
-        Win32Present(ww, blended, top + (int)done, fb->width, rows, fb->stride);
+        Win32Blend(blended, pixels + (size_t)done * p->stride, (size_t)rows * p->stride, ww->key, ww->alpha);
+        Win32Present(ww, blended, (int)p->x, (int)(top + done), p->w, rows, p->stride);
+    }
+}
+
+/* GDI's brushes have no alpha, but a stretched pixel does. */
+static void
+Win32PresentBack(win32_window *ww, uint32_t x, uint32_t y, uint32_t width, uint32_t height)
+{
+    BITMAPINFO bmi = { .bmiHeader = { sizeof bmi.bmiHeader, 1, 1, 1, 32, BI_RGB, 0, 0, 0, 0, 0 } };
+    uint32_t back = ww->owner->picture.back;
+
+    if (ww->alpha != 255) {
+        Win32Blend(&back, &ww->owner->picture.back, 1, ww->key, ww->alpha);
+    }
+    if (width && height) {
+        StretchDIBits(ww->hdc, (int)x, (int)y + TabsHeight(ww->owner), (int)width, (int)height, 0, 0, 1, 1, &back, &bmi,
+                      DIB_RGB_COLORS, SRCCOPY);
     }
 }
 
 static void
 PlatformWindowPresent(window *w)
 {
-    PlatformWindowPresentRect(w, 0, w->fb.height);
+    win32_window *ww = w->native;
+    const picture *p = &w->picture;
+    uint32_t right = p->x + p->w, bottom = p->y + p->h;
+
+    if (!p->pixels) {
+        return;
+    }
+    assert(right <= w->fb.width && bottom <= w->fb.height);
+    Win32PresentBack(ww, 0, 0, w->fb.width, p->y);
+    Win32PresentBack(ww, 0, p->y, p->x, p->h);
+    Win32PresentBack(ww, right, p->y, w->fb.width - right, p->h);
+    Win32PresentBack(ww, 0, bottom, w->fb.width, w->fb.height - bottom);
+    PlatformWindowPresentRect(w, p->y, p->h);
 }
 
 static void
@@ -1660,63 +1750,27 @@ PlatformWindowPollEvent(window *w, event *ev)
     return true;
 }
 
-static DWORD WINAPI
-Win32PtyWriter(LPVOID arg)
-{
-    win32_pty *t = arg;
-
-    for (;;) {
-        size_t head, n;
-        DWORD put = 0;
-        BOOL ok;
-
-        EnterCriticalSection(&t->lock);
-        while (!t->wlen && !t->wclosed) {
-            LeaveCriticalSection(&t->lock);
-            WaitForSingleObject(t->wake, INFINITE);
-            EnterCriticalSection(&t->lock);
-        }
-        if (t->wclosed) {
-            LeaveCriticalSection(&t->lock);
-            return 0;
-        }
-        head = t->whead;
-        n = MIN(t->wlen, WIN32_WRITE_RING - head);
-        LeaveCriticalSection(&t->lock);
-        ok = WriteFile(t->in_w, t->wbuf + head, (DWORD)n, &put, NULL);
-        EnterCriticalSection(&t->lock);
-        if (!ok || !put) {
-            t->wclosed = true;
-        } else {
-            assert(put <= t->wlen);
-            t->whead = (head + put) % WIN32_WRITE_RING;
-            t->wlen -= put;
-        }
-        LeaveCriticalSection(&t->lock);
-        SetEvent(t->wspace);
-    }
-}
-
+/* ours never waits, unlike either end of CreatePipe. The console has theirs. */
 static bool
-Win32OutputPipe(HANDLE *server, HANDLE *client)
+Win32Pipe(HANDLE *ours, HANDLE *theirs, bool input)
 {
     static LONG serial;
     SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     WCHAR name[96];
 
     swprintf(name, 96, L"\\\\.\\pipe\\velocitty-%lu-%ld", GetCurrentProcessId(), InterlockedIncrement(&serial));
-    *server = CreateNamedPipeW(name, PIPE_ACCESS_INBOUND | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-                               PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1, 0,
-                               WIN32_PIPE_BUFFER, 0, NULL);
-    if (*server == INVALID_HANDLE_VALUE) {
-        *server = NULL;
+    *ours = CreateNamedPipeW(name, (input ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND) | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
+                             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS, 1,
+                             input ? WIN32_INPUT_BUFFER : 0, input ? 0 : WIN32_PIPE_BUFFER, 0, NULL);
+    if (*ours == INVALID_HANDLE_VALUE) {
+        *ours = NULL;
         return false;
     }
-    *client = CreateFileW(name, GENERIC_WRITE, 0, &sa, OPEN_EXISTING, 0, NULL);
-    if (*client == INVALID_HANDLE_VALUE) {
-        *client = NULL;
-        CloseHandle(*server);
-        *server = NULL;
+    *theirs = CreateFileW(name, input ? GENERIC_READ : GENERIC_WRITE, 0, &sa, OPEN_EXISTING, 0, NULL);
+    if (*theirs == INVALID_HANDLE_VALUE) {
+        *theirs = NULL;
+        CloseHandle(*ours);
+        *ours = NULL;
         return false;
     }
     return true;
@@ -1795,7 +1849,6 @@ PlatformPtyOpen(pty *p, dimensions dims, spawn_options spawn)
     char shell[SPAWN_PATH_MAX];
     const char *fallback[2] = { shell, NULL };
     const char *const *argv = spawn.argv;
-    SECURITY_ATTRIBUTES sa = { sizeof sa, NULL, TRUE };
     HANDLE in_r = NULL, out_w = NULL;
     STARTUPINFOEXW si;
     PROCESS_INFORMATION pi;
@@ -1832,16 +1885,16 @@ PlatformPtyOpen(pty *p, dimensions dims, spawn_options spawn)
     }
     t = ArenaPush(&p->memory, sizeof *t);
     t->wbuf = ArenaPush(&p->memory, WIN32_WRITE_RING);
-    InitializeCriticalSection(&t->lock);
+    t->rbuf = ArenaPush(&p->memory, WIN32_READ_AHEAD);
     t->ready = CreateEventW(NULL, TRUE, FALSE, NULL);
-    t->batch = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
+    t->timer = CreateWaitableTimerExW(NULL, NULL, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     t->rdone = CreateEventW(NULL, TRUE, FALSE, NULL);
-    t->wake = CreateEventW(NULL, FALSE, FALSE, NULL);
-    t->wspace = CreateEventW(NULL, FALSE, FALSE, NULL);
-    t->zero.hEvent = t->ready;
+    t->wdone = CreateEventW(NULL, TRUE, FALSE, NULL);
+    t->ahead.hEvent = t->ready;
     t->rov.hEvent = t->rdone;
-    if (!t->ready || !t->batch || !t->rdone || !t->wake || !t->wspace || !CreatePipe(&in_r, &t->in_w, &sa, 0) ||
-        !Win32OutputPipe(&t->out_r, &out_w) ||
+    t->wov.hEvent = t->wdone;
+    if (!t->ready || !t->timer || !t->rdone || !t->wdone || !Win32Pipe(&t->in_w, &in_r, true) ||
+        !Win32Pipe(&t->out_r, &out_w, false) ||
         win32_CreatePseudoConsole(size, in_r, out_w, 0, &t->pc) != S_OK) {
         goto fail;
     }
@@ -1868,14 +1921,9 @@ PlatformPtyOpen(pty *p, dimensions dims, spawn_options spawn)
     DeleteProcThreadAttributeList(si.lpAttributeList);
     CloseHandle(pi.hThread);
     t->proc = pi.hProcess;
-    t->writer = CreateThread(NULL, 0, Win32PtyWriter, t, 0, NULL);
     p->native = t;
     p->fd = t->ready;
     p->pid = (int)pi.dwProcessId;
-    if (!t->writer) {
-        PlatformPtyClose(p);
-        return -1;
-    }
     return 0;
 
 fail:
@@ -1897,19 +1945,15 @@ fail:
     if (t->ready) {
         CloseHandle(t->ready);
     }
-    if (t->batch) {
-        CloseHandle(t->batch);
+    if (t->timer) {
+        CloseHandle(t->timer);
     }
     if (t->rdone) {
         CloseHandle(t->rdone);
     }
-    if (t->wake) {
-        CloseHandle(t->wake);
+    if (t->wdone) {
+        CloseHandle(t->wdone);
     }
-    if (t->wspace) {
-        CloseHandle(t->wspace);
-    }
-    DeleteCriticalSection(&t->lock);
     return -1;
 }
 
@@ -1924,22 +1968,17 @@ PlatformPtyClose(pty *p)
     if (WaitForSingleObject(t->proc, 0) == WAIT_TIMEOUT) {
         TerminateProcess(t->proc, 0);
     }
-    EnterCriticalSection(&t->lock);
-    t->quit = true;
-    t->wclosed = true;
-    LeaveCriticalSection(&t->lock);
-    SetEvent(t->wake);
-    if (t->writer) {
-        while (WaitForSingleObject(t->writer, 10) == WAIT_TIMEOUT) {
-            CancelSynchronousIo(t->writer);
-        }
-        CloseHandle(t->writer);
+    if (t->writing) {
+        DWORD put;
+
+        CancelIoEx(t->in_w, &t->wov);
+        GetOverlappedResult(t->in_w, &t->wov, &put, TRUE);
     }
-    if (t->zero_pending) {
+    if (t->reading) {
         DWORD got;
 
-        CancelIoEx(t->out_r, &t->zero);
-        GetOverlappedResult(t->out_r, &t->zero, &got, TRUE);
+        CancelIoEx(t->out_r, &t->ahead);
+        GetOverlappedResult(t->out_r, &t->ahead, &got, TRUE);
     }
     CloseHandle(t->out_r);
     if (!t->closing) {
@@ -1956,11 +1995,9 @@ PlatformPtyClose(pty *p)
     CloseHandle(t->in_w);
     CloseHandle(t->proc);
     CloseHandle(t->ready);
-    CloseHandle(t->batch);
+    CloseHandle(t->timer);
     CloseHandle(t->rdone);
-    CloseHandle(t->wake);
-    CloseHandle(t->wspace);
-    DeleteCriticalSection(&t->lock);
+    CloseHandle(t->wdone);
     p->native = NULL;
     p->fd = PLATFORM_HANDLE_INVALID;
     p->pid = 0;
@@ -1972,6 +2009,43 @@ PlatformPtyFd(const pty *p)
     return p->fd;
 }
 
+/* Write what is in the ring. Small pieces go right into the pipe's buffer. If
+   wait, take the time to get at least one piece there. */
+static void
+Win32PtySend(win32_pty *t, bool wait)
+{
+    while (!t->wclosed) {
+        DWORD n = 0;
+
+        if (t->writing) {
+            if (!GetOverlappedResult(t->in_w, &t->wov, &n, wait)) {
+                if (GetLastError() == ERROR_IO_INCOMPLETE) {
+                    return;
+                }
+                n = 0;
+            }
+            t->writing = false;
+            if (!n) {
+                break;
+            }
+            assert(n <= t->wlen);
+            t->whead = (t->whead + n) % WIN32_WRITE_RING;
+            t->wlen -= n;
+            wait = false;
+        }
+        if (!t->wlen) {
+            return;
+        }
+        n = (DWORD)MIN(t->wlen, WIN32_WRITE_RING - t->whead);
+        t->writing = WriteFile(t->in_w, t->wbuf + t->whead, n, NULL, &t->wov) || GetLastError() == ERROR_IO_PENDING;
+        if (!t->writing) {
+            break;
+        }
+    }
+    t->wclosed = true;
+    t->wlen = 0;
+}
+
 static void
 PlatformPtyWrite(pty *p, str bytes)
 {
@@ -1980,40 +2054,26 @@ PlatformPtyWrite(pty *p, str bytes)
     if (!t) {
         return;
     }
-    while (bytes.len) {
-        size_t tail, n;
+    t->streaming = false; /* Whoever gets this may answer at once. */
+    while (bytes.len && !t->wclosed) {
+        size_t tail = (t->whead + t->wlen) % WIN32_WRITE_RING;
+        size_t n = MIN(WIN32_WRITE_RING - t->wlen, WIN32_WRITE_RING - tail);
 
-        EnterCriticalSection(&t->lock);
-        if (t->wclosed) {
-            LeaveCriticalSection(&t->lock);
-            return;
-        }
-        if (t->wlen == WIN32_WRITE_RING) {
-            LeaveCriticalSection(&t->lock);
-            WaitForSingleObject(t->wspace, INFINITE);
-            continue;
-        }
-        tail = (t->whead + t->wlen) % WIN32_WRITE_RING;
-        n = WIN32_WRITE_RING - t->wlen;
-        if (n > WIN32_WRITE_RING - tail) {
-            n = WIN32_WRITE_RING - tail;
-        }
-        if (n > bytes.len) {
-            n = bytes.len;
-        }
+        n = MIN(n, bytes.len);
         memcpy(t->wbuf + tail, bytes.ptr, n);
         t->wlen += n;
-        LeaveCriticalSection(&t->lock);
         bytes.ptr += n;
         bytes.len -= n;
-        SetEvent(t->wake);
+        Win32PtySend(t, !n);
     }
 }
 
 static void
 PlatformPtyFlush(pty *p)
 {
-    (void)p;
+    if (p->native) {
+        Win32PtySend(p->native, false);
+    }
 }
 
 static void
@@ -2030,19 +2090,22 @@ PlatformPtySetWinsize(pty *p, dimensions dims)
 static bool
 Win32PtyAvailable(win32_pty *t, DWORD *avail)
 {
-    DWORD got;
+    DWORD got = 0;
 
-    if (t->zero_pending && HasOverlappedIoCompleted(&t->zero)) {
-        t->zero_pending = false;
-        if (!GetOverlappedResult(t->out_r, &t->zero, &got, FALSE)) {
+    if (t->reading && HasOverlappedIoCompleted(&t->ahead)) {
+        t->reading = false;
+        if (!GetOverlappedResult(t->out_r, &t->ahead, &got, FALSE)) {
             t->eof = true;
         }
+        t->roff = 0;
+        t->rlen = got;
     }
-    *avail = 0;
-    if (!t->eof && !PeekNamedPipe(t->out_r, NULL, 0, NULL, avail, NULL)) {
+    *avail = (DWORD)(t->rlen - t->roff);
+    /* What comes while a read is under way goes there. */
+    if (!*avail && !t->reading && !t->eof && !PeekNamedPipe(t->out_r, NULL, 0, NULL, avail, NULL)) {
         t->eof = true;
     }
-    return !t->eof;
+    return *avail || !t->eof;
 }
 
 static int
@@ -2061,6 +2124,12 @@ PlatformPtyRead(pty *p, char *dest, size_t cap)
     if (avail > cap) {
         avail = (DWORD)MIN(cap, INT32_MAX);
     }
+    if (t->roff < t->rlen) {
+        memcpy(dest, t->rbuf + t->roff, avail);
+        t->roff += avail;
+        t->streaming = true;
+        return (int)avail;
+    }
     if (!ReadFile(t->out_r, dest, avail, &got, &t->rov) &&
         (GetLastError() != ERROR_IO_PENDING || !GetOverlappedResult(t->out_r, &t->rov, &got, TRUE))) {
         t->eof = true;
@@ -2071,13 +2140,22 @@ PlatformPtyRead(pty *p, char *dest, size_t cap)
 }
 
 static void
+Win32PtyTimer(win32_pty *t, int64_t in_100ns)
+{
+    LARGE_INTEGER due = { .QuadPart = -in_100ns };
+
+    SetWaitableTimer(t->timer, &due, 0, NULL, NULL, FALSE);
+}
+
+static void
 PlatformPtyWait(pty *p, window *w, int timeout_ms)
 {
     win32_pty *t;
     win32_window *ww = w ? w->native : NULL;
-    HANDLE handles[2] = { 0 };
+    HANDLE handles[4] = { 0 };
     DWORD count = 0;
     DWORD got;
+    bool reaps = false;
 
     assert(p);
     t = p->native;
@@ -2085,7 +2163,6 @@ PlatformPtyWait(pty *p, window *w, int timeout_ms)
         return;
     }
     if (t) {
-        static uint8_t none;
         DWORD avail;
 
         if (!Win32PtyAvailable(t, &avail) || avail) {
@@ -2093,33 +2170,42 @@ PlatformPtyWait(pty *p, window *w, int timeout_ms)
         }
         /* ConPTY writes a few bytes at a time: once some came, let more pile up. */
         if (t->streaming) {
-            LARGE_INTEGER due = { .QuadPart = -WIN32_BATCH_100NS };
-
             t->streaming = false;
-            SetWaitableTimer(t->batch, &due, 0, NULL, NULL, FALSE);
-            MsgWaitForMultipleObjectsEx(1, &t->batch, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms, QS_ALLINPUT,
-                                        MWMO_INPUTAVAILABLE);
+            Win32PtyTimer(t, WIN32_BATCH_100NS);
+            MsgWaitForMultipleObjectsEx(1, &t->timer, INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             return;
         }
-        if (!t->zero_pending) {
-            ResetEvent(t->ready);
-            if (ReadFile(t->out_r, &none, 0, &got, &t->zero)) {
-                return;
-            }
-            if (GetLastError() != ERROR_IO_PENDING) {
+        if (!t->reading) {
+            bool now = ReadFile(t->out_r, t->rbuf, WIN32_READ_AHEAD, NULL, &t->ahead);
+
+            if (!now && GetLastError() != ERROR_IO_PENDING) {
                 t->eof = true;
                 return;
             }
-            t->zero_pending = true;
+            t->reading = true;
+            if (now) {
+                return;
+            }
         }
         handles[count++] = t->ready;
         if (!t->closing) {
             handles[count++] = t->proc;
+            reaps = true;
+        }
+        /* The system's own timeouts end up to 16 ms late. */
+        if (timeout_ms > 0) {
+            Win32PtyTimer(t, timeout_ms * 10000ll);
+            handles[count++] = t->timer;
+            timeout_ms = -1;
+        }
+        if (t->writing) {
+            handles[count++] = t->wdone;
         }
     }
     got = MsgWaitForMultipleObjectsEx(count, handles, timeout_ms < 0 ? INFINITE : (DWORD)timeout_ms, QS_ALLINPUT,
                                       MWMO_INPUTAVAILABLE);
-    if (t && count == 2 && got == WAIT_OBJECT_0 + 1) {
+    if (reaps && got == WAIT_OBJECT_0 + 1) {
         Win32PtyReap(t);
     }
+    PlatformPtyFlush(p);
 }

@@ -19,6 +19,7 @@ And draw other things.
 #define LINK_SET_MAX  256
 #define DRAW_MAX_ROWS 512
 #define DRAW_SCROLL_TRIES 4
+#define DRAW_REACH    4 /* cells to either side that a glyph may draw on */
 #define BOX_BDL       (1u << 8)
 #define BOX_BDA       (1u << 9)
 #define BOX_BBD       (1u << 10)
@@ -217,7 +218,6 @@ static void DrawSelDrag(selection *s, const vt_state *vt, uint16_t col, uint16_t
 static void DrawSelBounds(const selection *s, uint16_t cols, sel_point *lo, sel_point *hi);
 static bool DrawSelContains(const selection *s, uint16_t col, uint16_t row, uint16_t cols);
 static bool DrawSelCoversRow(const selection *s, uint16_t row, uint16_t cols);
-static bool DrawSelOverlapsRows(const selection *s, uint16_t start, uint16_t end, uint16_t cols);
 static selection DrawSelSpanAt(const vt_state *vt, uint16_t col, uint16_t row, sel_kind kind);
 static selection DrawSelWordAt(const vt_state *vt, uint16_t col, uint16_t row);
 static selection DrawSelLineAt(const vt_state *vt, uint16_t row);

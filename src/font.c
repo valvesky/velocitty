@@ -1,5 +1,8 @@
 #include "font.h"
 
+/* What it needs for a glyph is in the arena at userdata, and goes with the glyph. */
+#define STBTT_malloc(size, userdata) ArenaPushRaw(userdata, size)
+#define STBTT_free(p, userdata)      ((void)(p), (void)(userdata))
 #define STB_TRUETYPE_IMPLEMENTATION
 #include <stb_truetype.h>
 
@@ -856,6 +859,17 @@ FontGlyphBox(const font *f, uint16_t gid, float scale, font_box *out)
     return FONT_OK;
 }
 
+static void
+FontDrawOutline(const font *f, uint16_t gid, float scale, uint8_t *dst, int w, int h, int stride, arena *a)
+{
+    stbtt_fontinfo info = f->info;
+    size_t used = a->used;
+
+    info.userdata = a;
+    stbtt_MakeGlyphBitmap(&info, dst, w, h, stride, scale, scale, gid);
+    ArenaDrop(a, used);
+}
+
 static int
 FontRasterizeLayers(const font *f, const colr_layers *layers, float size_px, float advance, arena *a, glyph_bitmap *out)
 {
@@ -906,7 +920,7 @@ FontRasterizeLayers(const font *f, const colr_layers *layers, float size_px, flo
         if (!rgba[3]) {
             continue;
         }
-        stbtt_MakeGlyphBitmap(&f->info, cover, b.w, b.h, b.w, scale, scale, g);
+        FontDrawOutline(f, g, scale, cover, b.w, b.h, b.w, a);
         FontColrComposite(pixels, w, cover, b.w, b.h, (size_t)(b.x0 - ux0), (size_t)(b.y0 - uy0), rgba);
     }
     *out = (glyph_bitmap){
@@ -969,7 +983,7 @@ FontRasterizeInto(const font *f, uint16_t gid, float size_px, uint8_t *dst, size
         assert(stride >= max_w);
         out->width = MIN(box.w, max_w);
         out->height = MIN(box.h, max_h);
-        stbtt_MakeGlyphBitmap(&f->info, dst, out->width, out->height, (int)stride, scale, scale, gid);
+        FontDrawOutline(f, gid, scale, dst, out->width, out->height, (int)stride, a);
         return FONT_OK;
     }
     out->pixels = ArenaTryPush(a, (size_t)box.w * box.h);
@@ -978,7 +992,7 @@ FontRasterizeInto(const font *f, uint16_t gid, float size_px, uint8_t *dst, size
     }
     out->width = box.w;
     out->height = box.h;
-    stbtt_MakeGlyphBitmap(&f->info, out->pixels, box.w, box.h, box.w, scale, scale, gid);
+    FontDrawOutline(f, gid, scale, out->pixels, box.w, box.h, box.w, a);
     return FONT_OK;
 }
 

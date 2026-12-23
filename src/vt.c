@@ -474,18 +474,12 @@ VtHyperlinksCollect(hyperlinks *h, const styles *s, uint32_t keep)
 static uint32_t
 VtHyperlinksIntern(hyperlinks *h, str uri, const styles *s, uint32_t keep)
 {
-    uint32_t hash = (uint32_t)StrHash(uri), id;
+    uint32_t hash, id;
 
-    if (!uri.len || uri.len > HYPERLINKS_MAX_URI) {
+    if (!uri.len || uri.len > HYPERLINKS_MAX_URI || SimdSkipToLowerThan(uri, 0x20) != uri.len || StrContains(uri, 0x7F)) {
         return 0;
     }
-    for (size_t i = 0; i < uri.len; i++) {
-        uint8_t b = (uint8_t)uri.ptr[i];
-
-        if (b < 0x20 || b == 0x7F) {
-            return 0;
-        }
-    }
+    hash = (uint32_t)StrHash(uri);
     id = VtHyperlinksFind(h, uri, hash);
     if (id != HASHMAP_NONE) {
         return id + 1;

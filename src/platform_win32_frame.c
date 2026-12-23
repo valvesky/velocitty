@@ -322,7 +322,7 @@ PlatformWindowPresentTabs(window *w, const uint32_t *pixels, uint32_t width, uin
     win32_window *ww = w->native;
 
     if (ww && ww->hdc && !IsIconic(ww->hwnd)) {
-        Win32Present(ww, pixels, 0, width, height, width);
+        Win32Present(ww, pixels, 0, 0, width, height, width);
     }
 }
 

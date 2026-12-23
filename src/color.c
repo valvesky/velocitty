@@ -35,7 +35,13 @@ ColorMix(uint32_t under, uint32_t over, uint32_t alpha)
 static inline __attribute__((always_inline)) simd_u32x8
 ColorMixVec(simd_u32x8 under, simd_u32x8 over, simd_u32x8 alpha)
 {
-    simd_u32x8 rb, g;
+    /* All that comes up fits 16 bits, and those are quicker to multiply. */
+    typedef uint16_t u16x16 __attribute__((vector_size(32)));
+    u16x16 a = (u16x16)(alpha | alpha << 16), b = 255 - a;
+    u16x16 rb = (u16x16)(under & COLOR_RB) * b + (u16x16)(over & COLOR_RB) * a + 0x80;
+    u16x16 g = ((u16x16)under >> 8) * b + ((u16x16)over >> 8) * a + 0x80;
 
-    COLOR_MIX(under, over, alpha);
+    rb = (rb + (rb >> 8)) >> 8;
+    g += g >> 8;
+    return (under & 0xFF000000u) | (simd_u32x8)rb | ((simd_u32x8)g & 0xFF00u);
 }

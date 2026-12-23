@@ -688,6 +688,82 @@ TestCursorIs(cursor c, uint16_t row, uint16_t col)
     return c.row == row && c.col == col;
 }
 
+/* GridWrapLogical a cell at a time, into rows of cols cells. */
+static uint32_t
+TestWrapCells(cell *out, uint8_t *wraps, uint16_t cols, cell blank, const cell *in, size_t len, grid_anchor *as, size_t na)
+{
+    uint32_t row = 0;
+    uint16_t col = 0;
+
+    for (size_t i = 0; i < (size_t)cols * (len + 1); i++) {
+        out[i] = blank;
+    }
+    for (size_t i = 0; i < len; i++) {
+        bool wide = i + 1 < len && !in[i + 1].codepoint;
+        uint16_t width = wide && cols >= 2 ? 2 : 1;
+
+        if (in[i].codepoint && col + width > cols) {
+            wraps[row++] = true;
+            col = 0;
+        }
+        for (size_t k = 0; k < na; k++) {
+            size_t d = (size_t)as[k].offset - i;
+
+            if (!as[k].mapped && d < (in[i].codepoint && wide ? 2 : 1)) {
+                as[k].mapped = true;
+                as[k].mapped_row = row;
+                as[k].mapped_col = (uint16_t)(in[i].codepoint ? col + MIN(d, width - 1u) : MIN(col, cols - 1u));
+            }
+        }
+        if (in[i].codepoint) {
+            out[(size_t)row * cols + col++] = in[i];
+            if (width == 2) {
+                out[(size_t)row * cols + col++] = in[++i];
+            }
+        }
+    }
+    for (size_t k = 0; k < na; k++) {
+        if (!as[k].mapped) {
+            as[k].mapped_row = row;
+            as[k].mapped_col = (uint16_t)MIN(col, cols - 1u);
+        }
+    }
+    wraps[row++] = false;
+    return row;
+}
+
+static void
+TestGridWrap(void)
+{
+    static cell in[64], want[64 * 65];
+    uint8_t wraps[65];
+
+    for (int step = 0; step < 3000; step++) {
+        arena memory = { 0 };
+        grid_reflow o = { .cells = &memory, .cols = (uint16_t)(1 + TestRandom(20)), .blank = { ' ', 7 } };
+        size_t len = TestRandom(64), na = TestRandom(4);
+        grid_anchor got[4], as[4];
+        uint32_t rows;
+        bool ok;
+
+        for (size_t i = 0; i < len; i++) {
+            in[i] = (cell){ TestRandom(5) ? 'a' + TestRandom(26) : 0, TestRandom(3) };
+        }
+        for (size_t k = 0; k < na; k++) {
+            as[k] = got[k] = (grid_anchor){ .offset = TestRandom((uint32_t)len + 1) };
+        }
+        rows = TestWrapCells(want, wraps, o.cols, o.blank, in, len, as, na);
+        GridWrapLogical(&o, in, len, got, na);
+        ok = o.rows == rows && !memcmp(memory.base, want, (size_t)rows * o.cols * sizeof *want) && !memcmp(o.wraps.base, wraps, rows);
+        for (size_t k = 0; k < na; k++) {
+            ok = ok && got[k].mapped && got[k].mapped_row == as[k].mapped_row && got[k].mapped_col == as[k].mapped_col;
+        }
+        CHECK(ok);
+        ArenaRelease(&memory);
+        ArenaRelease(&o.wraps);
+    }
+}
+
 static void
 TestGridReflow(void)
 {
@@ -1423,7 +1499,7 @@ TestBurstWait(void *ctx, bool window_events, int timeout_ms)
     (void)window_events;
     (void)timeout_ms;
     s->waits++;
-    s->step = 1;
+    s->step = s->step ? s->step : 1;
 }
 
 static int
@@ -1786,6 +1862,127 @@ TestRingStreams(void)
     TestSinkFree(&ts_ref);
 }
 
+/* Output at set times, against a clock that only waits move. */
+typedef struct {
+    ring_read_options options;
+    uint64_t          start;
+    uint64_t          at[3]; /* When each byte comes, 0 for never. */
+    int               next;
+    uint64_t          answered[3];
+    int               answers;
+    int               middle; /* The answers that are in the middle of a frame. */
+    uint64_t          event;  /* When something else is to be drawn, or 0. */
+} test_pacing;
+
+static uint64_t
+TestPacingNow(const test_pacing *p)
+{
+    return PlatformTime() - p->start;
+}
+
+static int
+TestPacingRead(void *ctx, char *dest, size_t cap)
+{
+    test_pacing *p = ctx;
+
+    (void)cap;
+    if (p->next == 3 || !p->at[p->next] || TestPacingNow(p) < p->at[p->next]) {
+        return PTY_WOULD_BLOCK;
+    }
+    p->next++;
+    dest[0] = 'x';
+    return 1;
+}
+
+static void
+TestPacingWait(void *ctx, bool window_events, int timeout_ms)
+{
+    test_pacing *p = ctx;
+    uint64_t end = TestPacingNow(p) + (uint64_t)timeout_ms * 1000000;
+
+    if (p->next < 3 && p->at[p->next]) {
+        end = MIN(end, p->at[p->next]);
+    }
+    if (window_events && p->event > TestPacingNow(p)) {
+        end = MIN(end, p->event);
+    }
+    while (TestPacingNow(p) < end) {
+    }
+}
+
+static bool
+TestPacingPump(void *ctx)
+{
+    test_pacing *p = ctx;
+
+    return p->event && TestPacingNow(p) >= p->event;
+}
+
+static bool
+TestPacingAnswer(void *ctx)
+{
+    test_pacing *p = ctx;
+
+    p->answered[p->answers] = TestPacingNow(p);
+    return p->answers++ >= p->middle;
+}
+
+/* How long the read took, in ns. */
+static uint64_t
+TestPacingRun(test_pacing *p, uint64_t due)
+{
+    test_sink ts = TestSinkMake(4);
+    ring_sink sink = TestSinkOf(&ts);
+    ring *r = TestRingNew(TEST_RING);
+    uint64_t took;
+
+    p->start = PlatformTime();
+    p->options = (ring_read_options){ .hz = 20, .pump_ctx = p, .pump = TestPacingPump, .answer = TestPacingAnswer,
+                                      .pump_floods = true, .interactive = true, .due = p->start + due };
+    CHECK(!RingReadSource(r, (ring_source){ p, TestPacingRead, TestPacingWait }, p->options, &sink));
+    took = TestPacingNow(p);
+    CHECK(ts.len == (size_t)p->next && !RingPending(r)); /* All was fed. */
+    RingRelease(r);
+    TestSinkFree(&ts);
+    return took;
+}
+
+#define TEST_MS 1000000u
+
+/* The bounds above are loose: another program may run in between. */
+static void
+TestRingPacing(void)
+{
+    test_pacing p;
+    uint64_t took;
+
+    /* Nothing comes: the whole period. */
+    p = (test_pacing){ 0 };
+    took = TestPacingRun(&p, 0);
+    CHECK(took >= 50 * TEST_MS && !p.answers);
+
+    /* Output after a rest is answered at once, and drawn when it pauses. */
+    p = (test_pacing){ .at = { 5 * TEST_MS } };
+    took = TestPacingRun(&p, 0);
+    CHECK(p.answers == 1 && took >= p.answered[0] + TEST_MS * RING_PAUSE_MS / 2 && took < 45 * TEST_MS);
+
+    /* Before the next frame is due it is answered at once, but drawn later. */
+    p = (test_pacing){ .at = { 2 * TEST_MS, 9 * TEST_MS } };
+    took = TestPacingRun(&p, 20 * TEST_MS);
+    CHECK(p.answers == 2 && p.answered[0] < 9 * TEST_MS && p.answered[1] < 20 * TEST_MS);
+    CHECK(took >= 20 * TEST_MS && took < 45 * TEST_MS);
+
+    /* In the middle of a frame it waits for the rest. */
+    p = (test_pacing){ .at = { 1 * TEST_MS, 15 * TEST_MS }, .middle = 1 };
+    took = TestPacingRun(&p, 0);
+    CHECK(p.answers == 2 && took >= 15 * TEST_MS && took < 45 * TEST_MS);
+
+    /* Something else to draw ends it too, once due. */
+    p = (test_pacing){ .event = 3 * TEST_MS };
+    took = TestPacingRun(&p, 10 * TEST_MS);
+    CHECK(!p.answers && took >= 10 * TEST_MS && took < 45 * TEST_MS);
+}
+
 static void
 TestRingReads(void)
 {
@@ -1800,7 +1997,8 @@ TestRingReads(void)
     r = TestRingNew(TEST_RING);
     RingReadSource(r, (ring_source){ &bs, TestBurstRead, TestBurstWait },
                    (ring_read_options){ .hz = 1, .interactive = true }, NULL);
-    CHECK(bs.waits == 1 && !memcmp(r->storage, "hello", 5) && RingPending(r));
+    /* For the first output, then for more. */
+    CHECK(bs.waits == 2 && !memcmp(r->storage, "hello", 5) && RingPending(r));
     RingRelease(r);
 
     r = TestRingNew(TEST_RING);
@@ -1809,6 +2007,7 @@ TestRingReads(void)
                    (ring_read_options){ .hz = 20, .interactive = true }, NULL);
     CHECK(bs.waits >= 2 && !memcmp(r->storage, "ab", 2));
     RingRelease(r);
+    TestRingPacing();
 
     r = TestRingNew(TEST_RING);
     memset(input, 'x', sizeof input);
@@ -2100,7 +2299,28 @@ TestStr(void)
     CHECK(!StrParseInt(STR("18446744073709551616"), 10, UINT64_MAX, &v));
     CHECK(StrParseDigits(STR("65535"), 65535, &v) && v == 65535 && !StrParseDigits(STR("65536"), 65535, &v));
     CHECK(!StrParseDigits(STR(""), 9, &v) && !StrParseDigits(STR("+1"), 9, &v) && !StrParseDigits(STR("1_0"), 99, &v));
-    CHECK(StrHash(STR("")) == 0xcbf29ce484222325ull && StrHash(STR("a")) == 0xaf63dc4c8601ec8cull);
+    {
+        /* Each byte and the length count, wherever the bytes are. */
+        char text[41], moved[48];
+        int same = 0, equal = 0;
+
+        for (size_t n = 0; n < sizeof text; n++) {
+            for (size_t i = 0; i < n; i++) {
+                text[i] = (char)('a' + i % 26);
+            }
+            memcpy(moved + n % 8, text, n);
+            same += StrHash((str){ text, n }) == StrHash((str){ moved + n % 8, n });
+            for (size_t i = 0; i < n; i++) {
+                uint64_t was = StrHash((str){ text, n });
+
+                text[i] ^= 1;
+                equal += StrHash((str){ text, n }) == was;
+                text[i] ^= 1;
+            }
+            equal += n && StrHash((str){ text, n }) == StrHash((str){ text, n - 1 });
+        }
+        CHECK(same == sizeof text && !equal);
+    }
     CHECK(StrToCstr(STR("abc"), cbuf, sizeof cbuf) && !strcmp(cbuf, "abc"));
     CHECK(!StrToCstr(STR("abcdefgh"), cbuf, sizeof cbuf) && !StrToCstr(STR("a\0b"), cbuf, sizeof cbuf));
     CHECK(StrBufAppend(&buf, STR("")) && buf.len == 0 && StrEq(StrBufView(&buf), STR("")));
@@ -2353,6 +2573,39 @@ TestSixel(void)
         CHECK(b.width == m.width && b.height == m.height);
         ArenaRelease(&b.memory);
     }
+
+    /* Repeats give what as many of the same do, also where they run out of room. */
+    for (int step = 0; step < 200; step++) {
+        char packed[256], plain[4096];
+        size_t pn = 0, n = 0;
+        bitmap want;
+        bool ok;
+
+        params.transparent = TestRandom(2);
+        params.max_w = 1 + TestRandom(90);
+        params.max_h = 1 + TestRandom(40);
+        for (int k = 0; k < 20; k++) {
+            uint32_t count = 1 + TestRandom(40), what = TestRandom(8);
+
+            if (what < 2) {
+                n += (size_t)stbsp_snprintf(packed + n, 8, what ? "-" : "$");
+                pn += (size_t)stbsp_snprintf(plain + pn, 8, what ? "-" : "$");
+                continue;
+            }
+            n += (size_t)stbsp_snprintf(packed + n, 16, "#%u!%u%c", what, count, 0);
+            packed[n - 1] = (char)(0x3F + (TestRandom(4) ? TestRandom(64) : 0));
+            pn += (size_t)stbsp_snprintf(plain + pn, 16, "#%u", what);
+            memset(plain + pn, packed[n - 1], count);
+            pn += count;
+        }
+        GraphicsSixelDefaultPalette(pal);
+        ok = TestSixelDecode((str){ packed, n }, params, &b);
+        ok = TestSixelDecode((str){ plain, pn }, params, &want) && ok;
+        CHECK(ok && b.width == want.width && b.height == want.height && !memcmp(b.rgba, want.rgba, (size_t)b.width * b.height * 4));
+        ArenaRelease(&b.memory);
+        ArenaRelease(&want.memory);
+    }
+    params = (sixel_params){ .max_w = VT_SIXEL_MAX_DIM, .max_h = VT_SIXEL_MAX_DIM, .palette = pal, .registers = 256 };
 
     TestArenaReserve(1 << 20);
     CHECK(TestSixelDecode(STR("\"1;1;500;500!500?"), params, &b) && b.width == 500);
@@ -5862,6 +6115,33 @@ TestArenaLimits(void)
         CHECK(!bad && TestArenasOpen() == open);
     }
 
+    /* What was dropped is only zeroed for those that count on it, also in a new arena. */
+    p = ArenaPushRaw(&a, 1000);
+    memset(p, 0xFF, 1000);
+    ArenaDrop(&a, 16);
+    CHECK(a.used == 16 && ArenaPushRaw(&a, 16) == (void *)(p + 16) && p[16] == 0xFF);
+    CHECK(ArenaPush(&a, 100) == (void *)(p + 32) && p[31] == 0xFF && p[144] == 0xFF);
+    for (size_t i = 32; i < 132; i++) {
+        bad += p[i];
+    }
+    ArenaRewind(&a, 0);
+    CHECK(ArenaPush(&a, 2000) == (void *)p);
+    for (size_t i = 0; i < 2000; i++) {
+        bad += p[i];
+    }
+    memset(p, 0xFF, 2000);
+    ArenaDrop(&a, 0);
+    ArenaRelease(&a);
+    p = ArenaPush(&a, 2000);
+    for (size_t i = 0; i < 2000; i++) {
+        bad += p[i];
+    }
+    CHECK(!bad);
+    ArenaPushRaw(&a, ARENA_KEEP);
+    ArenaDrop(&a, 0);
+    CHECK(!a.used && !a.committed && !a.dirty); /* That much goes back. */
+    ArenaRelease(&a);
+
     /* Rewinding gives much memory back, and little is only zeroed. */
     ArenaRewind(&a, 0);
     CHECK(!a.base);
@@ -7455,6 +7735,11 @@ TestDrawPresent(void)
     f.dirty_h = 0;
     CHECK(DrawPresenterUpdate(&p, dst, &f, 1).kind == SHOWN_NONE);
     CHECK(DrawPresentOrigin(dst, &f).x == 1 && DrawPresentOrigin(dst, &f).w == 2);
+    dst.pixels = NULL; /* The window shows the frame itself. */
+    CHECK(DrawPresenterUpdate(&p, dst, &f, 1).kind == SHOWN_ALL);
+    f.dirty_h = 1;
+    s = DrawPresenterUpdate(&p, dst, &f, 1);
+    CHECK(s.kind == SHOWN_ROWS && s.y == 2 && s.h == 1);
     TestFrameDel(&f);
 }
 
@@ -7661,6 +7946,73 @@ TestDrawPut(test_term *t, uint16_t row, uint16_t col, uint32_t cp)
     g->cursor.col = col;
     g->wrap_pending = false;
     VtPrintCodepoint(t->vt, cp);
+}
+
+/* Whatever changes, what is drawn over the last frame is what a new one has. */
+static void
+TestDrawPartial(type_context *fonts)
+{
+    enum { COLS = 24, ROWS = 7, W = 10, H = 30 };
+    static const uint32_t cps[] = { 'a', 'W', 'j', '_', '|', ' ', 0xE9, 0x301, 0x2500, 0x2588, 0x2592, 0x4E2D, 0x1F600 };
+    static const char *const seqs[] = { "\x1b[4m", "\x1b[4:3m", "\x1b[9m", "\x1b[3m", "\x1b[7m", "\x1b[0m", "\x1b[41m", "\x1b[31;1m",
+                                        "\x1b[2 q", "\x1b[3 q", "\x1b[5 q", "\x1b[?25l", "\x1b[?25h", "\x1b[K", "\x1b[2J", "http://a.bc/d ",
+                                        "\x1b[L", "\x1b[M", "\x1b[3P", "\x1b[2@" };
+    test_term *t = TestDrawTerm(COLS, ROWS, 30);
+    glyphs g = DrawGlyphsOf(fonts, 16);
+    frame f, fresh;
+    selection sel = { 0 };
+    bool moved = false;
+
+    g.baseline += 4; /* No glyph gets to another row: what does stays there until that is drawn too. */
+    VtSetPixelSize(t->vt, W, H, 0, 0);
+    CHECK(TestFrameNew(&f, COLS * W, ROWS * H) && TestFrameNew(&fresh, COLS * W, ROWS * H));
+    for (int step = 0; step < 600; step++) {
+        switch (TestRandom(8)) {
+        case 0:
+            TestDrawFeed(t, "\r\n");
+            break;
+        case 1:
+            VtViewScroll(t->vt, (int32_t)TestRandom(7) - 3);
+            break;
+        case 2:
+            sel = (selection){ 0 };
+            if (!TestRandom(3)) {
+                DrawSelBegin(&sel, (uint16_t)TestRandom(COLS), (uint16_t)TestRandom(ROWS));
+                DrawSelExtend(&sel, (uint16_t)TestRandom(COLS), (uint16_t)TestRandom(ROWS));
+            }
+            break;
+        case 3:
+            TestDrawFeed(t, seqs[TestRandom(sizeof seqs / sizeof *seqs)]);
+            break;
+        case 4:
+            VtCup(t->vt, (uint16_t)(1 + TestRandom(ROWS)), (uint16_t)(1 + TestRandom(COLS)));
+            break;
+        default:
+            for (uint32_t n = 1 + TestRandom(3); n; n--) {
+                VtPrintCodepoint(t->vt, cps[TestRandom(sizeof cps / sizeof *cps)]);
+            }
+            break;
+        }
+        DrawFrame(&f, t->vt, g, sel);
+        moved |= f.pixels != (uint32_t *)f.pixels_memory.base;
+        DrawFrameInvalidate(&fresh);
+        DrawFrameForgetPrev(&fresh);
+        DrawFrame(&fresh, t->vt, g, sel);
+        CHECK(!memcmp(f.pixels, fresh.pixels, (size_t)f.width * f.height * sizeof *f.pixels));
+    }
+    CHECK(moved && f.pixels_memory.used <= (size_t)f.width * f.height * 6 + ARENA_ALIGN);
+
+    /* Far from what changed, not even the same row is drawn. */
+    TestDrawFeed(t, "\x1b[0m\x1b[2J\x1b[?25h\x1b[3;1H");
+    VtViewBottom(t->vt);
+    DrawFrame(&f, t->vt, g, (selection){ 0 });
+    f.pixels[(size_t)(2 * H + 1) * f.width + (COLS - 1) * W] = 0x123456;
+    TestDrawFeed(t, "a");
+    DrawFrame(&f, t->vt, g, (selection){ 0 });
+    CHECK(f.dirty_y == 2 * H && f.dirty_h == H && f.pixels[(size_t)(2 * H + 1) * f.width + (COLS - 1) * W] == 0x123456);
+    TestFrameDel(&f);
+    TestFrameDel(&fresh);
+    TestTermDel(t);
 }
 
 static void
@@ -7976,6 +8328,7 @@ TestDrawFonts(void)
     CHECK(ink[0] > 0 && ink[1] > ink[0]);
     TestFrameDel(&f);
     TestTermDel(t);
+    TestDrawPartial(ctx);
     TestFontsDel(ctx);
     ArenaRelease(&test_files);
     ArenaRelease(&test_glyphs);
@@ -8533,21 +8886,34 @@ TestFileIs(const char *path, const char *want)
     return ok;
 }
 
-/* In a folder of its own, not the one the settings of whoever runs this are in. */
+/* In a folder of its own. A file in any other place would be saved to instead,
+   so whoever runs this has to have theirs out of sight. */
 static void
 TestConfigSave(void)
 {
+    static const char *const vars[] = { "XDG_CONFIG_HOME", "APPDATA", "USERPROFILE", "HOME" };
+    enum { VARS = sizeof vars / sizeof *vars };
     WCHAR temp[MAX_PATH + 1], root[MAX_PATH + 64], wide[MAX_PATH + 128];
-    char dir[1024], path[1200], old_xdg[SPAWN_PATH_MAX];
+    char dir[1024], path[1200], was[VARS][SPAWN_PATH_MAX];
+    bool had[VARS], alone;
+    config_paths paths;
     config old, next;
     str out;
-    bool had = PlatformEnvGet("XDG_CONFIG_HOME", old_xdg, sizeof old_xdg, &out);
 
     CHECK(GetTempPathW(MAX_PATH + 1, temp));
     swprintf(root, MAX_PATH + 64, L"%lsvelocitty-test-%lu", temp, GetCurrentProcessId());
     CHECK(Win32Utf16To8(root, -1, dir, sizeof dir));
-    CHECK(!PlatformEnvSet("XDG_CONFIG_HOME", dir));
     stbsp_snprintf(path, sizeof path, "%s/" CONFIG_REL, dir);
+    for (int i = 0; i < VARS; i++) {
+        had[i] = PlatformEnvGet(vars[i], was[i], sizeof was[i], &out);
+        PlatformEnvSet(vars[i], i ? NULL : dir);
+    }
+    ConfigCandidates(&paths);
+    alone = paths.set[0] && !strcmp(paths.path[0], path) && !paths.set[1] && !paths.set[2] && !paths.set[3];
+    CHECK(alone);
+    if (!alone) {
+        goto restore; /* Before it writes to a real one. */
+    }
 
     ConfigDefault(&old);
     next = old;
@@ -8579,7 +8945,10 @@ TestConfigSave(void)
     CHECK(DeleteFileW(wide));
     swprintf(wide, MAX_PATH + 128, L"%ls\\velocitty", root);
     CHECK(RemoveDirectoryW(wide) && RemoveDirectoryW(root)); /* Nothing else was left in there. */
-    PlatformEnvSet("XDG_CONFIG_HOME", had ? old_xdg : NULL);
+restore:
+    for (int i = 0; i < VARS; i++) {
+        PlatformEnvSet(vars[i], had[i] ? was[i] : NULL);
+    }
 }
 
 static void
@@ -8776,6 +9145,7 @@ main(void)
     TestCsiLimits();
     TestCsiParse();
     TestCsiHelpers();
+    TestGridWrap();
     TestGridReflow();
     TestGridKeepTopOnGrow();
     TestGridCells();
@@ -8873,6 +9243,7 @@ main(void)
     TestDrawPresent();
     TestDrawImageAnchors();
     TestDrawIncremental();
+    TestDrawPartial(NULL);
     TestDrawPlaceholders();
     TestDrawText();
     TestDrawFonts();

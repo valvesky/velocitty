@@ -950,8 +950,11 @@ RingReadSource(ring *r, ring_source source, ring_read_options options, const rin
 {
     uint64_t period = 1000000000ull / (options.hz ? options.hz : 1);
     uint64_t start = PlatformTime();
-    bool idle = false, read_any = false, read_after_idle = false;
+    uint64_t first = 0;  /* When output came. */
+    uint64_t waited = 0; /* When the last wait began. */
+    bool fresh = false, unfed = false, paused = false, whole = true, wanted = options.wanted;
 
+    assert(sink || !options.answer);
     for (;;) {
         size_t cap = 0;
         uint8_t *dest;
@@ -974,50 +977,48 @@ RingReadSource(ring *r, ring_source source, ring_read_options options, const rin
         }
         n = source.read(source.ctx, (char *)dest, cap);
         if (n == PTY_WOULD_BLOCK) {
-            uint64_t elapsed;
+            uint64_t now, end = start + period;
+            bool flooded = false;
+            int timeout;
 
-            if (options.interactive && read_after_idle) {
+            paused = first && !fresh;
+            if (unfed && options.answer) {
+                RingDrain(r, *sink, DRAIN_FRAME);
+                whole = options.answer(options.pump_ctx);
+            }
+            fresh = unfed = false;
+            /* After the output, which somebody may wait for. */
+            if (options.pump && waited) {
+                wanted = options.pump(options.pump_ctx) || wanted;
+                flooded = options.pump_floods && !wanted && PlatformTime() - waited < 200000;
+            }
+            now = PlatformTime();
+            if (options.interactive && whole && (first || wanted)) {
+                end = !first || paused ? options.due : MAX(options.due, first + RING_SETTLE_NS);
+            }
+            if (now >= end) {
                 return 0;
             }
-            if (options.interactive && !read_any) {
-                idle = true;
-            }
-            elapsed = PlatformTime() - start;
-            if (elapsed >= period) {
-                return 0;
-            }
-            if (options.pump) {
-                uint64_t t0 = PlatformTime();
-
-                source.wait(source.ctx, true, RingTimeoutMs(period - elapsed));
-                options.pump(options.pump_ctx);
-                if (options.pump_floods && PlatformTime() - t0 < 200000) {
-                    uint64_t elapsed2 = PlatformTime() - start;
-
-                    if (elapsed2 >= period) {
-                        return 0;
-                    }
-                    source.wait(source.ctx, false, RingTimeoutMs(period - elapsed2));
-                }
-            } else {
-                source.wait(source.ctx, false, RingTimeoutMs(period - elapsed));
-            }
+            timeout = options.interactive && whole && first && !paused ? RING_PAUSE_MS : RingTimeoutMs(end - now);
+            waited = now;
+            source.wait(source.ctx, options.pump && !flooded, timeout);
             continue;
         }
         if (n <= 0) {
             return -1;
         }
-        if (options.interactive) {
-            read_any = true;
-            if (idle) {
-                read_after_idle = true;
-            }
-        }
+        first = first ? first : PlatformTime();
+        fresh = unfed = true;
         if (direct) {
             RingStreamRead(r, (size_t)n);
             continue;
         }
         RingCommitRead(r, (size_t)n);
+        if ((size_t)n <= RING_QUESTION && options.answer) {
+            RingDrain(r, *sink, DRAIN_FRAME);
+            whole = options.answer(options.pump_ctx);
+            unfed = false;
+        }
     }
 }
 

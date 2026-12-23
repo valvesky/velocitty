@@ -20,6 +20,9 @@
 #define RING_DEFAULT_MAX_STREAM    ((size_t)320 * 1024 * 1024)
 #define RING_DEFAULT_CAPACITY      (1024 * 1024)
 #define RING_STREAM_KEEP           ((size_t)1024 * 1024)
+#define RING_PAUSE_MS              1 /* Output that stops for this long has paused. */
+#define RING_SETTLE_NS             4000000u
+#define RING_QUESTION              ((size_t)256) /* A read this short may be one: it is answered before the next. */
 #define RING_UNPACED_HZ            1000000000u
 #define RING_GRAIN                 ((size_t)64 << 10) /* memory is mapped in these */
 
@@ -187,12 +190,17 @@ typedef struct {
     void (*wait)(void *ctx, bool window_events, int timeout_ms);
 } ring_source;
 
+/* A read lasts for 1/hz seconds. An interactive one ends sooner, with something
+   to draw: once due, when output pauses or has come for RING_SETTLE_NS. */
 typedef struct {
     uint32_t hz;
     void    *pump_ctx;
-    void (*pump)(void *ctx);
+    bool (*pump)(void *ctx);   /* True if there is something to draw. */
+    bool (*answer)(void *ctx); /* What has come was fed to the sink: send its replies. False in the middle of a frame. */
     bool     pump_floods;
     bool     interactive;
+    bool     wanted; /* There is something to draw already. */
+    uint64_t due;    /* When the next frame may be drawn, by PlatformTime. */
 } ring_read_options;
 
 /* Memory for a ring has its last bytes twice, so that reads need not wrap:

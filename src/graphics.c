@@ -675,7 +675,7 @@ GraphicsSixelWalk(const bool paint, str body, sixel_params params, bitmap *out)
             have_repeat = false;
             repeat = 1;
             if (bits || !params.transparent) {
-                uint32_t packed, rows;
+                uint32_t packed, rows, end;
 
                 if (y + 6 > h && h < params.max_h) {
                     uint32_t nh = MAX(h * 2, y + 6);
@@ -700,31 +700,29 @@ GraphicsSixelWalk(const bool paint, str body, sixel_params params, bitmap *out)
                 }
                 packed = GraphicsSixelPixel(pal[MIN(color_i, 255)]);
                 rows = h > y ? MIN(h - y, 6) : 0;
-                for (uint32_t k = 0; k < n; k++) {
-                    if (x >= params.max_w) {
-                        break;
-                    }
-                    if (x >= w) {
-                        uint32_t nw = MAX(w * 2, x + 1);
+                end = x + n < x ? UINT32_MAX : x + n;
+                end = MIN(end, params.max_w);
+                if (end > w && end > x) {
+                    uint32_t nw = w;
 
+                    /* As if by one column after the other: how wide it gets can show. */
+                    while (nw < end) {
+                        nw = MAX(nw * 2, MAX(x, nw) + 1);
                         nw = MIN(nw, params.max_w);
-                        if (!GraphicsSixelResize(&out->memory, w, h, nw, h, GraphicsSixelFill(params, pal))) {
-                            return false;
-                        }
-                        w = nw;
                     }
-                    if (bits) {
-                        size_t idx = (size_t)y * w + x;
-
-                        for (uint32_t b = 0; b < rows; b++) {
-                            if ((bits >> b) & 1) {
-                                pix[idx] = packed;
-                            }
-                            idx += w;
-                        }
+                    if (!GraphicsSixelResize(&out->memory, w, h, nw, h, GraphicsSixelFill(params, pal))) {
+                        return false;
                     }
-                    x++;
+                    w = nw;
                 }
+                for (uint32_t left = bits & ((1u << rows) - 1); left; left &= left - 1) {
+                    uint32_t *line = pix + (size_t)(y + (uint32_t)__builtin_ctz(left)) * w;
+
+                    for (uint32_t k = x; k < end; k++) {
+                        line[k] = packed;
+                    }
+                }
+                x = MAX(x, end);
             } else {
                 x = x + n < x ? UINT32_MAX : x + n;
             }
@@ -1560,6 +1558,10 @@ GraphicsKittyStoreMakeRoom(kitty_store *s, size_t bytes, uint32_t protect, bool 
             if (!found) {
                 victim = img->id;
                 found = true;
+            }
+            /* Both are oldest first, so that is mostly where its placement is. */
+            if (i < s->placements_len && s->placements[i].image_id == img->id) {
+                continue;
             }
             if (!GraphicsKittyStoreHasPlacement(s, img->id)) {
                 victim = img->id;

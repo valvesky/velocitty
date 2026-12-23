@@ -602,18 +602,6 @@ DrawSelCoversRow(const selection *s, uint16_t row, uint16_t cols)
     return row >= lo.row && row <= hi.row;
 }
 
-static bool
-DrawSelOverlapsRows(const selection *s, uint16_t start, uint16_t end, uint16_t cols)
-{
-    sel_point lo, hi;
-
-    if (!s->on || start >= end) {
-        return false;
-    }
-    DrawSelBounds(s, cols, &lo, &hi);
-    return lo.row < end && hi.row >= start;
-}
-
 static sel_point
 DrawSelClampPoint(const vt_state *vt, uint16_t col, uint16_t row)
 {
@@ -1194,8 +1182,9 @@ DrawFrameResize(frame *f, uint32_t width, uint32_t height)
     if (width == f->width && height == f->height) {
         return;
     }
-    /* What is there stays, to be drawn over, unless it is much too large. */
-    if (size < f->pixels_memory.used / 2) {
+    /* What is there stays, to be drawn over, unless it is much too large. Half of it
+       again is for scrolling. */
+    if (size < f->pixels_memory.used / 3) {
         ArenaRewind(&f->pixels_memory, 0);
     }
     ArenaGrow(&f->pixels_memory, size);
@@ -1394,46 +1383,43 @@ DrawMarkDirtyStrip(frame *f, uint16_t row, uint32_t cell_h)
 }
 
 static bool
-DrawRunUniformBg(const vt_state *vt, uint16_t start, uint16_t end, uint32_t *out)
+DrawRowUniformBg(const vt_state *vt, const cell *line, draw_run cols, uint32_t *out)
 {
     const styles *st = vt->styles;
     bool rev = vt->flags.reverse;
     style_id id;
     uint32_t bg;
 
-    assert(start < end);
-    id = VtRowCells(vt, start)[0].style;
+    assert(cols.start < cols.end);
+    id = line[cols.start].style;
     bg = ColorPack(DrawEffectiveBg(GridStylesGet(st, id), rev));
-    for (uint16_t r = start; r < end; r++) {
-        const cell *line = VtRowCells(vt, r);
-
-        for (uint16_t c = 0; c < vt->cols; c++) {
-            if (line[c].style == id) {
-                continue;
-            }
-            if (ColorPack(DrawEffectiveBg(GridStylesOf(st, line[c]), rev)) != bg) {
-                return false;
-            }
-            id = line[c].style;
+    for (uint16_t c = cols.start; c < cols.end; c++) {
+        if (line[c].style == id) {
+            continue;
         }
+        if (ColorPack(DrawEffectiveBg(GridStylesOf(st, line[c]), rev)) != bg) {
+            return false;
+        }
+        id = line[c].style;
     }
     *out = bg;
     return true;
 }
 
 static void
-DrawPaintBg(frame *f, const vt_state *vt, const cell *line, uint16_t row, uint32_t cell_w, uint32_t cell_h, const selection *sel)
+DrawPaintBg(frame *f, const vt_state *vt, const cell *line, uint16_t row, draw_run span, uint32_t cell_w, uint32_t cell_h,
+            const selection *sel)
 {
     uint32_t y0 = (uint32_t)row * cell_h;
-    uint16_t cols = vt->cols, c = 0;
+    uint16_t cols = vt->cols, c = span.start;
     const styles *st = vt->styles;
 
-    while (c < cols) {
+    while (c < span.end) {
         bool in_sel = DrawSelContains(sel, c, row, cols);
         uint32_t bg = ColorPack(DrawPaintColors(vt, GridStylesOf(st, line[c]), in_sel).bg);
         uint16_t n = 1;
 
-        for (; c + n < cols; n++) {
+        for (; c + n < span.end; n++) {
             bool next_sel = DrawSelContains(sel, c + n, row, cols);
 
             if (line[c + n].style == line[c].style && next_sel == in_sel) {
@@ -1449,20 +1435,17 @@ DrawPaintBg(frame *f, const vt_state *vt, const cell *line, uint16_t row, uint32
 }
 
 static void
-DrawFillRun(frame *f, const vt_state *vt, uint16_t start, uint16_t end, uint32_t cell_w, uint32_t cell_h, const selection *sel)
+DrawFillRow(frame *f, const vt_state *vt, uint16_t row, draw_run cols, uint32_t cell_w, uint32_t cell_h, const selection *sel)
 {
+    const cell *line = VtRowCells(vt, row);
     uint32_t bg;
 
-    if (!DrawSelOverlapsRows(sel, start, end, vt->cols) && DrawRunUniformBg(vt, start, end, &bg)) {
-        DrawFillRect(f, 0, (uint32_t)start * cell_h, f->width, (uint32_t)(end - start) * cell_h, bg);
+    if (!DrawSelCoversRow(sel, row, vt->cols) && DrawRowUniformBg(vt, line, cols, &bg)) {
+        DrawFillRect(f, cols.start * cell_w, row * cell_h, (uint32_t)(cols.end - cols.start) * cell_w, cell_h, bg);
     } else {
-        for (uint16_t r = start; r < end; r++) {
-            DrawPaintBg(f, vt, VtRowCells(vt, r), r, cell_w, cell_h, sel);
-        }
+        DrawPaintBg(f, vt, line, row, cols, cell_w, cell_h, sel);
     }
-    for (uint16_t r = start; r < end; r++) {
-        DrawMarkDirtyStrip(f, r, cell_h);
-    }
+    DrawMarkDirtyStrip(f, row, cell_h);
 }
 
 static bool
@@ -1547,14 +1530,27 @@ DrawScrollDelta(const vt_state *vt, const cell *prev, size_t prev_len, uint16_t 
 static void
 DrawShiftPixels(frame *f, uint32_t px_rows, draw_shift dir)
 {
-    size_t strip = (size_t)px_rows * f->width, len = (size_t)f->width * f->height, n = len - strip;
+    size_t strip = (size_t)px_rows * f->width, len = (size_t)f->width * f->height, n = len - strip, room;
+    uint32_t *lo, *hi, *to;
 
+    /* The frame moves over the pixels, which stay, until it gets to an end of its memory. */
     assert(strip < len);
+    ArenaGrow(&f->pixels_memory, (len + len / 2) * sizeof *f->pixels);
+    room = f->pixels_memory.used / sizeof *f->pixels - len;
+    lo = (uint32_t *)f->pixels_memory.base;
+    hi = lo + room;
     if (dir == DRAW_SHIFT_UP) {
-        memmove(f->pixels, f->pixels + strip, n * sizeof *f->pixels);
+        to = strip <= (size_t)(hi - f->pixels) ? f->pixels + strip : lo;
+        if (to == lo) {
+            memmove(to, f->pixels + strip, n * sizeof *f->pixels);
+        }
     } else {
-        memmove(f->pixels + strip, f->pixels, n * sizeof *f->pixels);
+        to = strip <= (size_t)(f->pixels - lo) ? f->pixels - strip : hi;
+        if (to == hi) {
+            memmove(to + strip, f->pixels, n * sizeof *f->pixels);
+        }
     }
+    f->pixels = to;
 }
 
 static void
@@ -1934,7 +1930,7 @@ DrawBlitColorGlyph(frame *f, const glyph *g, const uint32_t *atlas, uint32_t atl
 }
 
 static inline __attribute__((always_inline)) void
-DrawBlitCover8(uint32_t *dst, const uint8_t *src, simd_u32x8 fg_v, simd_u32x8 bg_v)
+DrawBlitCover8(uint32_t *dst, const uint8_t *src, simd_u32x8 mask, simd_u32x8 fg_v, simd_u32x8 bg_v)
 {
     typedef uint8_t u8x8 __attribute__((vector_size(8)));
     uint64_t bits;
@@ -1945,12 +1941,8 @@ DrawBlitCover8(uint32_t *dst, const uint8_t *src, simd_u32x8 fg_v, simd_u32x8 bg
     if (bits == 0) {
         return;
     }
-    if (bits == ~0ull) {
-        memcpy(dst, &fg_v, sizeof fg_v);
-        return;
-    }
-    memcpy(&c8, &bits, 8);
-    t = __builtin_convertvector(c8, simd_u32x8);
+    memcpy(&c8, src, 8); /* Not from bits: that is by way of the stack, and slow. */
+    t = __builtin_convertvector(c8, simd_u32x8) & mask;
     memcpy(&dest, dst, sizeof dest);
     out = ColorMixVec(bg_v, fg_v, t);
     full = (simd_u32x8)(t == 255);
@@ -1964,19 +1956,30 @@ static void
 DrawBlitGlyph(frame *f, const glyph *g, const uint8_t *atlas, uint32_t atlas_w, int32_t ox, int32_t oy, uint32_t fg, uint32_t bg, clip c)
 {
     simd_u32x8 fg_v = { fg, fg, fg, fg, fg, fg, fg, fg }, bg_v = { bg, bg, bg, bg, bg, bg, bg, bg };
+    simd_u32x8 all = ~(simd_u32x8){ 0 }, last;
     draw_glyph_rect r;
+    uint32_t full;
+    bool tail;
 
     if (!DrawGlyphRect(g, ox, oy, c, &r)) {
         return;
     }
     assert(r.ax + r.w <= atlas_w);
+    /* The last pixels go as eight too if there are as many: those past the end stay. */
+    full = r.w / 8 * 8;
+    tail = full < r.w && r.ax + full + 8 <= atlas_w && r.x + full + 8 <= f->width;
+    last = (simd_u32x8)((simd_u32x8){ 0, 1, 2, 3, 4, 5, 6, 7 } < r.w - full);
     for (uint32_t row = 0; row < r.h; row++) {
         const uint8_t *src = atlas + (size_t)(r.ay + row) * atlas_w + r.ax;
         uint32_t *dst = f->pixels + (size_t)(r.y + row) * f->width + r.x;
         uint32_t col = 0;
 
         for (; col + 8 <= r.w; col += 8) {
-            DrawBlitCover8(dst + col, src + col, fg_v, bg_v);
+            DrawBlitCover8(dst + col, src + col, all, fg_v, bg_v);
+        }
+        if (tail) {
+            DrawBlitCover8(dst + col, src + col, last, fg_v, bg_v);
+            continue;
         }
         for (; col < r.w; col++) {
             uint32_t cover = src[col];
@@ -2056,10 +2059,16 @@ DrawBoxChar(frame *f, uint32_t cp, style st, uint32_t x0, uint32_t y0, uint32_t 
                                       (st.attrs & ATTR_BOLD) != 0);
 }
 
+static bool
+DrawClipHolds(clip c, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h)
+{
+    return c.x0 <= (int32_t)x0 && c.x1 >= (int32_t)(x0 + w) && c.y0 <= (int32_t)y0 && c.y1 >= (int32_t)(y0 + h);
+}
+
 static void
 DrawNoFontBox(frame *f, uint32_t x0, uint32_t y0, uint32_t cell_w, uint32_t cell_h, uint32_t fg, clip c)
 {
-    if (c.y0 > (int32_t)y0 || c.y1 < (int32_t)(y0 + cell_h) || cell_w <= 2 || cell_h <= 2) {
+    if (!DrawClipHolds(c, x0, y0, cell_w, cell_h) || cell_w <= 2 || cell_h <= 2) {
         return;
     }
     for (uint32_t y = 1; y + 1 < cell_h; y++) {
@@ -2133,18 +2142,19 @@ DrawBlitLine(frame *f, const vt_state *vt, const cell *line, uint16_t row, uint3
 {
     uint32_t y0 = (uint32_t)row * cell_h, row_base = (uint32_t)row * vt->cols;
     uint16_t cols = vt->cols;
+    uint16_t first = NumSatSub16((uint16_t)((uint32_t)c.x0 / cell_w), DRAW_REACH);
+    uint32_t end = MIN((uint32_t)c.x1 / cell_w + DRAW_REACH, cols);
     const styles *styles = vt->styles;
-    bool full_h = c.y0 <= (int32_t)y0 && c.y1 >= (int32_t)(y0 + cell_h);
     draw_placeholder left;
     bool has_left = false;
     uint16_t li = 0;
 
-    for (uint16_t col = 0; col < cols; col++) {
+    for (uint16_t col = first; col < end; col++) {
         cell ce = line[col];
         uint32_t x0 = (uint32_t)col * cell_w, idx, fg, bg;
         style st;
         draw_colors painted;
-        bool in_link;
+        bool in_link, whole;
 
         if (ce.codepoint < 0x20 || ce.codepoint == 0x7F) {
             has_left = false;
@@ -2194,12 +2204,13 @@ DrawBlitLine(frame *f, const vt_state *vt, const cell *line, uint16_t row, uint3
             li++;
         }
         in_link = li < links->n && links->spans[li].lo <= idx;
-        if ((GridAttrsUnderline(st.attrs) != UNDERLINE_NONE || (st.attrs & ATTR_LINK) || in_link) && full_h) {
+        whole = DrawClipHolds(c, x0, y0, cell_w, cell_h);
+        if ((GridAttrsUnderline(st.attrs) != UNDERLINE_NONE || (st.attrs & ATTR_LINK) || in_link) && whole) {
             uint32_t ul = st.attrs & ATTR_UL_COLOR ? ColorPack((color){ st.ul.r, st.ul.g, st.ul.b, 255 }) : fg;
 
             DrawUnderline(f, x0, y0, cell_w, cell_h, ul, GridAttrsUnderline(st.attrs));
         }
-        if ((st.attrs & ATTR_STRIKETHROUGH) && full_h) {
+        if ((st.attrs & ATTR_STRIKETHROUGH) && whole) {
             DrawStrikethrough(f, x0, y0, cell_w, cell_h, baseline, fg);
         }
     }
@@ -2290,6 +2301,33 @@ DrawDebugOverlay(frame *f, const vt_state *vt, uint32_t cell_w, uint32_t cell_h,
     }
 }
 
+/* The columns that are to be drawn anew for the cells of a row that changed, and for
+   the cursor. Nothing if it is all the same. */
+static draw_run
+DrawChangedCols(const frame *f, const cell *line, uint16_t row, uint16_t cols, bool changed, cursor cur, bool cur_on)
+{
+    const cell *prev = f->prev + (size_t)row * cols;
+    uint16_t lo = cols, hi = 0;
+
+    if (changed) {
+        for (lo = 0; lo < cols && !memcmp(&line[lo], &prev[lo], sizeof *line);) {
+            lo++;
+        }
+        for (hi = cols; hi > lo && !memcmp(&line[hi - 1], &prev[hi - 1], sizeof *line);) {
+            hi--;
+        }
+    }
+    if (f->prev_cursor_on && f->prev_cursor.row == row) {
+        lo = MIN(lo, f->prev_cursor.col);
+        hi = MAX(hi, f->prev_cursor.col + 1);
+    }
+    if (cur_on && cur.row == row) {
+        lo = MIN(lo, cur.col);
+        hi = MAX(hi, cur.col + 1);
+    }
+    return lo < hi ? (draw_run){ NumSatSub16(lo, DRAW_REACH), (uint16_t)MIN(hi + DRAW_REACH, cols) } : (draw_run){ 0 };
+}
+
 static void
 DrawFramePaint(frame *f, const vt_state *vt, glyphs gl, const selection *sel)
 {
@@ -2298,13 +2336,14 @@ DrawFramePaint(frame *f, const vt_state *vt, glyphs gl, const selection *sel)
     bool have_prev, cur_on, style_changed, img_changed, use_bits, tracked = rows <= DRAW_MAX_ROWS, overlay_on, paint_all;
     cursor cur = VtCursorCell(vt);
     cursor_style cstyle = VtCursorStyle(vt);
+    draw_run spans[DRAW_MAX_ROWS];
     bool img_rows[DRAW_MAX_ROWS] = { 0 }, changed[DRAW_MAX_ROWS], wraps[DRAW_MAX_ROWS] = { 0 }, paint_buf[DRAW_MAX_ROWS] = { 0 };
     uint32_t link_rows[DRAW_MAX_ROWS] = { 0 };
     uint8_t img_which = vt->which;
     int64_t img_base = VtImageBase(vt);
     uint64_t img_sig;
     int32_t scroll = 0, erased_row = -1;
-    uint16_t exposed, exposed_lo, exposed_hi;
+    uint16_t exposed_lo = 0, exposed_hi = 0; /* rows that scrolled in: there are no pixels of them yet */
     link_set links;
     draw_run runs[256];
 
@@ -2328,14 +2367,10 @@ DrawFramePaint(frame *f, const vt_state *vt, glyphs gl, const selection *sel)
         scroll = DrawScrollDelta(vt, f->prev, f->prev_len, cols, rows);
     }
     img_changed = !have_prev || img_sig != f->prev_img_sig || img_which != f->prev_img_which || img_base - f->prev_img_base != scroll;
-    exposed = 0;
-    if (img_sig != 0) {
-        uint32_t a = (uint32_t)(scroll < 0 ? -scroll : scroll);
-
-        exposed = (uint16_t)MIN(a, rows);
+    if (scroll != 0) {
+        exposed_lo = scroll > 0 ? (uint16_t)(rows - scroll) : 0;
+        exposed_hi = scroll > 0 ? rows : (uint16_t)-scroll;
     }
-    exposed_lo = scroll > 0 ? rows - exposed : 0;
-    exposed_hi = scroll > 0 ? rows : exposed;
     if (scroll != 0 && f->prev_cursor_on) {
         cursor pc = f->prev_cursor;
 
@@ -2387,10 +2422,16 @@ DrawFramePaint(frame *f, const vt_state *vt, glyphs gl, const selection *sel)
                               (int32_t)r == erased_row;
             bool shifted_sel = scroll != 0 && shifted >= 0 && shifted < rows && DrawSelCoversRow(&f->prev_sel, (uint16_t)shifted, cols);
             bool sel_row = DrawSelCoversRow(sel, r, cols) || DrawSelCoversRow(&f->prev_sel, r, cols) || shifted_sel;
-            bool img_row = (r >= exposed_lo && r < exposed_hi) || (img_changed && (img_rows[r] || f->prev_img_rows[r]));
+            bool exposed = r >= exposed_lo && r < exposed_hi;
+            bool img_row = img_changed && (img_rows[r] || f->prev_img_rows[r]);
             bool link_row = link_rows[r] != f->prev_link_rows[r];
 
-            paint_buf[r] = cursor_row || sel_row || img_row || link_row || changed[r];
+            paint_buf[r] = cursor_row || sel_row || exposed || img_row || link_row || changed[r];
+            spans[r] = (draw_run){ 0, cols };
+            if (paint_buf[r] && have_prev && scroll == 0 && img_sig == 0 && !sel_row && !img_row && !link_row) {
+                spans[r] = DrawChangedCols(f, VtRowCells(vt, r), r, cols, changed[r], cur, cur_on);
+                paint_buf[r] = spans[r].start < spans[r].end;
+            }
         }
     }
     for (uint16_t r = 0; r < rows;) {
@@ -2412,12 +2453,21 @@ DrawFramePaint(frame *f, const vt_state *vt, glyphs gl, const selection *sel)
         runs[nruns++] = (draw_run){ start, r };
     }
     for (uint16_t ri = 0; ri < nruns; ri++) {
-        draw_run run = runs[ri];
+        draw_run run = runs[ri], span = { paint_all ? 0 : cols, paint_all ? cols : 0 };
         uint32_t y0 = (uint32_t)run.start * cell_h, y1 = (uint32_t)run.end * cell_h;
-        clip c = { 0, (int32_t)y0, (int32_t)f->width, (int32_t)y1 };
+        clip c;
 
-        DrawFillRun(f, vt, run.start, run.end, cell_w, cell_h, sel);
+        for (uint16_t r = run.start; !paint_all && r < run.end; r++) {
+            span.start = MIN(span.start, spans[r].start);
+            span.end = MAX(span.end, spans[r].end);
+        }
+        c = (clip){ (int32_t)(span.start * cell_w), (int32_t)y0, (int32_t)(span.end * cell_w), (int32_t)y1 };
+
         for (int32_t gr = (int32_t)run.start - 1; gr <= (int32_t)run.end; gr++) {
+            /* Only as far ahead as glyphs reach, for them to find the row in the cache. */
+            if (gr + 1 < run.end) {
+                DrawFillRow(f, vt, (uint16_t)(gr + 1), span, cell_w, cell_h, sel);
+            }
             if (gr < 0 || gr >= rows) {
                 continue;
             }
@@ -2429,7 +2479,7 @@ DrawFramePaint(frame *f, const vt_state *vt, glyphs gl, const selection *sel)
                 memcpy(f->prev + (size_t)rr * cols, VtRowCells(vt, rr), (size_t)cols * sizeof *f->prev);
             }
         }
-        if (cur_on && cur.row >= run.start && cur.row < run.end) {
+        if (cur_on && cur.row >= run.start && cur.row < run.end && cur.col >= span.start && cur.col < span.end) {
             DrawPaintCursor(f, cur.col, cur.row, cell_w, cell_h, cstyle);
         }
         if (img_sig != 0) {
@@ -2481,6 +2531,9 @@ DrawPresentFill(present_target t, const frame *f, uint32_t bg)
 {
     present_origin o = DrawPresentOrigin(t, f);
 
+    if (!t.pixels) {
+        return;
+    }
     if (o.x == 0 && o.y == 0 && o.w == t.width && o.w == f->width && o.h == t.height && o.h == f->height && t.stride == f->width) {
         memcpy(t.pixels, f->pixels, (size_t)f->width * f->height * sizeof *f->pixels);
         return;
@@ -2504,6 +2557,7 @@ DrawPresentFill(present_target t, const frame *f, uint32_t bg)
     }
 }
 
+/* Without pixels in dst, this only tells what changed. */
 static shown
 DrawPresenterUpdate(presenter *p, present_target dst, const frame *f, uint32_t bg)
 {
@@ -2523,7 +2577,7 @@ DrawPresenterUpdate(presenter *p, present_target dst, const frame *f, uint32_t b
     o = DrawPresentOrigin(dst, f);
     rows = o.h > dy ? o.h - dy : 0;
     rows = MIN(dh, rows);
-    for (uint32_t y = 0; y < rows; y++) {
+    for (uint32_t y = 0; dst.pixels && y < rows; y++) {
         memcpy(dst.pixels + (size_t)(dy + y + o.y) * dst.stride + o.x, f->pixels + (size_t)(dy + y) * f->width, (size_t)o.w * sizeof *f->pixels);
     }
     return (shown){ SHOWN_ROWS, o.y + dy, rows };

@@ -1004,15 +1004,58 @@ GridMapAnchors(grid_anchor *as, size_t na, size_t index, size_t old_width, uint3
     }
 }
 
+/* How many cells there are, of n, before one that is wide or the rest of one. The
+   first of those not among the n is looked at too if there is more. */
+static size_t
+GridNarrowCells(const cell *cells, size_t n, bool more)
+{
+    size_t k = 0;
+
+    while (k < n && cells[k].codepoint) {
+        k++;
+    }
+    return k && (k < n || more) && !cells[k].codepoint ? k - 1 : k;
+}
+
+/* The first cell from i on that something is anchored to, or len. */
+static size_t
+GridNextAnchor(const grid_anchor *as, size_t na, size_t i, size_t len)
+{
+    size_t next = len;
+
+    for (size_t k = 0; k < na; k++) {
+        if (as[k].offset >= 0 && (size_t)as[k].offset >= i) {
+            next = MIN(next, (size_t)as[k].offset);
+        }
+    }
+    return next;
+}
+
 static void
 GridWrapLogical(grid_reflow *o, const cell *logical, size_t len, grid_anchor *as, size_t na)
 {
     cell *row = GridReflowRow(o);
     uint16_t col = 0;
+    size_t anchor = GridNextAnchor(as, na, 0, len);
 
     for (size_t i = 0; i < len; i++) {
-        bool wide = i + 1 < len && logical[i + 1].codepoint == 0;
-        uint16_t width = wide && o->cols >= 2 ? 2 : 1;
+        size_t room, n;
+        bool wide;
+        uint16_t width;
+
+        if (i > anchor) {
+            anchor = GridNextAnchor(as, na, i, len);
+        }
+        room = MIN(anchor - i, (size_t)(o->cols - col));
+        n = GridNarrowCells(logical + i, room, i + room < len);
+        if (n) {
+            memcpy(row + col, logical + i, n * sizeof *row);
+            col += (uint16_t)n;
+            i += n - 1;
+            continue;
+        }
+        wide = i + 1 < len && logical[i + 1].codepoint == 0;
+        width = wide && o->cols >= 2 ? 2 : 1;
 
         if (logical[i].codepoint == 0) {
             GridMapAnchors(as, na, i, 1, o->rows, (uint16_t)MIN(col, o->cols - 1u), 1);

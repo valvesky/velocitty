@@ -177,9 +177,9 @@ typedef struct {
 } glyph_stats;
 
 typedef struct {
-    uint8_t *bytes;
-    size_t   len;
-    uint32_t index;
+    const uint8_t *bytes;
+    size_t         len;
+    uint32_t       index;
 } loaded_font;
 
 /* Reads the file into files, even if it fails. */

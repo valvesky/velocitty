@@ -1,0 +1,125 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Velocitty - Benchmarking</title>
+    <link rel="stylesheet" href="style.css">
+    <link rel="icon" href="sprite.png">
+</head>
+<body>
+    <nav>
+        <b>Velocitty</b>
+        <ul>
+            <li><a href="index.html">Home</a></li>
+        </ul>
+        <b>Docs</b>
+        <ul>
+            <li><a href="keybinds.html">Keybinds</a></li>
+            <li><a href="config.html">Configuration</a></li>
+            <li><a href="benchmarking_categories.html" aria-current="page">Benchmarking</a>
+                <ul>
+                    <li><a href="#usage">Example Usage</a></li>
+                    <li><a href="#results">Reading the Results</a></li>
+                </ul>
+            </li>
+        </ul>
+        <b>Design notes</b>
+        <ul>
+            <li><a href="design-1.3.1.html">Velocitty 1.3.1</a></li>
+            <li><a href="design-1.3.html">Velocitty 1.3</a></li>
+        </ul>
+        <b>Links</b>
+        <ul>
+            <li><a href="https://github.com/valvesky/velocitty">GitHub</a></li>
+            <li><a href="https://github.com/valvesky/velocitty/releases">Releases</a></li>
+        </ul>
+    </nav>
+    <main>
+        <h1>Benchmarking</h1>
+        <p>Velocitty comes with its own benchmarking tool: <code>velocitty-bench</code>. It can be used to run several
+        kinds of benchmarks, including benchmarking other terminals by dumping several kinds of workloads into
+        them, or making precise clock-based, parsing-only benchmarks against previous versions of Velocitty.</p>
+
+        <h2 id="usage">Example Usage</h2>
+        <p>Build it first:</p>
+<pre><code>./build bench</code></pre>
+
+        <p>Here is how you can benchmark any terminal. Run this inside it:</p>
+<pre><code>velocitty-bench +terminal</code></pre>
+
+        <p>Here is how you can benchmark Velocitty against itself. Save the results of the old version, then
+        compare the new one to them:</p>
+<pre><code>velocitty-bench parse --save=before
+velocitty-bench parse --compare=before</code></pre>
+
+        <p>Here is how you can benchmark multiple terminals at the same time. Each is a name and the command
+        that runs a program in it:</p>
+<pre><code>velocitty-bench +versus "velocitty=velocitty -e" "xterm=xterm -e"</code></pre>
+
+        <p>See <code>velocitty-bench --help</code> for every option.</p>
+
+        <h2 id="results">Reading the Results</h2>
+        <p>It's important to make fair comparisons when benchmarking several programs. Make sure the computer is
+        at a steady clock rate and running under the same conditions across benchmarks. <code>+versus</code> prints the
+        range of clock rates it saw, and warns if they were too uneven. <code>--rest=10</code> gives a hot laptop ten
+        seconds to cool down before each launch.</p>
+
+        <p class="warning"><b>Not all terminal emulators are created equal!</b> Due to the lack of a solid standard for
+        terminal emulation, terminals can have wildly different feature sets, so it may be wise to check the
+        <code>$TERM</code> variable and the <code>terminfo</code> associated with each terminal.</p>
+
+        <p>With that aside, there are two kinds of results.</p>
+
+        <h3 id="integrated">Integrated benchmarks</h3>
+        <p><code>+terminal</code> and <code>+versus</code> measure wall-clock time through the whole stack: the pty, the parser and
+        the renderer.</p>
+<pre><code>PARSE
+case         velocitty_ms          wt_ms
+----------------------------------------
+ascii               81.89          83.32
+grapheme           148.87         231.84
+kitty               97.82              -</code></pre>
+        <ul>
+            <li>Each number is a median, and lower is better.</li>
+            <li>In a terminal, green and red mark what is faster or slower than the first terminal. Without a
+            color, the difference is under 5% or could be noise.</li>
+            <li>A <code>-</code> means that the terminal wasn't measured, for example because it can't show that kind of image.</li>
+        </ul>
+        <table>
+            <tr><th>Category</th><th>Measures</th></tr>
+            <tr><td><code>startup</code></td><td>Launch to first output (<code>+versus</code> only)</td></tr>
+            <tr><td><code>parse</code></td><td>Write to the end of each workload, until the terminal has read it all</td></tr>
+            <tr><td><code>render</code></td><td>Write to visible pixel (Windows only)</td></tr>
+            <tr><td><code>latency</code></td><td>Round trip of a status query</td></tr>
+            <tr><td><code>memory</code></td><td>Private memory of the process (<code>+versus</code> only)</td></tr>
+        </table>
+
+        <h3 id="cycles">Clock-cycle benchmarks</h3>
+        <p>Without <code>+terminal</code> or <code>+versus</code>, Velocitty's code runs in isolation, with no pty and no window. The cost
+        is in clock cycles, which depend far less on the clock rate than time does.</p>
+<pre><code>PARSE
+case              time      MiB/s  cycles/byte   spread   change
+----------------------------------------------------------------
+csi           10.95 ms       91.4        39.05    10.0%    +1.7%
+escape        866.2 us     1157.1         2.99     1.5%   -17.9%  faster</code></pre>
+        <ul>
+            <li>Compare the cycles, not the time or the MiB/s. Half of the runs are within the <code>spread</code>.</li>
+            <li><code>change</code> is in cycles, since the saved results, so negative is better. Without
+            <code>faster</code> or <code>slower</code> after it, the change could be noise.</li>
+        </ul>
+        <table>
+            <tr><th>Category</th><th>Measures</th></tr>
+            <tr><td><code>parse</code></td><td>The parser alone</td></tr>
+            <tr><td><code>flood</code></td><td>The parser, skipping output that is gone before it can be seen</td></tr>
+            <tr><td><code>frame</code></td><td>Parsing and drawing one frame, and copying it to the window on Linux</td></tr>
+            <tr><td><code>render</code></td><td>Drawing one frame after a change</td></tr>
+            <tr><td><code>glyph</code></td><td>Glyph lookup and rasterization</td></tr>
+            <tr><td><code>startup</code></td><td>Each stage of the launch, in time. Compare with <code>--against=path/to/old/velocitty</code></td></tr>
+        </table>
+
+        <footer><a href="https://github.com/valvesky/velocitty">GitHub</a> - <a href="https://github.com/valvesky/velocitty/blob/main/LICENSE">MIT license</a> -
+        Icons by <a href="https://fontawesome.com/license/free">Font Awesome</a></footer>
+    </main>
+</body>
+</html>
