@@ -20,6 +20,9 @@ static int test_alloc_calls;
 static bool test_fail_allocs;
 static long test_alloc_budget = -1;
 
+/* How much an arena can hold: tests lower it to have them run out. */
+static size_t test_arena_reserve = (size_t)64 << 30;
+
 static bool
 TestAllocFails(void)
 {
@@ -85,6 +88,9 @@ TestFree(void *p)
 #define realloc(p, size) TestRealloc(p, size)
 #define free(p)          TestFree(p)
 #define main             VelocittyMain
+#include "../src/allocators.h"
+#undef ARENA_RESERVE
+#define ARENA_RESERVE test_arena_reserve
 #include "../src/main.c"
 #undef main
 #undef malloc
@@ -103,6 +109,80 @@ TestCheck(int ok, const char *what, int line)
     }
     test_failed++;
     fprintf(stderr, "FAIL tests/run.c:%d: %s\n", line, what);
+}
+
+/* Let arenas hold no more than size, and forget the spare ones. */
+static void
+TestArenaReserve(size_t size)
+{
+    arena spare;
+
+    while (ArenaTakeSpare(&spare)) {
+        PlatformMemoryRelease(spare.base, spare.size);
+    }
+    test_arena_reserve = size;
+}
+
+/* The arenas there are of the size that new ones get. */
+static size_t
+TestArenasOpen(void)
+{
+#if defined(_WIN32)
+    MEMORY_BASIC_INFORMATION m;
+    const void *base = NULL;
+    size_t n = 0, size = 0;
+
+    TestArenaReserve(test_arena_reserve);
+    for (uint8_t *at = NULL; VirtualQuery(at, &m, sizeof m); at = (uint8_t *)m.BaseAddress + m.RegionSize) {
+        if (m.State == MEM_FREE || m.AllocationBase != base) {
+            n += size == test_arena_reserve;
+            size = 0;
+        }
+        if (m.State != MEM_FREE) {
+            base = m.AllocationBase;
+            size += m.RegionSize;
+        }
+    }
+    return n + (size == test_arena_reserve);
+#else
+    static size_t first;
+    size_t pages = 0, grown;
+    FILE *file;
+
+    TestArenaReserve(test_arena_reserve);
+    file = fopen("/proc/self/statm", "r");
+    if (!file || fscanf(file, "%zu", &pages) != 1) {
+        pages = 0;
+    }
+    if (file) {
+        fclose(file);
+    }
+    first = first ? first : pages;
+    grown = pages > first ? (pages - first) * (size_t)sysconf(_SC_PAGESIZE) : 0;
+    return (grown + ((size_t)32 << 30)) / ((size_t)64 << 30);
+#endif
+}
+
+static arena
+TestArenaOf(const void *data, size_t n)
+{
+    arena a = { 0 };
+
+    memcpy(ArenaPush(&a, n), data, n);
+    return a;
+}
+
+static uint8_t *
+TestUnb64Str(str s, size_t *n)
+{
+    uint8_t *out = TestMalloc(s.len / 4 * 3 + 3);
+
+    *n = SimdBase64DecodeText(s, out);
+    if (*n == SIZE_MAX) {
+        TestFree(out);
+        return NULL;
+    }
+    return out;
 }
 
 static void
@@ -635,7 +715,7 @@ TestCsiHelpers(void)
     CHECK(!CsiRegionOf(10, 5, 24, &r));
     CHECK(!CsiRegionOf(1, 25, 24, &r));
     CHECK(CsiParam(p, 2, 0, 9) == 9 && CsiParam(p, 2, 1, 9) == 7 && CsiParam(p, 2, 2, 9) == 9);
-    CHECK(CsiSat16(70000) == 65535 && CsiSat16(12) == 12);
+    CHECK(NumSat16(70000) == 65535 && NumSat16(12) == 12);
 }
 
 
@@ -649,6 +729,27 @@ TestGridWrite(grid *g, uint16_t row, uint16_t col, uint32_t cp)
     *GridCellPtr(g, row, col) = (cell){ cp, id };
 }
 
+/* The arena its lines are in is kept right before them. */
+static void
+TestGridNew(grid *g, uint16_t cols, uint16_t rows, uint32_t scrollback, styles *s, uint8_t slot)
+{
+    arena memory = { 0 };
+    arena *kept = ArenaPush(&memory, sizeof *kept);
+
+    memset(g, 0, sizeof *g);
+    GridPlaceInMemory((grid_params){ .cols = cols, .rows = rows, .scrollback = scrollback, .styles = s, .slot = slot }, g, &memory);
+    *kept = memory;
+    CHECK((uint8_t *)kept == g->lines[0].base - ARENA_COMMIT);
+}
+
+static void
+TestGridDel(grid *g)
+{
+    arena memory = *(arena *)(g->lines[0].base - ARENA_COMMIT);
+
+    ArenaRelease(&memory);
+}
+
 static bool
 TestCursorIs(cursor c, uint16_t row, uint16_t col)
 {
@@ -658,20 +759,21 @@ TestCursorIs(cursor c, uint16_t row, uint16_t col)
 static void
 TestGridReflow(void)
 {
-    styles *s = GridStylesCreate();
+    arena memory = { 0 };
+    styles *s = GridStylesPlaceInMemory(&memory);
     grid g;
     int64_t old_view;
     uint32_t oldest;
 
-    GridInit(&g, 4, 2, 8, s, 0);
+    TestGridNew(&g, 4, 2, 8, s, 0);
     TestGridWrite(&g, 0, 0, 'A');
     TestGridWrite(&g, 0, 1, 'B');
     CHECK(GridCellAt(&g, 0, 0).codepoint == 'A');
-    CHECK(GridResize(&g, 6, 3, 8, true, NULL, 0) == 0);
+    GridResize(&g, 6, 3, true, NULL, 0);
     CHECK(GridCellAt(&g, 0, 0).codepoint == 'A' && GridCellAt(&g, 0, 1).codepoint == 'B');
-    GridFree(&g);
+    TestGridDel(&g);
 
-    GridInit(&g, 4, 4, 8, s, 0);
+    TestGridNew(&g, 4, 4, 8, s, 0);
     for (uint16_t r = 0; r < 4; r++) {
         TestGridWrite(&g, r, 0, 'A' + r);
     }
@@ -682,15 +784,15 @@ TestGridReflow(void)
     g.saved.cursor.row = 2;
     g.scroll = 1;
     old_view = (int64_t)g.base - g.scroll;
-    CHECK(GridResize(&g, 4, 2, 8, true, NULL, 0) == 0);
+    GridResize(&g, 4, 2, true, NULL, 0);
     CHECK(g.used - 2 == 3);
     CHECK(g.cursor.row == 1 && g.saved.cursor.row == 0);
     CHECK((int64_t)g.base - g.scroll == old_view);
     oldest = (g.head + g.cap - (g.used - 2)) % g.cap;
     CHECK(g.cells[g.starts[oldest]].codepoint == 'A');
-    GridFree(&g);
+    TestGridDel(&g);
 
-    GridInit(&g, 4, 4, 8, s, 0);
+    TestGridNew(&g, 4, 4, 8, s, 0);
     TestGridWrite(&g, 0, 0, 'a');
     TestGridWrite(&g, 0, 1, 'b');
     TestGridWrite(&g, 0, 2, 0x754C);
@@ -698,38 +800,39 @@ TestGridReflow(void)
     g.cursor = (cursor){ 0, 3 };
     g.wrap_pending = true;
     GridSaveCursor(&g);
-    CHECK(GridResize(&g, 3, 4, 8, true, NULL, 0) == 0);
+    GridResize(&g, 3, 4, true, NULL, 0);
     CHECK(TestCursorIs(g.cursor, 1, 2) && TestCursorIs(g.saved.cursor, 1, 2));
     CHECK(!g.wrap_pending && !g.saved.wrap_pending);
-    GridFree(&g);
+    TestGridDel(&g);
 
-    GridInit(&g, 4, 1, 4, s, 0);
+    TestGridNew(&g, 4, 1, 4, s, 0);
     TestGridWrite(&g, 0, 0, 'a');
     TestGridWrite(&g, 0, 1, 'b');
     TestGridWrite(&g, 0, 2, 'c');
     g.cursor.col = 3;
-    CHECK(GridResize(&g, 3, 1, 4, true, NULL, 0) == 0);
+    GridResize(&g, 3, 1, true, NULL, 0);
     CHECK(TestCursorIs(g.cursor, 0, 2) && g.wrap_pending);
-    GridFree(&g);
+    TestGridDel(&g);
 
-    GridInit(&g, 4, 2, 4, s, 0);
+    TestGridNew(&g, 4, 2, 4, s, 0);
     g.saved.cursor = (cursor){ 0, 2 };
     g.cursor.row = 1;
     TestGridWrite(&g, 1, 0, 'Y');
-    CHECK(GridResize(&g, 5, 2, 4, true, NULL, 0) == 0);
+    GridResize(&g, 5, 2, true, NULL, 0);
     CHECK(TestCursorIs(g.saved.cursor, 0, 2) && GridCellAt(&g, 1, 0).codepoint == 'Y');
-    GridFree(&g);
-    GridStylesDestroy(s);
+    TestGridDel(&g);
+    ArenaRelease(&memory);
 }
 
 static void
 TestGridKeepTopOnGrow(void)
 {
-    styles *s = GridStylesCreate();
+    arena memory = { 0 };
+    styles *s = GridStylesPlaceInMemory(&memory);
     grid g;
 
     for (int keep = 0; keep < 2; keep++) {
-        GridInit(&g, 4, 3, 16, s, 0);
+        TestGridNew(&g, 4, 3, 16, s, 0);
         g.keep_top_on_grow = keep;
         for (uint32_t line = 0; line < 6; line++) {
             if (line >= 3) {
@@ -739,7 +842,7 @@ TestGridKeepTopOnGrow(void)
         }
         g.cursor = (cursor){ 2, 1 };
         CHECK(GridCellAt(&g, 0, 0).codepoint == 'd');
-        CHECK(GridResize(&g, 5, 5, 16, true, NULL, 0) == 0);
+        GridResize(&g, 5, 5, true, NULL, 0);
         if (keep) {
             CHECK(GridCellAt(&g, 0, 0).codepoint == 'd' && GridCellAt(&g, 2, 0).codepoint == 'f');
             CHECK(GridCellAt(&g, 3, 0).codepoint == ' ' && g.cursor.row == 2);
@@ -747,23 +850,24 @@ TestGridKeepTopOnGrow(void)
             CHECK(GridCellAt(&g, 0, 0).codepoint == 'b' && GridCellAt(&g, 4, 0).codepoint == 'f');
             CHECK(g.cursor.row == 4);
         }
-        GridFree(&g);
+        TestGridDel(&g);
     }
-    GridStylesDestroy(s);
+    ArenaRelease(&memory);
 }
 
 static bool
 TestGridRegionScrolls(uint32_t cap)
 {
     enum { COLS = 5, ROWS = 7 };
-    styles *s = GridStylesCreate();
+    arena memory = { 0 };
+    styles *s = GridStylesPlaceInMemory(&memory);
     grid g;
     uint32_t model[ROWS], before[ROWS];
     bool wrapped[ROWS], before_wrap[ROWS];
     uint32_t next = 'A';
     bool ok = true;
 
-    GridInit(&g, COLS, ROWS, cap, s, 0);
+    TestGridNew(&g, COLS, ROWS, cap, s, 0);
     if (cap > ROWS) {
         GridHistoryScrollUp(&g, 9);
     } else {
@@ -820,8 +924,8 @@ TestGridRegionScrolls(uint32_t cap)
             ok = ok && (g.wraps[GridLineIndex(&g, (uint32_t)r)] != 0) == wrapped[r];
         }
     }
-    GridFree(&g);
-    GridStylesDestroy(s);
+    TestGridDel(&g);
+    ArenaRelease(&memory);
     return ok;
 }
 
@@ -852,7 +956,8 @@ static void
 TestGridStyles(void)
 {
     static uint32_t want[2][8 * 6];
-    styles *s = GridStylesCreate();
+    arena memory = { 0 };
+    styles *s = GridStylesPlaceInMemory(&memory);
     grid g, alt;
     grid *grids[2] = { &g, &alt };
     uint32_t serial = 1;
@@ -861,8 +966,8 @@ TestGridStyles(void)
     style def = GridStyleDefault();
 
     s->limit = 64;
-    GridInit(&g, 8, 4, 6, s, 0);
-    GridInit(&alt, 8, 4, 4, s, 1);
+    TestGridNew(&g, 8, 4, 6, s, 0);
+    TestGridNew(&alt, 8, 4, 4, s, 1);
     memset(want, 0, sizeof want);
     for (int iter = 0; iter < 5000 && ok; iter++) {
         uint32_t which = TestRandom(2);
@@ -894,13 +999,13 @@ TestGridStyles(void)
     CHECK(ok);
     CHECK(compactions > 10);
     CHECK(s->limit <= 256);
-    GridFree(&g);
-    GridFree(&alt);
-    GridStylesDestroy(s);
+    TestGridDel(&g);
+    TestGridDel(&alt);
+    ArenaRelease(&memory);
 
-    s = GridStylesCreate();
+    s = GridStylesPlaceInMemory(&memory);
     s->limit = 16;
-    GridInit(&g, 10, 10, 10, s, 0);
+    TestGridNew(&g, 10, 10, 10, s, 0);
     for (uint32_t i = 0; i < 100; i++) {
         style st = { 0 };
         uint32_t c = i + 1;
@@ -918,8 +1023,8 @@ TestGridStyles(void)
     }
     CHECK(ok);
     CHECK(s->limit >= 101);
-    GridFree(&g);
-    GridStylesDestroy(s);
+    TestGridDel(&g);
+    ArenaRelease(&memory);
 }
 
 static void
@@ -929,13 +1034,14 @@ TestGridClusters(void)
     static const uint32_t bc[] = { 'b', 0x302 };
     static const uint32_t cd[] = { 'c', 0x303 };
     static const uint32_t q[] = { 'q' };
-    styles *s = GridStylesCreate();
+    arena memory = { 0 };
+    styles *s = GridStylesPlaceInMemory(&memory);
     grid g;
     uint32_t x, y, z, gen, one;
     const uint32_t *text;
     size_t len;
 
-    GridInit(&g, 4, 2, 3, s, 0);
+    TestGridNew(&g, 4, 2, 3, s, 0);
     x = GridStylesInternCluster(s, ab, 2);
     y = GridStylesInternCluster(s, bc, 2);
     z = GridStylesInternCluster(s, cd, 2);
@@ -955,8 +1061,8 @@ TestGridClusters(void)
     CHECK(g.cells[6].codepoint == GridStylesInternCluster(s, cd, 2));
     CHECK(GridStylesInternCluster(s, ab, 2) == CLUSTER_BASE + 2);
     CHECK(GridStylesInternCluster(s, q, 1) == 'q');
-    GridFree(&g);
-    GridStylesDestroy(s);
+    TestGridDel(&g);
+    ArenaRelease(&memory);
 }
 
 static void
@@ -1135,14 +1241,13 @@ TestPreparser(void)
 {
     static const char a[] =
         "a-long-ASCII-run\x1b[31mb\x1b[32mc\x1b[33md\x1b[34me\x1b[35mf\x1b[36mg\x1b[37mh\x1b[0mi\x1b[2JX";
-    preparser p;
+    static preparser p;
     preparse_result res;
     size_t text = 0;
     bool ok = true;
     uint32_t cut[2];
     csi_seq q;
 
-    RingPreparserInit(&p);
     RingPreparserPrepare(&p, STR(a), 0, TestView(4), true, NULL);
     CHECK(!p.visibility_ready);
     CHECK(!RingPreparserIsSpanObsolete(&p, 1, NULL));
@@ -1214,14 +1319,6 @@ TestPreparser(void)
         q = RingPreparserCsiAt(&p, 0);
         CHECK(p.runs_len == 3 && (p.runs[0].flags & RUN_STREAM) && p.runs[0].off == 9 && CsiSeqValue(&q, 0) == 32);
     }
-    RingPreparserFree(&p);
-
-    RingPreparserInit(&p);
-    test_fail_allocs = true;
-    RingPreparserPrepare(&p, STR("\x1b[2JX"), 0, TestView(4), true, NULL);
-    test_fail_allocs = false;
-    CHECK(!p.csi_ok && p.runs_len == 2 && p.runs[0].role == ROLE_BARRIER);
-    RingPreparserFree(&p);
 
     {
         static const char old[] = "12345678901234567890123456789012345678901234567890123456789012345678901234567890";
@@ -1231,7 +1328,6 @@ TestPreparser(void)
 
         nfull = (size_t)sprintf(full, "%s\r%s", old, old);
         nshr = (size_t)sprintf(shrinking, "%s\r%s", old, shorter);
-        RingPreparserInit(&p);
         RingPreparserPrepare(&p, (str){ full, nfull }, 0, TestView(3), true, NULL);
         CHECK(RingPreparserIsSpanObsolete(&p, 0, &(preparse_overwrite){ { full, nfull }, &cut, 0, 120 }));
         CHECK(cut == sizeof old - 1);
@@ -1241,7 +1337,6 @@ TestPreparser(void)
         CHECK(!RingPreparserIsSpanObsolete(&p, 0, &(preparse_overwrite){ { shrinking, nshr }, &cut, 0, 120 }));
         RingPreparserPrepare(&p, (str){ full, nfull }, 0, TestView(3), false, NULL);
         CHECK(!RingPreparserIsSpanObsolete(&p, 0, &(preparse_overwrite){ { full, nfull }, &cut, 0, 120 }));
-        RingPreparserFree(&p);
     }
 }
 
@@ -1249,10 +1344,9 @@ static void
 TestPreparserBounded(void)
 {
     static const char *patterns[] = { "\n", "\x1b[m", "\x1b[38;2;1;2;3;48;2;4;5;6mX", "\x1b[38:2::1:2:3;48:2::4:5:6mX" };
-    preparser p;
+    static preparser p;
     bool ok = true;
 
-    RingPreparserInit(&p);
     for (int k = 0; k < 4; k++) {
         size_t len;
         char *input = TestRepeat(patterns[k], 20000, &len);
@@ -1267,9 +1361,9 @@ TestPreparserBounded(void)
                     RingPreparserPrepare(&p, (str){ input + off, len - off }, (uint32_t)off, TestView(4), false, NULL);
                 size_t covered = 0;
 
-                ok = ok && p.csi_ok && !res.has_stream;
-                ok = ok && p.runs_cap <= PREPARSE_MAX_RUNS && p.csis_cap <= PREPARSE_MAX_CSIS;
-                ok = ok && p.csi_params_cap <= PREPARSE_MAX_CSI_PARAMS && p.csi_subs_cap <= PREPARSE_MAX_CSI_SUBS;
+                ok = ok && !res.has_stream;
+                ok = ok && p.runs_len <= PREPARSE_MAX_RUNS && p.csis_len <= PREPARSE_MAX_CSIS;
+                ok = ok && p.csi_params_len <= PREPARSE_MAX_CSI_PARAMS && p.csi_subs_len <= PREPARSE_MAX_CSI_SUBS;
                 for (size_t i = 0; i < p.runs_len; i++) {
                     ok = ok && p.runs[i].off == off + covered;
                     covered += p.runs[i].len;
@@ -1284,7 +1378,14 @@ TestPreparserBounded(void)
         free(input);
     }
     CHECK(ok);
-    RingPreparserFree(&p);
+}
+
+static ring *
+TestRingNew(size_t capacity)
+{
+    ring_params params = { .capacity = capacity };
+
+    return RingPlaceInMemory(params, PlatformMirrorMap(RingMemory(params), capacity));
 }
 
 static void
@@ -1434,10 +1535,10 @@ TestActiveWait(void *ctx, bool window_events, int timeout_ms)
 }
 
 typedef struct {
-    uint8_t *taken;
-    size_t   off;
-    size_t   len;
-    bool     second;
+    arena  taken;
+    size_t off;
+    size_t len;
+    bool   second;
 } test_taker;
 
 static size_t
@@ -1452,7 +1553,7 @@ TestTakerFeed(void *ctx, ring_batch *batch)
             tk->off = r.off;
             tk->len = r.len;
             tk->taken = RingBatchTakeStream(batch, r);
-            tk->second = tk->second || RingBatchTakeStream(batch, r) != NULL;
+            tk->second = tk->second || RingBatchTakeStream(batch, r).base;
         }
     }
     return batch->runs_len;
@@ -1470,75 +1571,75 @@ TestRingBasics(void)
 {
     static const char cleared[] = "a\x1b[31mb\x1b[2JX";
     static const char visible[] = "a\x1b[31mb\x1b[32mc";
-    ring r;
+    ring *r;
     test_sink ts = TestSinkMake(2);
     ring_batch batch;
     static char input[TEST_RING];
 
-    RingCreate(&r, TEST_RING);
-    RingAppend(&r, STR("a\x1b[31mb\x1b[32mc\x1b[33md\x1b[34me\x1b[35mf\x1b[36mg\x1b[37mh\x1b[0mi\x1b[2JX"));
-    RingScan(&r, ts.view, DRAIN_PRESSURE);
-    CHECK(!r.preparser.visibility_ready && ts.len == 0);
-    batch = (ring_batch){ &r, r.preparser.runs, r.preparser.runs_len, false };
+    r = TestRingNew(TEST_RING);
+    RingAppend(r, STR("a\x1b[31mb\x1b[32mc\x1b[33md\x1b[34me\x1b[35mf\x1b[36mg\x1b[37mh\x1b[0mi\x1b[2JX"));
+    RingScan(r, ts.view, DRAIN_PRESSURE);
+    CHECK(!r->preparser.visibility_ready && ts.len == 0);
+    batch = (ring_batch){ r, r->preparser.runs, r->preparser.runs_len, false };
     TestSinkFeed(&ts, &batch);
-    CHECK(r.preparser.visibility_ready);
+    CHECK(r->preparser.visibility_ready);
     CHECK(!memchr(ts.bytes, 'a', ts.len) && TestEndsWith(ts.bytes, ts.len, "\x1b[2JX"));
     CHECK(TestCount(ts.bytes, ts.len, "\x1b[") == 9);
-    RingDestroy(&r);
+    RingRelease(r);
 
-    RingCreate(&r, TEST_RING);
+    r = TestRingNew(TEST_RING);
     TestSinkClear(&ts);
     ts.view.rows = 4;
-    RingAppend(&r, STR("A\x1b[3"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(!RingPending(&r));
-    RingAppend(&r, STR("1mB"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR("A\x1b[3"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(!RingPending(r));
+    RingAppend(r, STR("1mB"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TEST_SINK_IS(&ts, "A\x1b[31mB"));
-    RingAppend(&r, STR("\x1b]0;open"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(r.open);
-    RingAppend(&r, STR("\x07" "END"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(!r.open && TEST_SINK_IS(&ts, "A\x1b[31mB\x1b]0;open\x07" "END"));
+    RingAppend(r, STR("\x1b]0;open"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(r->open);
+    RingAppend(r, STR("\x07" "END"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(!r->open && TEST_SINK_IS(&ts, "A\x1b[31mB\x1b]0;open\x07" "END"));
 
     TestSinkClear(&ts);
-    r.exact = true;
-    RingAppend(&r, STR(cleared));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    r->exact = true;
+    RingAppend(r, STR(cleared));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TEST_SINK_IS(&ts, cleared));
     TestSinkClear(&ts);
-    r.exact = false;
-    RingAppend(&r, STR(cleared));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_FRAME);
-    CHECK(TEST_SINK_IS(&ts, cleared) && !r.preparser.visibility_ready);
+    r->exact = false;
+    RingAppend(r, STR(cleared));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_FRAME);
+    CHECK(TEST_SINK_IS(&ts, cleared) && !r->preparser.visibility_ready);
     TestSinkClear(&ts);
-    RingAppend(&r, STR(visible));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR(visible));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TEST_SINK_IS(&ts, visible));
 
     TestSinkClear(&ts);
-    RingAppend(&r, STR("x\x1b[3"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(TEST_SINK_IS(&ts, "x") && !RingPending(&r));
-    RingAppend(&r, STR("1my\xc3"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR("x\x1b[3"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(TEST_SINK_IS(&ts, "x") && !RingPending(r));
+    RingAppend(r, STR("1my\xc3"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TEST_SINK_IS(&ts, "x\x1b[31my"));
-    RingAppend(&r, STR("\xa9"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR("\xa9"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TEST_SINK_IS(&ts, "x\x1b[31my\xc3\xa9"));
-    RingDestroy(&r);
+    RingRelease(r);
 
-    RingCreate(&r, TEST_RING);
-    r.exact = true;
+    r = TestRingNew(TEST_RING);
+    r->exact = true;
     TestSinkClear(&ts);
     memset(input, '\n', sizeof input);
-    RingAppend(&r, (str){ input, sizeof input });
+    RingAppend(r, (str){ input, sizeof input });
     test_fail_allocs = true;
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     test_fail_allocs = false;
-    CHECK(TestSinkIs(&ts, input, sizeof input) && r.head == r.tail);
-    RingDestroy(&r);
+    CHECK(TestSinkIs(&ts, input, sizeof input) && r->head == r->tail);
+    RingRelease(r);
     CHECK(sizeof(run) == 12);
     TestSinkFree(&ts);
 }
@@ -1551,24 +1652,24 @@ TestRingPruning(void)
                                  "\x1b[?1047hA\x1b[?1047l\x1b[?1047hB\x1b[?1047l" };
     static const char kitty[] = "\x1b_Ga=T,i=5,m=1;AAAA\x1b\\\x1b_Ga=q,i=6;AAAA\x1b\\\x1b_Gm=0;AAAA\x1b\\"
                                 "\x1b_Ga=T,i=9;AAAA\x1b\\\x1b_Ga=T;AAAA\x1b\\\r\n\r\n\r\n\x1b_Ga=t,i=9;BBBB\x1b\\";
-    ring r;
+    ring *r;
     test_sink ts = TestSinkMake(3);
     const char *got;
 
-    RingCreate(&r, TEST_RING);
-    RingAppend(&r, STR("a\r\nb\r\nc\r\nd\r\ne"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    r = TestRingNew(TEST_RING);
+    RingAppend(r, STR("a\r\nb\r\nc\r\nd\r\ne"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TEST_SINK_IS(&ts, "a\r\nb\r\nc\r\nd\r\ne"));
     TestSinkClear(&ts);
-    RingAppend(&r, STR("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR("a\r\nb\r\nc\r\nd\r\ne\r\nf\r\ng"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TEST_SINK_IS(&ts, "\n\nc\r\nd\r\ne\r\nf\r\ng"));
-    CHECK(ts.nruns && ts.ghosts[0] && !ts.ghosts[ts.nruns - 1] && !RingPending(&r));
+    CHECK(ts.nruns && ts.ghosts[0] && !ts.ghosts[ts.nruns - 1] && !RingPending(r));
 
     TestSinkClear(&ts);
     ts.view.rows = 2;
-    RingAppend(&r, STR("\x1b[?2004hA\r\n\x1b[cB\x1b[1mC\x1b[?2004l\x1b]2;one\x07\x1b]2;two\x07" "D\r\nE\r\nF\r\nG"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR("\x1b[?2004hA\r\n\x1b[cB\x1b[1mC\x1b[?2004l\x1b]2;one\x07\x1b]2;two\x07" "D\r\nE\r\nF\r\nG"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     got = ts.bytes;
     CHECK(!memchr(got, 'A', ts.len) && !memchr(got, 'D', ts.len));
     CHECK(TestCount(got, ts.len, "\x1b[?2004h") && TestCount(got, ts.len, "\x1b[c") && TestCount(got, ts.len, "\x1b[1m"));
@@ -1576,44 +1677,44 @@ TestRingPruning(void)
     CHECK(TestEndsWith(got, ts.len, "\nE\r\nF\r\nG"));
 
     TestSinkClear(&ts);
-    RingAppend(&r, STR("old\r\nold\x1b[H\x1b[2Jnew"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR("old\r\nold\x1b[H\x1b[2Jnew"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TEST_SINK_IS(&ts, "\n\x1b[H\x1b[2Jnew"));
     TestSinkClear(&ts);
-    RingAppend(&r, STR("a\r\nb\r\nc\x1b[3Ad"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR("a\r\nb\r\nc\x1b[3Ad"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TEST_SINK_IS(&ts, "a\r\nb\r\nc\x1b[3Ad"));
     for (int k = 0; k < 2; k++) {
         TestSinkClear(&ts);
-        RingAppend(&r, (str){ keep[k], strlen(keep[k]) });
-        RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+        RingAppend(r, (str){ keep[k], strlen(keep[k]) });
+        RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
         CHECK(TestSinkIs(&ts, keep[k], strlen(keep[k])));
     }
     for (int k = 0; k < 3; k++) {
         TestSinkClear(&ts);
-        RingAppend(&r, (str){ alt[k], strlen(alt[k]) });
-        RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+        RingAppend(r, (str){ alt[k], strlen(alt[k]) });
+        RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
         CHECK(TestSinkIs(&ts, alt[k], strlen(alt[k])));
     }
     TestSinkClear(&ts);
-    RingAppend(&r, STR("\x1b[?1049hA\x1b[?1049l\x1b[?1049hB"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR("\x1b[?1049hA\x1b[?1049l\x1b[?1049hB"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TEST_SINK_IS(&ts, "\x1b[?1049h\x1b[?1049l\x1b[?1049hB"));
 
     TestSinkClear(&ts);
-    RingAppend(&r, STR(kitty));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR(kitty));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TestCount(ts.bytes, ts.len, "\x1b_G") == 6);
 
     TestSinkClear(&ts);
-    RingAppend(&r, STR("\x1b[1m\x1b[31m\x1b[0m\x1b[32mA\r\nB\r\nC\r\nD"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR("\x1b[1m\x1b[31m\x1b[0m\x1b[32mA\r\nB\r\nC\r\nD"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(ts.len >= 18 && !memcmp(ts.bytes, "\x1b[1m\x1b[31m\x1b[0m\x1b[32m", 18));
     TestSinkClear(&ts);
-    RingAppend(&r, STR("\x1b[1m\x1b[31m\x1b" "7\x1b[m\x1b[32mA\r\nB\r\nC\r\nD"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    RingAppend(r, STR("\x1b[1m\x1b[31m\x1b" "7\x1b[m\x1b[32mA\r\nB\r\nC\r\nD"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(ts.len >= 17 && !memcmp(ts.bytes, "\x1b[1m\x1b[31m\x1b" "7\x1b[m\x1b[32m", 17));
-    RingDestroy(&r);
+    RingRelease(r);
     TestSinkFree(&ts);
 }
 
@@ -1621,7 +1722,7 @@ static void
 TestRingCsiCache(void)
 {
     static const uint32_t rgb[] = { 2, 1, 2, 3 };
-    ring r;
+    ring *r;
     preparse_result res;
     const run *runs;
     csi_seq q;
@@ -1631,45 +1732,45 @@ TestRingCsiCache(void)
     size_t n;
     bool ok = true;
 
-    RingCreate(&r, TEST_RING);
-    RingAppend(&r, STR("\x1b[2\x01Jx\x1b[2J\x1b[38:2:1:2:3;1m\x1b[1;2"));
-    res = RingScan(&r, TestView(4), DRAIN_PRESSURE);
-    runs = r.preparser.runs;
-    CHECK(res.held == 5 && r.preparser.runs_len == 4);
+    r = TestRingNew(TEST_RING);
+    RingAppend(r, STR("\x1b[2\x01Jx\x1b[2J\x1b[38:2:1:2:3;1m\x1b[1;2"));
+    res = RingScan(r, TestView(4), DRAIN_PRESSURE);
+    runs = r->preparser.runs;
+    CHECK(res.held == 5 && r->preparser.runs_len == 4);
     CHECK(runs[0].role == ROLE_OTHER && runs[2].role == ROLE_BARRIER && runs[3].role == ROLE_OTHER);
-    CHECK(r.preparser.csis_len == 3 && RingPreparserCsiAt(&r.preparser, 0).final == 0);
-    q = RingPreparserCsiAt(&r.preparser, 1);
+    CHECK(r->preparser.csis_len == 3 && RingPreparserCsiAt(&r->preparser, 0).final == 0);
+    q = RingPreparserCsiAt(&r->preparser, 1);
     CHECK(q.final == 'J' && CsiSeqValue(&q, 0) == 2);
-    q = RingPreparserCsiAt(&r.preparser, 2);
+    q = RingPreparserCsiAt(&r->preparser, 2);
     sub = CsiSeqSubs(&q, q.params[0], &nsub);
     CHECK(q.params_len == 2 && nsub == 4 && !memcmp(sub, rgb, sizeof rgb) && CsiSeqValue(&q, 1) == 1);
-    RingDestroy(&r);
+    RingRelease(r);
 
     n = (size_t)sprintf(seq, "\x1b[");
     for (int k = 0; k < 31; k++) {
         n += (size_t)sprintf(seq + n, "1;");
     }
     n += (size_t)sprintf(seq + n, "4;7;9:5:6;31m");
-    RingCreate(&r, TEST_RING);
+    r = TestRingNew(TEST_RING);
     for (int k = 0; k < 100; k++) {
-        RingAppend(&r, (str){ seq, n });
+        RingAppend(r, (str){ seq, n });
     }
-    RingAppend(&r, STR("\x1b[31m"));
-    res = RingScan(&r, TestView(4), DRAIN_FRAME);
-    CHECK(res.held == 0 && r.preparser.csis_len == 101);
+    RingAppend(r, STR("\x1b[31m"));
+    res = RingScan(r, TestView(4), DRAIN_FRAME);
+    CHECK(res.held == 0 && r->preparser.csis_len == 101);
     for (size_t k = 0; k < 100; k++) {
-        q = RingPreparserCsiAt(&r.preparser, k);
+        q = RingPreparserCsiAt(&r->preparser, k);
         ok = ok && q.params_len == 32 && CsiSeqValue(&q, 31) == 4 && q.subs_len == 0;
     }
-    q = RingPreparserCsiAt(&r.preparser, 100);
+    q = RingPreparserCsiAt(&r->preparser, 100);
     CHECK(ok && CsiSeqValue(&q, 0) == 31);
-    RingDestroy(&r);
+    RingRelease(r);
 }
 
 static void
 TestRingStreams(void)
 {
-    ring r, ref;
+    ring *r, *ref;
     test_sink ts = TestSinkMake(4), ts_ref = TestSinkMake(4);
     char *input = malloc(16 * TEST_RING);
     size_t cuts[2], len = 0;
@@ -1681,14 +1782,14 @@ TestRingStreams(void)
     memset(input + len, 'Q', 5 * TEST_RING);
     len += 5 * TEST_RING;
     len += (size_t)sprintf(input + len, "\x1b\\after");
-    RingCreate(&r, TEST_RING);
-    TestRingDrainAll(&r, &ts, input, len);
+    r = TestRingNew(TEST_RING);
+    TestRingDrainAll(r, &ts, input, len);
     CHECK(TestSinkIs(&ts, input, len));
     for (size_t i = 0; i < ts.nruns; i++) {
         streamed = streamed || (ts.runs[i].flags & RUN_STREAM);
     }
-    CHECK(streamed && !r.open);
-    RingDestroy(&r);
+    CHECK(streamed && !r->open);
+    RingRelease(r);
 
     len = 0;
     len += (size_t)sprintf(input + len, "head\r\n\x1b]0;small\x07");
@@ -1706,13 +1807,13 @@ TestRingStreams(void)
     len += 2 * TEST_RING;
     cuts[1] = len + 2;
     len += (size_t)sprintf(input + len, "\x1b\\tail");
-    RingCreate(&ref, TEST_RING);
-    RingCreate(&r, TEST_RING);
+    ref = TestRingNew(TEST_RING);
+    r = TestRingNew(TEST_RING);
     TestSinkClear(&ts);
-    TestRingDrainAll(&ref, &ts_ref, input, len);
-    src = TestPieces(input, len, cuts, 2, &r);
-    TestReadAll(&r, &src, TestSinkOf(&ts));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    TestRingDrainAll(ref, &ts_ref, input, len);
+    src = TestPieces(input, len, cuts, 2, r);
+    TestReadAll(r, &src, TestSinkOf(&ts));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
     CHECK(TestSinkIs(&ts, input, len));
     CHECK(TestSinkIs(&ts, ts_ref.bytes, ts_ref.len) && ts.nruns == ts_ref.nruns);
     for (size_t i = 0; i < ts.nruns && i < ts_ref.nruns; i++) {
@@ -1721,9 +1822,9 @@ TestRingStreams(void)
         ok = ok && x.kind == y.kind && x.role == y.role && x.flags == y.flags && x.len == y.len;
         ok = ok && ts.ghosts[i] == ts_ref.ghosts[i];
     }
-    CHECK(ok && src.direct > 4 && !r.open);
-    RingDestroy(&r);
-    RingDestroy(&ref);
+    CHECK(ok && src.direct > 4 && !r->open);
+    RingRelease(r);
+    RingRelease(ref);
 
     for (int direct = 0; direct < 2; direct++) {
         size_t max = direct ? 1024 * 1024 : 4 * 1024 * 1024;
@@ -1733,18 +1834,18 @@ TestRingStreams(void)
         memset(big, 'Q', blen);
         memcpy(big, "\x1bPq#", 4);
         memcpy(big + blen - 6, "\x1b\\done", 6);
-        RingCreate(&r, TEST_RING);
-        r.max_stream = max;
+        r = TestRingNew(TEST_RING);
+        r->max_stream = max;
         TestSinkClear(&ts);
         if (direct) {
-            src = TestPieces(big, blen, NULL, 0, &r);
-            TestReadAll(&r, &src, TestSinkOf(&ts));
-            RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
+            src = TestPieces(big, blen, NULL, 0, r);
+            TestReadAll(r, &src, TestSinkOf(&ts));
+            RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
         } else {
-            TestRingDrainAll(&r, &ts, big, blen);
+            TestRingDrainAll(r, &ts, big, blen);
         }
-        CHECK(TEST_SINK_IS(&ts, "done") && !r.open && r.stream_cap <= RING_STREAM_KEEP);
-        RingDestroy(&r);
+        CHECK(TEST_SINK_IS(&ts, "done") && !r->open && r->stream.committed <= RING_STREAM_KEEP);
+        RingRelease(r);
         free(big);
     }
 
@@ -1752,14 +1853,14 @@ TestRingStreams(void)
     memset(input + len, 'Q', 4 * TEST_RING);
     len += 4 * TEST_RING;
     len += (size_t)sprintf(input + len, "\x1b\\");
-    RingCreate(&r, TEST_RING);
-    src = TestPieces(input, len, NULL, 0, &r);
-    TestReadAll(&r, &src, (ring_sink){ &tk, TestTakerFeed, TestTakerView });
-    RingDrain(&r, (ring_sink){ &tk, TestTakerFeed, TestTakerView }, DRAIN_PRESSURE);
-    CHECK(tk.taken && !tk.second && tk.len == len && !memcmp(tk.taken + tk.off, input, len));
-    CHECK(r.stream_cap == 0);
-    TestFree(tk.taken);
-    RingDestroy(&r);
+    r = TestRingNew(TEST_RING);
+    src = TestPieces(input, len, NULL, 0, r);
+    TestReadAll(r, &src, (ring_sink){ &tk, TestTakerFeed, TestTakerView });
+    RingDrain(r, (ring_sink){ &tk, TestTakerFeed, TestTakerView }, DRAIN_PRESSURE);
+    CHECK(tk.taken.base && !tk.second && tk.len == len && !memcmp(tk.taken.base + tk.off, input, len));
+    CHECK(!r->stream.base);
+    ArenaRelease(&tk.taken);
+    RingRelease(r);
     free(input);
     TestSinkFree(&ts);
     TestSinkFree(&ts_ref);
@@ -1768,7 +1869,7 @@ TestRingStreams(void)
 static void
 TestRingReads(void)
 {
-    ring r;
+    ring *r;
     test_burst_source bs = { 0 };
     test_sink ts = TestSinkMake(4);
     static char input[2 * TEST_RING + 123];
@@ -1776,29 +1877,29 @@ TestRingReads(void)
     uint64_t remaining;
     ring_sink sink = TestSinkOf(&ts);
 
-    RingCreate(&r, TEST_RING);
-    RingReadSource(&r, (ring_source){ &bs, TestBurstRead, TestBurstWait },
+    r = TestRingNew(TEST_RING);
+    RingReadSource(r, (ring_source){ &bs, TestBurstRead, TestBurstWait },
                    (ring_read_options){ .hz = 1, .interactive = true }, NULL);
-    CHECK(bs.waits == 1 && !memcmp(r.storage, "hello", 5) && RingPending(&r));
-    RingDestroy(&r);
+    CHECK(bs.waits == 1 && !memcmp(r->storage, "hello", 5) && RingPending(r));
+    RingRelease(r);
 
-    RingCreate(&r, TEST_RING);
+    r = TestRingNew(TEST_RING);
     bs = (test_burst_source){ 0, 0, PlatformTime() + 60000000 };
-    RingReadSource(&r, (ring_source){ &bs, TestActiveRead, TestActiveWait },
+    RingReadSource(r, (ring_source){ &bs, TestActiveRead, TestActiveWait },
                    (ring_read_options){ .hz = 20, .interactive = true }, NULL);
-    CHECK(bs.waits >= 2 && !memcmp(r.storage, "ab", 2));
-    RingDestroy(&r);
+    CHECK(bs.waits >= 2 && !memcmp(r->storage, "ab", 2));
+    RingRelease(r);
 
-    RingCreate(&r, TEST_RING);
+    r = TestRingNew(TEST_RING);
     memset(input, 'x', sizeof input);
-    src = TestPieces(input, sizeof input, NULL, 0, &r);
-    RingReadSource(&r, TestPieceSourceOf(&src), (ring_read_options){ .hz = RING_UNPACED_HZ }, &sink);
-    remaining = r.head - r.tail;
-    CHECK(src.pos == sizeof input && r.preparser.prune);
-    CHECK(remaining > 0 && remaining <= r.capacity - r.capacity / 4 && ts.len + remaining == sizeof input);
-    RingDrain(&r, sink, DRAIN_PRESSURE);
-    CHECK(TestSinkIs(&ts, input, sizeof input) && r.head == r.tail);
-    RingDestroy(&r);
+    src = TestPieces(input, sizeof input, NULL, 0, r);
+    RingReadSource(r, TestPieceSourceOf(&src), (ring_read_options){ .hz = RING_UNPACED_HZ }, &sink);
+    remaining = r->head - r->tail;
+    CHECK(src.pos == sizeof input && r->preparser.prune);
+    CHECK(remaining > 0 && remaining <= r->capacity - r->capacity / 4 && ts.len + remaining == sizeof input);
+    RingDrain(r, sink, DRAIN_PRESSURE);
+    CHECK(TestSinkIs(&ts, input, sizeof input) && r->head == r->tail);
+    RingRelease(r);
     TestSinkFree(&ts);
 }
 
@@ -1816,93 +1917,93 @@ TestAllTextGhost(const test_sink *ts)
 static void
 TestRingPressure(void)
 {
-    ring r;
+    ring *r;
     test_sink ts = TestSinkMake(4);
     size_t len, saved_len, at;
     char *input = TestRepeat("line\r\n", 650 * TEST_SCALE, &len);
     char *saved;
     static char x[TEST_RING];
 
-    RingCreate(&r, TEST_RING);
-    RingAppend(&r, (str){ input, len });
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(RingPending(&r) && !r.retain_live && r.head - r.tail > 0 && r.head - r.tail <= 48);
-    at = (size_t)(r.tail & (r.capacity - 1));
-    saved_len = (size_t)(r.head - r.tail);
+    r = TestRingNew(TEST_RING);
+    RingAppend(r, (str){ input, len });
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(RingPending(r) && !r->retain_live && r->head - r->tail > 0 && r->head - r->tail <= 48);
+    at = (size_t)(r->tail & (r->capacity - 1));
+    saved_len = (size_t)(r->head - r->tail);
     saved = malloc(saved_len);
-    memcpy(saved, r.storage + at, saved_len);
+    memcpy(saved, r->storage + at, saved_len);
     free(input);
     input = TestRepeat("next\r\n", 650 * TEST_SCALE, &len);
-    RingAppend(&r, (str){ input, len });
-    CHECK(!memcmp(saved, r.storage + at, saved_len));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(TestAllTextGhost(&ts) && r.head - r.tail > 0 && r.head - r.tail <= 48);
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_FRAME);
-    CHECK(r.head == r.tail && TestEndsWith(ts.bytes, ts.len, "next\r\n"));
+    RingAppend(r, (str){ input, len });
+    CHECK(!memcmp(saved, r->storage + at, saved_len));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(TestAllTextGhost(&ts) && r->head - r->tail > 0 && r->head - r->tail <= 48);
+    RingDrain(r, TestSinkOf(&ts), DRAIN_FRAME);
+    CHECK(r->head == r->tail && TestEndsWith(ts.bytes, ts.len, "next\r\n"));
     free(saved);
     free(input);
-    RingDestroy(&r);
+    RingRelease(r);
 
-    RingCreate(&r, TEST_RING);
+    r = TestRingNew(TEST_RING);
     TestSinkClear(&ts);
     memset(x, 'x', sizeof x);
-    RingAppend(&r, (str){ x, sizeof x });
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(r.head == r.tail && TestSinkIs(&ts, x, sizeof x) && !r.retain_live);
-    RingDestroy(&r);
+    RingAppend(r, (str){ x, sizeof x });
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(r->head == r->tail && TestSinkIs(&ts, x, sizeof x) && !r->retain_live);
+    RingRelease(r);
 
-    RingCreate(&r, TEST_RING);
+    r = TestRingNew(TEST_RING);
     TestSinkClear(&ts);
     input = TestRepeat("line\r\n", 600 * TEST_SCALE, &len);
-    RingAppend(&r, (str){ input, len });
-    RingAppend(&r, STR("visible\x1b]0;unfinished"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(RingPending(&r) && !r.open);
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_FRAME);
-    CHECK(r.open && r.head == r.tail);
-    RingAppend(&r, STR("\x07" "after"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_FRAME);
-    CHECK(!r.open && TestEndsWith(ts.bytes, ts.len, "visible\x1b]0;unfinished\x07" "after"));
-    RingDestroy(&r);
+    RingAppend(r, (str){ input, len });
+    RingAppend(r, STR("visible\x1b]0;unfinished"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(RingPending(r) && !r->open);
+    RingDrain(r, TestSinkOf(&ts), DRAIN_FRAME);
+    CHECK(r->open && r->head == r->tail);
+    RingAppend(r, STR("\x07" "after"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_FRAME);
+    CHECK(!r->open && TestEndsWith(ts.bytes, ts.len, "visible\x1b]0;unfinished\x07" "after"));
+    RingRelease(r);
 
-    RingCreate(&r, TEST_RING);
+    r = TestRingNew(TEST_RING);
     TestSinkClear(&ts);
-    r.head = r.tail = TEST_RING - 6;
-    RingAppend(&r, STR("\x1b]0;"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_FRAME);
-    CHECK(r.open);
-    RingAppend(&r, STR("payload\x07"));
-    RingAppend(&r, (str){ input, len });
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(!r.open && r.tail <= r.head && r.head - r.tail > 0 && r.head - r.tail <= 48);
+    r->head = r->tail = TEST_RING - 6;
+    RingAppend(r, STR("\x1b]0;"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_FRAME);
+    CHECK(r->open);
+    RingAppend(r, STR("payload\x07"));
+    RingAppend(r, (str){ input, len });
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(!r->open && r->tail <= r->head && r->head - r->tail > 0 && r->head - r->tail <= 48);
     CHECK(TestCount(ts.bytes, ts.len, "\x1b]0;payload\x07") == 1);
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_FRAME);
-    CHECK(r.head == r.tail);
-    RingDestroy(&r);
+    RingDrain(r, TestSinkOf(&ts), DRAIN_FRAME);
+    CHECK(r->head == r->tail);
+    RingRelease(r);
     free(input);
 
-    RingCreate(&r, TEST_RING);
+    r = TestRingNew(TEST_RING);
     TestSinkClear(&ts);
     input = TestRepeat("\x1b[mX", 800 * TEST_SCALE, &len);
-    RingAppend(&r, (str){ input, len });
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(r.tail >= r.capacity / 4 && RingPending(&r));
-    RingAppend(&r, STR("Y"));
-    CHECK(!RingUnderPressure(&r));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_FRAME);
+    RingAppend(r, (str){ input, len });
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(r->tail >= r->capacity / 4 && RingPending(r));
+    RingAppend(r, STR("Y"));
+    CHECK(!RingUnderPressure(r));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_FRAME);
     CHECK(ts.len > len && !memcmp(ts.bytes, input, len) && ts.bytes[len] == 'Y');
-    RingDestroy(&r);
+    RingRelease(r);
     free(input);
 
-    RingCreate(&r, TEST_RING);
+    r = TestRingNew(TEST_RING);
     TestSinkClear(&ts);
     input = TestRepeat("X\n", 30000, &len);
-    RingAppend(&r, (str){ input, len });
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_PRESSURE);
-    CHECK(TestAllTextGhost(&ts) && r.head - r.tail > 0 && r.head - r.tail <= 16);
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_FRAME);
-    CHECK(r.head == r.tail);
-    RingDestroy(&r);
+    RingAppend(r, (str){ input, len });
+    RingDrain(r, TestSinkOf(&ts), DRAIN_PRESSURE);
+    CHECK(TestAllTextGhost(&ts) && r->head - r->tail > 0 && r->head - r->tail <= 16);
+    RingDrain(r, TestSinkOf(&ts), DRAIN_FRAME);
+    CHECK(r->head == r->tail);
+    RingRelease(r);
     free(input);
     TestSinkFree(&ts);
 }
@@ -1911,16 +2012,16 @@ static void
 TestRingMapped(void)
 {
     static const char hex[] = "0123456789abcdef";
-    ring r;
+    ring *r;
     test_sink ts = TestSinkMake(4);
     size_t cap = TEST_RING;
     bool ok = true;
 
-    CHECK(PlatformMirrorMap(4096) == NULL);
-    CHECK(RingCreate(&r, 4096) == -1);
-    CHECK(RingCreate(&r, cap) == 0);
+    CHECK(PlatformMirrorMap(4096, 4096) == NULL);
+    CHECK(!TestRingNew(4096));
+    CHECK((r = TestRingNew(cap)) != NULL);
     {
-        volatile uint8_t *v = r.storage;
+        volatile uint8_t *v = r->storage;
 
         v[5] = 'z';
         CHECK(v[cap + 5] == 'z');
@@ -1928,21 +2029,21 @@ TestRingMapped(void)
         CHECK(v[6] == 'y');
     }
     for (size_t off = cap - 16; off < cap; off++) {
-        r.head = r.tail = off;
-        RingAppend(&r, STR(hex));
+        r->head = r->tail = off;
+        RingAppend(r, STR(hex));
         for (size_t i = 0; i < 16; i++) {
             size_t at = (off + i) & (cap - 1);
 
-            ok = ok && r.storage[off + i] == (uint8_t)hex[i] && r.storage[at] == (uint8_t)hex[i];
-            ok = ok && r.storage[at + cap] == (uint8_t)hex[i];
+            ok = ok && r->storage[off + i] == (uint8_t)hex[i] && r->storage[at] == (uint8_t)hex[i];
+            ok = ok && r->storage[at + cap] == (uint8_t)hex[i];
         }
     }
     CHECK(ok);
-    r.head = r.tail = cap - 3;
-    RingAppend(&r, STR("ab\x1b[31mcd"));
-    RingDrain(&r, TestSinkOf(&ts), DRAIN_FRAME);
+    r->head = r->tail = cap - 3;
+    RingAppend(r, STR("ab\x1b[31mcd"));
+    RingDrain(r, TestSinkOf(&ts), DRAIN_FRAME);
     CHECK(TEST_SINK_IS(&ts, "ab\x1b[31mcd"));
-    RingDestroy(&r);
+    RingRelease(r);
     TestSinkFree(&ts);
 }
 
@@ -2030,7 +2131,6 @@ TestStr(void)
     str_buf buf = { 0 };
     uint64_t v;
     char cbuf[8];
-    char *dup;
     int pieces = 0;
 
     CHECK(StrEq(Str("abc", 3), STR("abc")) && !StrEq(STR("abc"), STR("abd")) && StrEq((str){ NULL, 0 }, STR("")));
@@ -2083,9 +2183,6 @@ TestStr(void)
     CHECK(StrHash(STR("")) == 0xcbf29ce484222325ull && StrHash(STR("a")) == 0xaf63dc4c8601ec8cull);
     CHECK(StrToCstr(STR("abc"), cbuf, sizeof cbuf) && !strcmp(cbuf, "abc"));
     CHECK(!StrToCstr(STR("abcdefgh"), cbuf, sizeof cbuf) && !StrToCstr(STR("a\0b"), cbuf, sizeof cbuf));
-    dup = StrDup(STR("xyz"));
-    CHECK(dup && !strcmp(dup, "xyz"));
-    TestFree(dup);
     CHECK(StrBufAppend(&buf, STR("")) && buf.len == 0 && StrEq(StrBufView(&buf), STR("")));
     CHECK(StrBufExtend(&buf, 0) != NULL);
     CHECK(StrBufAppend(&buf, STR("ab")) && StrBufAppendByte(&buf, 'c') && StrEq(StrBufView(&buf), STR("abc")));
@@ -2093,17 +2190,19 @@ TestStr(void)
     for (int i = 0; i < 100; i++) {
         CHECK(StrBufAppendFmt(&buf, "%08d", i));
     }
-    CHECK(buf.len == 7 + 800 && !memcmp(buf.ptr + buf.len - 8, "00000099", 8));
+    CHECK(buf.len == 7 + 800 && !memcmp(buf.memory.base + buf.len - 8, "00000099", 8));
     CHECK(StrBufSet(&buf, STR("new")) && StrEq(StrBufView(&buf), STR("new")));
     StrBufClear(&buf);
-    CHECK(buf.len == 0 && buf.cap >= 807);
-    dup = StrDup(STR("owned"));
-    CHECK(StrBufAdopt(&buf, dup, 5) && StrEq(StrBufView(&buf), STR("owned")) && !StrBufAdopt(&buf, NULL, 0));
-    StrBufFree(&buf);
-    CHECK(!buf.ptr && !buf.len && !buf.cap);
-    test_fail_allocs = true;
+    CHECK(buf.len == 0 && buf.memory.base && !buf.memory.used && !buf.memory.base[0]);
+    CHECK(StrBufAppend(&buf, STR("again")) && StrEq(StrBufView(&buf), STR("again")));
+    ArenaRelease(&buf.memory);
+    buf.len = 0;
+    CHECK(!buf.memory.base && StrEq(StrBufView(&buf), STR("")));
+    TestArenaReserve(0);
     CHECK(!StrBufAppend(&buf, STR("x")) && buf.len == 0 && !StrBufAppendFmt(&buf, "%d", 1) && buf.len == 0);
-    test_fail_allocs = false;
+    TestArenaReserve((size_t)64 << 30);
+    CHECK(StrBufAppend(&buf, STR("x")) && buf.len == 1); /* It gets over it. */
+    ArenaRelease(&buf.memory);
 }
 
 static bool
@@ -2142,13 +2241,13 @@ TestFormat(void)
 
     /* A full buffer keeps its last byte, and the text goes in once it grows. */
     CHECK(StrBufAppend(&buf, STR("a")));
-    while (buf.len < buf.cap) {
+    while (buf.len < buf.memory.used) {
         CHECK(StrBufAppend(&buf, STR("a")));
     }
-    CHECK(StrBufAppendFmt(&buf, "%s", "") && buf.ptr[buf.len - 1] == 'a');
-    CHECK(StrBufAppendFmt(&buf, "%d", 12345) && !memcmp(buf.ptr + buf.len - 6, "a12345", 6));
-    CHECK(StrBufAppendFmt(&buf, "%s", wide) && !memcmp(buf.ptr + buf.len - 600, "5w", 2) && buf.ptr[buf.len - 1] == 'w');
-    StrBufFree(&buf);
+    CHECK(StrBufAppendFmt(&buf, "%s", "") && buf.memory.base[buf.len - 1] == 'a');
+    CHECK(StrBufAppendFmt(&buf, "%d", 12345) && !memcmp(buf.memory.base + buf.len - 6, "a12345", 6));
+    CHECK(StrBufAppendFmt(&buf, "%s", wide) && !memcmp(buf.memory.base + buf.len - 600, "5w", 2) && buf.memory.base[buf.len - 1] == 'w');
+    ArenaRelease(&buf.memory);
 }
 
 static void
@@ -2161,12 +2260,12 @@ TestBase64(void)
     size_t n;
     uint8_t *out;
 
-    out = SimdBase64DecodeAlloc((str){ "aGVs\nbG8", 8 }, &n);
+    out = TestUnb64Str((str){ "aGVs\nbG8", 8 }, &n);
     CHECK(out && n == 5 && !memcmp(out, "hello", 5));
     TestFree(out);
-    CHECK(!SimdBase64DecodeAlloc((str){ " \n", 2 }, &n));
-    CHECK(!SimdBase64DecodeAlloc((str){ "", 0 }, &n));
-    out = SimdBase64DecodeAlloc((str){ "/wAA/w", 6 }, &n);
+    CHECK(!TestUnb64Str((str){ " \n", 2 }, &n));
+    CHECK(!TestUnb64Str((str){ "", 0 }, &n));
+    out = TestUnb64Str((str){ "/wAA/w", 6 }, &n);
     CHECK(out && n == 4 && !memcmp(out, "\xff\0\0\xff", 4));
     TestFree(out);
     CHECK(SimdBase64Decode("A===", 4, got) == SIZE_MAX);
@@ -2239,7 +2338,7 @@ TestBase64(void)
         }
         w = k ? TestBase64Reference(clean, k, ref, sizeof src * 3 + 8) : SIZE_MAX;
         {
-            uint8_t *out2 = SimdBase64DecodeAlloc((str){ messy, m }, &g);
+            uint8_t *out2 = TestUnb64Str((str){ messy, m }, &g);
 
             CHECK((w == SIZE_MAX) == !out2);
             if (out2) {
@@ -2254,52 +2353,122 @@ TestBase64(void)
 
 }
 
+static bool
+TestSixelDecode(str body, sixel_params params, bitmap *out)
+{
+    *out = (bitmap){ 0 };
+    return GraphicsSixelDecode(body, params, out);
+}
+
+static bool
+TestImageDecode(str data, bitmap *out)
+{
+    arena scratch = { 0 };
+    bool ok;
+
+    *out = (bitmap){ 0 };
+    ok = GraphicsImageDecode(data, &scratch, out);
+    ArenaRelease(&scratch);
+    if (!ok) {
+        ArenaRelease(&out->memory);
+    }
+    return ok;
+}
+
+/* Every change of size has to keep what is drawn, and fill the rest. */
+static void
+TestSixelResize(void)
+{
+    static const uint8_t sizes[][2] = { { 1, 1 }, { 1, 6 }, { 5, 6 }, { 5, 9 }, { 12, 9 }, { 3, 9 }, { 3, 2 }, { 7, 11 } };
+    uint32_t w = 0, h = 0;
+    arena a = { 0 };
+
+    for (size_t i = 0; i < sizeof sizes / sizeof *sizes; i++) {
+        uint32_t nw = sizes[i][0], nh = sizes[i][1], bad = 0, *pix;
+
+        CHECK(GraphicsSixelResize(&a, w, h, nw, nh, 7));
+        pix = (uint32_t *)a.base;
+        for (uint32_t y = 0; y < nh; y++) {
+            for (uint32_t x = 0; x < nw; x++) {
+                bad += pix[y * nw + x] != (x < w && y < h ? 1000 * y + x + 100 : 7);
+                pix[y * nw + x] = 1000 * y + x + 100;
+            }
+        }
+        CHECK(!bad);
+        w = nw;
+        h = nh;
+    }
+    ArenaRelease(&a);
+}
+
 static void
 TestSixel(void)
 {
     color pal[256];
-    sixel_params params = { .transparent = true, .max_w = SIXEL_MAX_DIM, .max_h = SIXEL_MAX_DIM, .palette = pal,
+    sixel_params params = { .transparent = true, .max_w = VT_SIXEL_MAX_DIM, .max_h = VT_SIXEL_MAX_DIM, .palette = pal,
                             .registers = 256 };
     static const char *const bodies[] = { "#1~~~~-#2!10~", "\"1;1;30;20#3!40?", "#0;2;100;0;0~~$~~-~-~",
                                           "!700~-!3~$!2000?~", "\"1;1;3;3!9~" };
-    sixel_header head;
+    bool transparent;
     bitmap b;
 
     GraphicsSixelDefaultPalette(pal);
-    CHECK(!GraphicsSixelDecode((str){ "#1;2;100;0;0~-", 14 }, params, &b));
+    CHECK(TestSixelDecode((str){ "#1;2;100;0;0~-", 14 }, params, &b));
     CHECK(b.width >= 1 && b.height >= 6 && b.rgba[0] == 255 && b.rgba[1] == 0);
-    GraphicsBitmapFree(&b);
+    ArenaRelease(&b.memory);
 
     params.transparent = false;
     GraphicsSixelDefaultPalette(pal);
-    CHECK(!GraphicsSixelDecode((str){ "#1;2;100;0;0@$#2;2;0;100;0A", 27 }, params, &b));
+    CHECK(TestSixelDecode((str){ "#1;2;100;0;0@$#2;2;0;100;0A", 27 }, params, &b));
     CHECK(!memcmp(b.rgba, "\xff\0\0\xff", 4));
     CHECK(!memcmp(b.rgba + b.width * 4, "\0\xff\0\xff", 4));
     CHECK(!memcmp(b.rgba + b.width * 2 * 4, "\0\0\0\xff", 4));
-    GraphicsBitmapFree(&b);
+    ArenaRelease(&b.memory);
 
     for (size_t i = 0; i < sizeof bodies / sizeof *bodies; i++) {
         str body = { bodies[i], strlen(bodies[i]) };
         bitmap m = GraphicsSixelMeasure(body, params);
 
-        CHECK(!GraphicsSixelDecode(body, params, &b));
+        CHECK(TestSixelDecode(body, params, &b));
         CHECK(b.width == m.width && b.height == m.height);
-        GraphicsBitmapFree(&b);
+        ArenaRelease(&b.memory);
     }
 
-    test_alloc_budget = 1;
-    CHECK(GraphicsSixelDecode((str){ "?", 1 }, params, &b) == -1);
-    test_alloc_budget = -1;
+    TestArenaReserve(1 << 20);
+    CHECK(TestSixelDecode(STR("\"1;1;500;500!500?"), params, &b) && b.width == 500);
+    ArenaRelease(&b.memory);
+    CHECK(!TestSixelDecode(STR("\"1;1;600;500?"), params, &b));
+    ArenaRelease(&b.memory);
+    CHECK(!TestSixelDecode(STR("\"1;1;500;500?-!600~"), params, &b));
+    ArenaRelease(&b.memory);
+    TestArenaReserve((size_t)64 << 30);
 
     GraphicsSixelDefaultPalette(pal);
-    CHECK(!GraphicsSixelDecode((str){ "#0;2;16843010;4294967295;100~", 29 }, params, &b));
+    CHECK(TestSixelDecode((str){ "#0;2;16843010;4294967295;100~", 29 }, params, &b));
     CHECK(!memcmp(b.rgba, "\xff\xff\xff\xff", 4));
-    GraphicsBitmapFree(&b);
+    ArenaRelease(&b.memory);
     CHECK(GraphicsSixelScale100(0) == 0 && GraphicsSixelScale100(50) == 127 && GraphicsSixelScale100(100) == 255);
 
-    CHECK(GraphicsSixelHeader((str){ "\x1bP0;1;0q#1", 10 }, &head) && head.transparent && head.body == 8);
-    CHECK(GraphicsSixelHeader((str){ "\x1bPq", 3 }, &head) && !head.transparent && head.body == 3);
-    CHECK(!GraphicsSixelHeader((str){ "\x1bP1$r", 5 }, &head));
+    CHECK(GraphicsSixelHeader((str){ "\x1bP0;1;0q#1", 10 }, &transparent) == 8 && transparent);
+    CHECK(GraphicsSixelHeader((str){ "\x1bPq", 3 }, &transparent) == 3 && !transparent);
+    CHECK(!GraphicsSixelHeader((str){ "\x1bP1$r", 5 }, &transparent));
+}
+
+static kitty_store
+TestStore(void)
+{
+    return (kitty_store){ .cell_w = 1, .cell_h = 1 };
+}
+
+static size_t
+TestJobs(const kitty_store *s)
+{
+    size_t n = 0;
+
+    for (size_t i = 0; i < KITTY_MAX_JOBS; i++) {
+        n += s->jobs[i].thread.fn != NULL;
+    }
+    return n;
 }
 
 static kitty_fed
@@ -2333,14 +2502,15 @@ TestPixels(const kitty_image *img, const char *want, size_t n)
 static uint8_t *
 TestUnb64(const char *b64, size_t *n)
 {
-    return SimdBase64DecodeAlloc((str){ b64, strlen(b64) }, n);
+    return TestUnb64Str((str){ b64, strlen(b64) }, n);
 }
 
 static kitty_image
 TestImage(uint32_t w, uint32_t h)
 {
-    kitty_image img = { .width = w, .height = h, .rgba = TestMalloc((size_t)w * h * 4) };
+    kitty_image img = { .width = w, .height = h };
 
+    img.rgba = ArenaPush(&img.pixels, (size_t)w * h * 4);
     memset(img.rgba, 255, (size_t)w * h * 4);
     return img;
 }
@@ -2354,20 +2524,53 @@ TestParse(const char *seq)
     return cmd;
 }
 
+static int
+TestDecodeCommand(kitty_command cmd, bitmap *out)
+{
+    kitty_pending pend = { .memory = TestArenaOf(cmd.payload.ptr, cmd.payload.len), .cmd = cmd };
+
+    pend.cmd.payload.ptr = (const char *)pend.memory.base;
+    return GraphicsKittyDecodePending(pend, out) ? 0 : -1;
+}
+
+static bool
+TestFinishDecodes(kitty_store *s)
+{
+    for (size_t i = 0; i < KITTY_MAX_JOBS; i++) {
+        while (s->jobs[i].thread.fn && !__atomic_load_n(&s->jobs[i].done, __ATOMIC_ACQUIRE)) {
+            PlatformThreadYield();
+        }
+    }
+    return GraphicsKittyStoreCollectDecoded(s);
+}
+
 static void
 TestKittyParse(void)
 {
     kitty_command cmd = TestParse("\x1b_Ga=T,f=24,i=3,o=z,S=69;QQ\x1b\\");
     uint32_t v;
 
-    CHECK(cmd.action == 'T' && cmd.id == 3 && cmd.format == 24 && cmd.compression == 'z' && cmd.data_size == 69);
+    CHECK(cmd.action == 'T' && cmd.place.image_id == 3 && cmd.format == 24 && cmd.compression == 'z' && cmd.data_size == 69);
     CHECK(cmd.payload.len == 2 && !memcmp(cmd.payload.ptr, "QQ", 2) && !cmd.more);
     cmd = TestParse("a=p,i=1_0,c=+3,r=4294967296,f=x");
-    CHECK(cmd.id == 10 && cmd.columns == 0 && cmd.rows == 0 && cmd.format == 32 && !cmd.payload.len);
+    CHECK(cmd.place.image_id == 10 && cmd.place.size.cols == 0 && cmd.place.size.rows == 0 && cmd.format == 32 && !cmd.payload.len);
     CHECK(GraphicsKittyDiacriticValue(0x0305, &v) && v == 0);
     CHECK(GraphicsKittyDiacriticValue(0x1D244, &v) && v == 296);
     CHECK(!GraphicsKittyDiacriticValue(0x0306, &v));
-    CHECK(GraphicsKittyIsPrefix((str){ "\x1b_Gx", 4 }) && !GraphicsKittyIsPrefix((str){ "\x1b_", 2 }));
+}
+
+/* Whether data inflates to want, or for NULL to anything. What fails leaves data alone. */
+static bool
+TestInflates(const uint8_t *data, size_t len, const kitty_command *cmd, const char *want)
+{
+    arena memory = TestArenaOf(data, len);
+    str raw = { (const char *)memory.base, len };
+    bool ok = GraphicsKittyInflate(&memory, &raw, cmd);
+
+    CHECK(ok ? raw.ptr == (const char *)memory.base : raw.len == len && !memcmp(raw.ptr, data, len));
+    ok = ok && (!want || (raw.len == 4 && !memcmp(raw.ptr, want, 4)));
+    ArenaRelease(&memory);
+    return ok;
 }
 
 static void
@@ -2397,23 +2600,23 @@ TestKittyDecode(void)
     };
     const char *dynamic = "f=32,s=128,v=256,o=z;eJztwwENAAAMAiCjv7k+CGw0uaqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqqr+ATOmizI=";
     kitty_command cmd = { .compression = 'z', .width = 1, .height = 1, .format = 32 };
-    uint8_t *valid, *raw, *out;
-    size_t n, len, out_len;
+    uint8_t *valid, *raw;
+    size_t n, len;
     bitmap b;
 
-    CHECK(!GraphicsKittyDecode(TestParse("a=T,f=24,s=1,v=1;/wAA"), &b));
+    CHECK(!TestDecodeCommand(TestParse("a=T,f=24,s=1,v=1;/wAA"), &b));
     CHECK(b.width == 1 && b.height == 1 && !memcmp(b.rgba, "\xff\0\0\xff", 4));
-    GraphicsBitmapFree(&b);
-    CHECK(!GraphicsKittyDecode(TestParse("a=T,f=100;" TEST_PNG_1X1), &b));
+    ArenaRelease(&b.memory);
+    CHECK(!TestDecodeCommand(TestParse("a=T,f=100;" TEST_PNG_1X1), &b));
     CHECK(b.width == 1 && b.height == 1 && b.rgba[0] == 255 && b.rgba[1] == 0 && b.rgba[2] == 0);
-    GraphicsBitmapFree(&b);
-    CHECK(!GraphicsKittyDecode(TestParse("a=T;" TEST_PNG_1X1), &b));
+    ArenaRelease(&b.memory);
+    CHECK(!TestDecodeCommand(TestParse("a=T;" TEST_PNG_1X1), &b));
     CHECK(b.width == 1 && b.rgba[0] == 255);
-    GraphicsBitmapFree(&b);
+    ArenaRelease(&b.memory);
 
     for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) {
         raw = TestUnb64(cases[i].b64, &n);
-        CHECK(GraphicsImageDecode((str){ (const char *)raw, n }, &b));
+        CHECK(TestImageDecode((str){ (const char *)raw, n }, &b));
         CHECK(b.width == cases[i].w && b.height == 1);
         for (size_t p = 0; p < (size_t)b.width * 4; p += 4) {
             for (int c = 0; c < 3; c++) {
@@ -2421,36 +2624,36 @@ TestKittyDecode(void)
             }
             CHECK(b.rgba[p + 3] == 255);
         }
-        GraphicsBitmapFree(&b);
+        ArenaRelease(&b.memory);
         TestFree(raw);
     }
-    CHECK(!GraphicsImageDecode((str){ "not an image", 12 }, &b));
+    CHECK(!TestImageDecode((str){ "not an image", 12 }, &b));
     raw = TestUnb64("R0lGODlhAgABAIABAP8AAAD/ACwAAAAAAQABAAACAkQBADs=", &n);
-    CHECK(GraphicsImageDecode((str){ (const char *)raw, n }, &b));
+    CHECK(TestImageDecode((str){ (const char *)raw, n }, &b));
     CHECK(!memcmp(b.rgba, "\xff\0\0\xff\0\xff\0\xff", 8));
-    GraphicsBitmapFree(&b);
+    ArenaRelease(&b.memory);
     TestFree(raw);
 
     raw = TestUnb64(TEST_CGBI_2X1, &n);
-    CHECK(GraphicsImageDecode((str){ (const char *)raw, n }, &b));
+    CHECK(TestImageDecode((str){ (const char *)raw, n }, &b));
     CHECK(b.width == 2 && !memcmp(b.rgba, "\xff\0\0\xff\0\xff\0\x80", 8));
-    GraphicsBitmapFree(&b);
+    ArenaRelease(&b.memory);
     TestFree(raw);
     raw = TestUnb64(TEST_JPEG_2X1, &n);
     CHECK(n > 2 && raw[n - 2] == 0xFF && raw[n - 1] == 0xD9);
-    CHECK(GraphicsImageDecode((str){ (const char *)raw, n - 2 }, &b));
+    CHECK(TestImageDecode((str){ (const char *)raw, n - 2 }, &b));
     CHECK(b.width == 2 && b.rgba[0] > 250 && b.rgba[1] < 5 && b.rgba[3] == 255);
-    GraphicsBitmapFree(&b);
+    ArenaRelease(&b.memory);
     TestFree(raw);
 
     for (size_t i = 0; i < sizeof zlib / sizeof *zlib; i++) {
         cmd = TestParse(zlib[i]);
-        CHECK(!GraphicsKittyDecode(cmd, &b));
+        CHECK(!TestDecodeCommand(cmd, &b));
         CHECK(b.width == 1 && b.height == 1 && b.rgba[0] == 255 && b.rgba[1] == 0 && b.rgba[2] == 0);
         CHECK(b.rgba[3] == (cmd.format == 32 ? 128 : 255));
-        GraphicsBitmapFree(&b);
+        ArenaRelease(&b.memory);
     }
-    CHECK(!GraphicsKittyDecode(TestParse(dynamic), &b));
+    CHECK(!TestDecodeCommand(TestParse(dynamic), &b));
     CHECK(b.width == 128 && b.height == 256);
     for (size_t p = 0; p < (size_t)128 * 256 * 4; p += 4) {
         if (memcmp(b.rgba + p, "\xff\0\0\x80", 4)) {
@@ -2458,102 +2661,142 @@ TestKittyDecode(void)
             break;
         }
     }
-    GraphicsBitmapFree(&b);
+    ArenaRelease(&b.memory);
 
     cmd = (kitty_command){ .compression = 'z', .width = 1, .height = 1, .format = 32 };
     valid = TestUnb64(TEST_ZLIB_RGBA, &len);
     for (size_t k = 0; k < len; k++) {
-        raw = TestMalloc(k ? k : 1);
-        memcpy(raw, valid, k);
-        CHECK(!GraphicsKittyInflate(raw, k, &cmd, &out, &out_len));
+        CHECK(!TestInflates(valid, k, &cmd, NULL));
     }
     {
         size_t at[] = { 0, 1, 2, len - 1 };
 
         for (size_t k = 0; k < 4; k++) {
-            raw = TestMalloc(len);
-            memcpy(raw, valid, len);
-            raw[at[k]] ^= 1;
-            CHECK(!GraphicsKittyInflate(raw, len, &cmd, &out, &out_len));
+            valid[at[k]] ^= 1;
+            CHECK(!TestInflates(valid, len, &cmd, NULL));
+            valid[at[k]] ^= 1;
         }
     }
-    raw = TestMalloc(len);
-    memcpy(raw, valid, len);
+    raw = TestUnb64(TEST_ZLIB_RGBA, &n);
     raw[1] = 0xbb;
-    CHECK(!GraphicsKittyInflate(raw, len, &cmd, &out, &out_len));
+    CHECK(!TestInflates(raw, len, &cmd, NULL));
+    TestFree(raw);
     raw = TestMalloc(len + 1);
     memcpy(raw, valid, len);
     raw[len] = 0;
-    CHECK(!GraphicsKittyInflate(raw, len + 1, &cmd, &out, &out_len));
-    raw = TestMalloc(len);
-    memcpy(raw, valid, len);
-    CHECK(GraphicsKittyInflate(raw, len, &cmd, &out, &out_len) && out_len == 4 && !memcmp(out, "\xff\0\0\x80", 4));
-    TestFree(out);
+    CHECK(!TestInflates(raw, len + 1, &cmd, NULL));
+    CHECK(TestInflates(raw, len, &cmd, "\xff\0\0\x80"));
+    TestFree(raw);
     TestFree(valid);
     for (size_t i = 0; i < sizeof bad / sizeof *bad; i++) {
-        CHECK(GraphicsKittyDecode(TestParse(bad[i]), &b) == -1);
+        CHECK(TestDecodeCommand(TestParse(bad[i]), &b) == -1);
     }
 }
 
-static void
-TestKittyAllocFailures(void)
+/* zlib data without compression. */
+static size_t
+TestZlibStored(const uint8_t *src, size_t len, uint8_t *dst)
 {
-    static const char *const seqs[] = {
-        "f=24,s=1,v=1,o=z;" TEST_ZLIB_RGB,
-        "f=32,s=1,v=1,o=z;" TEST_ZLIB_RGBA,
-        "f=100,S=69,o=z;" TEST_ZLIB_PNG,
-    };
+    uint32_t a = 1, b = 0;
+    size_t o = 2;
 
-    for (size_t i = 0; i < sizeof seqs / sizeof *seqs; i++) {
-        for (int mode = 0; mode < 2; mode++) {
-            int calls = 0;
+    memcpy(dst, "\x78\x01", 2);
+    for (size_t i = 0; i < len || !i;) {
+        size_t n = MIN(len - i, 65535);
 
-            for (long budget = -1; budget < calls; budget++) {
-                int before = test_allocs - test_frees;
-                bool ok;
-
-                test_alloc_calls = 0;
-                test_alloc_budget = budget;
-                if (!mode) {
-                    bitmap b;
-
-                    ok = !GraphicsKittyDecode(TestParse(seqs[i]), &b);
-                    if (ok) {
-                        GraphicsBitmapFree(&b);
-                    }
-                } else {
-                    size_t len = strlen(seqs[i]);
-                    char *owned = TestMalloc(len);
-                    kitty_store s;
-                    kitty_image img;
-
-                    GraphicsKittyStoreInit(&s);
-                    ok = owned != NULL;
-                    if (ok) {
-                        memcpy(owned, seqs[i], len);
-                        {
-                            kitty_command cmd;
-
-                            GraphicsKittyParse((str){ owned, len }, &cmd);
-                            ok = GraphicsKittyStoreLoad(&s, &cmd, (uint8_t *)owned, len, &img);
-                        }
-                        if (ok) {
-                            GraphicsKittyStoreRelease(&s, &img);
-                        }
-                    }
-                    GraphicsKittyStoreFree(&s);
-                }
-                test_alloc_budget = -1;
-                CHECK(test_allocs - test_frees == before);
-                if (budget < 0) {
-                    calls = test_alloc_calls;
-                    CHECK(ok && calls > 0);
-                    continue;
-                }
-                CHECK(!ok);
-            }
-        }
+        dst[o++] = i + n == len;
+        dst[o++] = (uint8_t)n;
+        dst[o++] = (uint8_t)(n >> 8);
+        dst[o++] = (uint8_t)~n;
+        dst[o++] = (uint8_t)(~n >> 8);
+        memcpy(dst + o, src + i, n);
+        o += n;
+        i += n;
     }
+    for (size_t i = 0; i < len; i++) {
+        a = (a + src[i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    NumPutBe32(dst + o, b << 16 | a);
+    return o + 4;
+}
+
+/* An image that turns out too large for the cache is dropped, with its placement. */
+static void
+TestKittyTooLarge(void)
+{
+    for (int async = 0; async < 2; async++) {
+        kitty_store s = TestStore();
+
+        s.async_decode = async;
+        TestKittyFeed(&s, "\x1b_Ga=T,f=24,s=1,v=1,i=1,q=2;/wAA\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
+        CHECK(s.images_len == 1 && s.placements_len == 1);
+        s.max_cache_bytes = 1;
+        GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
+        TestFinishDecodes(&s);
+        CHECK(!s.images_len && !s.placements_len);
+        GraphicsKittyStoreRelease(&s);
+        CHECK(!TestArenasOpen());
+    }
+}
+
+/* Memory that runs out at any point only costs the image, and none of it leaks. */
+static void
+TestKittyMemoryFailures(void)
+{
+    enum { SIDE = 300, STEP = 128 << 10 };
+    static const struct {
+        const char *header;
+        size_t      bytes; /* per pixel */
+        bool        zlib;
+    } kinds[] = {
+        { "a=T,f=24,s=300,v=300,i=1,q=2", 3, false },
+        { "a=T,f=32,s=300,v=300,i=1,q=2", 4, false },
+        { "a=T,f=24,s=300,v=300,o=z,i=1,q=2", 3, true },
+        { "a=T,f=32,s=300,v=300,o=z,i=1,q=2", 4, true },
+    };
+    uint8_t *px = TestMalloc(SIDE * SIDE * 4), *z = TestMalloc(SIDE * SIDE * 4 + 1024);
+    char *seq = TestMalloc(SIDE * SIDE * 6 + 2048);
+
+    for (size_t i = 0; i < SIDE * SIDE * 4; i++) {
+        px[i] = (uint8_t)(i * 7 + i / 251);
+    }
+    for (size_t k = 0; k < 2 * sizeof kinds / sizeof *kinds; k++) {
+        size_t raw = SIDE * SIDE * kinds[k / 2].bytes, at = strlen(kinds[k / 2].header);
+        size_t n = kinds[k / 2].zlib ? TestZlibStored(px, raw, z) : raw;
+        int failed = 0, drawn = 0;
+
+        memcpy(seq, kinds[k / 2].header, at);
+        seq[at++] = ';';
+        n = at + TestBase64Encode(kinds[k / 2].zlib ? z : px, n, seq + at);
+        for (size_t reserve = STEP; drawn < 2 && reserve < 64 * STEP; reserve += STEP) {
+            kitty_store s = TestStore();
+            const kitty_image *img;
+
+            s.async_decode = k % 2;
+            TestArenaReserve(reserve);
+            GraphicsKittyStoreFeed(&s, (str){ seq, n }, (kitty_cursor){ 0 }, 8, 8, 0, NULL);
+            CHECK(!s.chunks.base && !s.assembling);
+            GraphicsKittyStoreDecodeVisible(&s, 0, 0, 8);
+            TestFinishDecodes(&s);
+            img = GraphicsKittyStoreFind(&s, 1);
+            CHECK(img ? s.placements_len == 1 : !s.images_len && !s.placements_len);
+            if (img) {
+                CHECK(img->rgba && img->width == SIDE && img->rgba[0] == px[0] && img->rgba[4] == px[kinds[k / 2].bytes]);
+                drawn++;
+            } else {
+                CHECK(!drawn);
+                failed++;
+            }
+            GraphicsKittyStoreRelease(&s);
+            CHECK(!TestArenasOpen());
+            TestArenaReserve((size_t)64 << 30);
+        }
+        CHECK(failed && drawn);
+    }
+    TestFree(px);
+    TestFree(z);
+    TestFree(seq);
 }
 
 static void
@@ -2594,24 +2837,24 @@ TestKittyLazy(void)
             "\x1b_Ga=T,f=100,o=z,S=69,i=5,q=2;" TEST_ZLIB_PNG "\x1b\\",
         };
 
-        GraphicsKittyStoreInit(&s);
+        s = TestStore();
         for (int k = 0; k < 5; k++) {
             TestKittyFeed(&s, seqs[k], (kitty_cursor){ .row = (uint16_t)k }, 8, 8, 0);
         }
         for (uint32_t id = 1; id <= 5; id++) {
             const kitty_image *img = GraphicsKittyStoreFind(&s, id);
 
-            CHECK(img && img->has_pending && !img->rgba && img->width && img->height);
+            CHECK(img && img->pending.memory.base && !img->rgba && img->width && img->height);
         }
-        CHECK(GraphicsKittyStoreFind(&s, 5)->pending.compression == 'z');
+        CHECK(GraphicsKittyStoreFind(&s, 5)->pending.cmd.compression == 'z');
         CHECK(GraphicsKittyStoreFind(&s, 4)->width == 2);
         GraphicsKittyStoreDecodeVisible(&s, 0, 0, 8);
         for (uint32_t id = 1; id <= 5; id++) {
             const kitty_image *img = GraphicsKittyStoreFind(&s, id);
 
-            CHECK(img && !img->has_pending && img->rgba);
+            CHECK(img && !img->pending.memory.base && img->rgba);
         }
-        GraphicsKittyStoreFree(&s);
+        GraphicsKittyStoreRelease(&s);
     }
     TestFree(jpeg);
     TestFree(padded);
@@ -2625,7 +2868,7 @@ TestKittyLazy(void)
             const kitty_image *img;
             size_t cost;
 
-            GraphicsKittyStoreInit(&s);
+            s = TestStore();
             stbsp_snprintf(buf, sizeof buf, "a=T,%s,o=z,i=7,p=3,m=1;%.*s", fixtures[f].header, (int)split, fixtures[f].payload);
             TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 8, 0);
             CHECK(s.assembling);
@@ -2634,20 +2877,20 @@ TestKittyLazy(void)
             CHECK(!s.assembling);
             CHECK(TestReplyIs(&s, "\x1b_Gi=7,p=3;OK\x1b\\"));
             img = GraphicsKittyStoreFind(&s, 7);
-            CHECK(img && img->width == 1 && img->height == 1 && img->has_pending && !img->rgba);
+            CHECK(img && img->width == 1 && img->height == 1 && img->pending.memory.base && !img->rgba);
             cost = GraphicsKittyStoreCacheBytes(&s);
             GraphicsKittyStoreDecodeVisible(&s, 0, -10, 4);
-            CHECK(GraphicsKittyStoreFind(&s, 7)->has_pending);
+            CHECK(GraphicsKittyStoreFind(&s, 7)->pending.memory.base);
             GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
             img = GraphicsKittyStoreFind(&s, 7);
-            CHECK(img && !img->has_pending);
+            CHECK(img && !img->pending.memory.base);
             CHECK(TestPixels(img, (const char[]){ (char)255, 0, 0, (char)fixtures[f].alpha }, 4));
             CHECK(cost == GraphicsKittyStoreCacheBytes(&s));
-            GraphicsKittyStoreFree(&s);
+            GraphicsKittyStoreRelease(&s);
         }
     }
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     {
         static const char *const invalid[] = {
             "f=100,o=z,S=69;AAAA",
@@ -2658,13 +2901,12 @@ TestKittyLazy(void)
 
         for (size_t i = 0; i < 4; i++) {
             size_t len = strlen(invalid[i]);
-            uint8_t *owned = TestMalloc(len);
+            arena owned = TestArenaOf(invalid[i], len);
             kitty_command cmd;
             kitty_image img;
 
-            memcpy(owned, invalid[i], len);
-            GraphicsKittyParse((str){ (const char *)owned, len }, &cmd);
-            CHECK(!GraphicsKittyStoreLoad(&s, &cmd, owned, len, &img));
+            GraphicsKittyParse((str){ (const char *)owned.base, len }, &cmd);
+            CHECK(!GraphicsKittyStoreLoad(&s, &cmd, owned, &img));
         }
     }
     TestKittyFeed(&s, "a=T,f=32,s=1,v=1,o=z,i=7;AAAA", (kitty_cursor){ 0 }, 8, 8, 0);
@@ -2675,41 +2917,41 @@ TestKittyLazy(void)
     CHECK(TestPixels(GraphicsKittyStoreFind(&s, 7), "\xff\0\0\x80", 4));
     TestKittyFeed(&s, "a=q,o=x,i=8;", (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(TestReplyIs(&s, "\x1b_Gi=8;EINVAL:unsupported compression\x1b\\"));
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=T,f=100,i=1,q=2;" TEST_PNG_1X1 "\x1b\\", (kitty_cursor){ .row = 1 }, 8, 4, 0);
     TestKittyFeed(&s, "\x1b_Ga=t,f=100,i=2,q=2;" TEST_PNG_1X1 "\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
-    CHECK(GraphicsKittyStoreFind(&s, 1)->width == 1 && GraphicsKittyStoreFind(&s, 1)->has_pending);
+    CHECK(GraphicsKittyStoreFind(&s, 1)->width == 1 && GraphicsKittyStoreFind(&s, 1)->pending.memory.base);
     GraphicsKittyStoreDecodeVisible(&s, 0, -10, 4);
-    CHECK(GraphicsKittyStoreFind(&s, 1)->has_pending);
+    CHECK(GraphicsKittyStoreFind(&s, 1)->pending.memory.base);
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
-    CHECK(!GraphicsKittyStoreFind(&s, 1)->has_pending && GraphicsKittyStoreFind(&s, 1)->rgba[0] == 255);
-    CHECK(GraphicsKittyStoreFind(&s, 2)->has_pending);
-    GraphicsKittyStoreFree(&s);
+    CHECK(!GraphicsKittyStoreFind(&s, 1)->pending.memory.base && GraphicsKittyStoreFind(&s, 1)->rgba[0] == 255);
+    CHECK(GraphicsKittyStoreFind(&s, 2)->pending.memory.base);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=1;AAAA\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(GraphicsKittyStoreFind(&s, 1));
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
     CHECK(!GraphicsKittyStoreFind(&s, 1) && !s.placements_len);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     {
         uint8_t png[33];
         char b64[48];
 
         memcpy(png, "\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR", 16);
-        GraphicsPutBe32(png + 16, IMAGE_MAX_DIMENSION + 1);
-        GraphicsPutBe32(png + 20, 1);
+        NumPutBe32(png + 16, IMAGE_MAX_DIMENSION + 1);
+        NumPutBe32(png + 20, 1);
         memcpy(png + 24, "\x08\x06\x00\x00\x00\x00\x00\x00\x00", 9);
         TestBase64Encode(png, sizeof png, b64);
         stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=100,i=9;%s\x1b\\", b64);
         TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 8, 0);
         CHECK(TestReplyHas(&s, "EINVAL") && !GraphicsKittyStoreFind(&s, 9));
     }
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 }
 
 static void
@@ -2722,10 +2964,10 @@ TestKittyAsync(void)
     };
     kitty_store sync, as, s;
     char buf[96];
-    uint32_t last = 20 + GRAPHICS_KITTY_MAX_JOBS;
+    uint32_t last = 20 + KITTY_MAX_JOBS;
 
-    GraphicsKittyStoreInit(&sync);
-    GraphicsKittyStoreInit(&as);
+    sync = TestStore();
+    as = TestStore();
     as.async_decode = true;
     for (uint16_t row = 0; row < 3; row++) {
         TestKittyFeed(&sync, seqs[row], (kitty_cursor){ .row = row }, 8, 4, 0);
@@ -2734,10 +2976,11 @@ TestKittyAsync(void)
     GraphicsKittyStoreDecodeVisible(&sync, 0, 0, 4);
     GraphicsKittyStoreDecodeVisible(&as, 0, 0, 4);
     for (size_t i = 0; i < as.images_len; i++) {
-        CHECK(!as.images[i].has_pending);
+        CHECK(!as.images[i].pending.memory.base);
     }
-    CHECK(GraphicsKittyStoreFinishDecodes(&as));
-    CHECK(!as.jobs_len && sync.images_len == as.images_len);
+    CHECK(TestJobs(&as) == 3);
+    CHECK(TestFinishDecodes(&as));
+    CHECK(!TestJobs(&as) && sync.images_len == as.images_len);
     for (size_t i = 0; i < sync.images_len; i++) {
         const kitty_image *want = &sync.images[i];
         const kitty_image *got = GraphicsKittyStoreFind(&as, want->id);
@@ -2745,45 +2988,45 @@ TestKittyAsync(void)
         CHECK(got && got->width == want->width && got->height == want->height);
         CHECK(got && TestPixels(got, (const char *)want->rgba, (size_t)want->width * want->height * 4));
     }
-    GraphicsKittyStoreFree(&sync);
-    GraphicsKittyStoreFree(&as);
+    GraphicsKittyStoreRelease(&sync);
+    GraphicsKittyStoreRelease(&as);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     s.async_decode = true;
     TestKittyFeed(&s, "\x1b_Ga=T,f=100,i=5,q=2;" TEST_PNG_1X1 "\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
     TestKittyFeed(&s, "\x1b_Ga=d,d=I,i=5,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(!GraphicsKittyStoreFind(&s, 5));
-    CHECK(GraphicsKittyStoreFinishDecodes(&s));
+    CHECK(TestFinishDecodes(&s));
     CHECK(!GraphicsKittyStoreFind(&s, 5));
     TestKittyFeed(&s, "\x1b_Ga=T,f=24,s=1,v=1,i=6,q=2;/wAA\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
     TestKittyFeed(&s, "\x1b_Ga=T,f=24,s=1,v=1,i=6,q=2;AP8A\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
-    GraphicsKittyStoreFinishDecodes(&s);
+    TestFinishDecodes(&s);
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
-    GraphicsKittyStoreFinishDecodes(&s);
+    TestFinishDecodes(&s);
     CHECK(TestPixels(GraphicsKittyStoreFind(&s, 6), "\0\xff\0\xff", 4));
     stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=100,i=7,q=2;%.40s\x1b\\", TEST_PNG_1X1);
     TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 4, 0);
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
-    GraphicsKittyStoreFinishDecodes(&s);
+    TestFinishDecodes(&s);
     CHECK(!GraphicsKittyStoreFind(&s, 7));
     TestKittyFeed(&s, "\x1b_Ga=d,d=A,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
-    for (uint32_t k = 0; k <= GRAPHICS_KITTY_MAX_JOBS; k++) {
+    for (uint32_t k = 0; k <= KITTY_MAX_JOBS; k++) {
         stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=24,s=1,v=1,i=%u,q=2;/wAA\x1b\\", 20 + k);
         TestKittyFeed(&s, buf, (kitty_cursor){ .row = (uint16_t)(k % 4) }, 8, 4, 0);
     }
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
-    CHECK(GraphicsKittyStoreFind(&s, last) && GraphicsKittyStoreFind(&s, last)->has_pending);
-    for (uint32_t k = 0; k < GRAPHICS_KITTY_MAX_JOBS; k++) {
+    CHECK(GraphicsKittyStoreFind(&s, last) && GraphicsKittyStoreFind(&s, last)->pending.memory.base);
+    for (uint32_t k = 0; k < KITTY_MAX_JOBS; k++) {
         stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=d,d=I,i=%u,q=2;\x1b\\", 20 + k);
         TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 4, 0);
     }
-    CHECK(GraphicsKittyStoreFinishDecodes(&s));
+    CHECK(TestFinishDecodes(&s));
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
-    GraphicsKittyStoreFinishDecodes(&s);
+    TestFinishDecodes(&s);
     CHECK(TestPixels(GraphicsKittyStoreFind(&s, last), "\xff\0\0\xff", 4));
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 }
 
 static void
@@ -2795,66 +3038,67 @@ TestKittyPlacements(void)
     kitty_fed fed;
     kitty_cursor cursor = { .row = 1, .col = 2 };
     kitty_image img = { .id = 1, .width = 4, .height = 2 };
-    kitty_placement p = { .image_id = 1, .columns = 3, .span_rows = 1, .span_cols = 1 };
+    kitty_placement p = { .image_id = 1, .size.cols = 3 };
     uint64_t w, h;
 
     memset(rgba, 255, sizeof rgba);
     TestBase64Encode(rgba, sizeof rgba, b64);
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=T,f=32,s=4,v=2,i=7,q=2;%s\x1b\\", b64);
     GraphicsKittyStoreSetCellSize(&s, 2, 1);
     fed = TestKittyFeed(&s, buf, cursor, 20, 20, 0);
     CHECK(fed.moved && fed.cursor.row == 3 && fed.cursor.col == 4);
-    CHECK(GraphicsKittyStoreFind(&s, 7)->has_pending);
+    CHECK(GraphicsKittyStoreFind(&s, 7)->pending.memory.base);
     CHECK(!TestKittyFeed(&s, "\x1b_Ga=p,i=7,C=1,c=3,r=2;\x1b\\", cursor, 20, 20, 0).moved);
     fed = TestKittyFeed(&s, "\x1b_Ga=p,i=7,c=3;\x1b\\", cursor, 20, 20, 0);
     CHECK(fed.moved && fed.cursor.row == 4 && fed.cursor.col == 5);
     stbsp_snprintf(buf, sizeof buf, "\x1b_Ga=t,f=32,s=4,v=2,i=8,q=2;%s\x1b\\", b64);
     CHECK(!TestKittyFeed(&s, buf, cursor, 20, 20, 0).moved);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     GraphicsKittyStoreSetCellSize(&s, 1, 2);
     CHECK(GraphicsKittyStorePlaceImage(&s, TestImage(1, 6), (kitty_cursor){ 0 }, 0));
-    CHECK(s.placements[0].span_rows == 3);
+    CHECK(s.placements[0].span.rows == 3);
     GraphicsKittyStoreExpire(&s, 0, 1);
     GraphicsKittyStoreExpire(&s, 0, 2);
     CHECK(s.images_len == 1);
     GraphicsKittyStoreExpire(&s, 0, 3);
     CHECK(!s.images_len && !s.placements_len);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     CHECK(GraphicsKittyStorePlaceImage(&s, TestImage(1, 3), (kitty_cursor){ .base = 99 }, 0));
     GraphicsKittyStoreExpire(&s, 0, 100);
     CHECK(s.placements_len == 1);
     GraphicsKittyStoreExpire(&s, 0, 102);
     CHECK(!s.placements_len && !s.images_len);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     GraphicsKittyStoreSetCellSize(&s, 1, 2);
     CHECK(GraphicsKittyStorePlaceImage(&s, TestImage(1, 6), (kitty_cursor){ 0 }, 0));
     GraphicsKittyStoreSetCellSize(&s, 1, 1);
-    CHECK(s.placements[0].span_rows == 6);
+    CHECK(s.placements[0].span.rows == 6);
     GraphicsKittyStoreExpire(&s, 0, 3);
     CHECK(s.images_len == 1);
     GraphicsKittyStoreSetCellSize(&s, 1, 3);
     GraphicsKittyStoreExpire(&s, 0, 2);
     CHECK(!s.images_len);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
     GraphicsKittyPlacementPixelSize(&p, &img, 2, 2, &w, &h);
     CHECK(w == 6 && h == 3);
-    p.columns = 0;
-    p.rows = 3;
+    p.size.cols = 0;
+    p.size.rows = 3;
     GraphicsKittyPlacementPixelSize(&p, &img, 2, 2, &w, &h);
     CHECK(w == 12 && h == 6);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     CHECK(GraphicsKittyStorePlaceImage(&s, TestImage(1, 2), (kitty_cursor){ .row = 1, .base = 100 }, 0));
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=900,r=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ .row = 3, .base = 100 }, 4, 4,
                   0);
+    GraphicsKittyStoreExpire(&s, 0, 0);
     CHECK(s.placements[0].row == 101 && s.min_end[0] == 103);
     GraphicsKittyStoreExpire(&s, 0, 102);
     CHECK(s.images_len == 2);
@@ -2864,18 +3108,18 @@ TestKittyPlacements(void)
     CHECK(!s.placements_len && GraphicsKittyStoreFind(&s, 900));
     TestKittyFeed(&s, "\x1b_Ga=d,d=I,i=900,q=2\x1b\\", (kitty_cursor){ 0 }, 4, 4, 0);
     CHECK(!s.images_len);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     CHECK(GraphicsKittyStorePlaceImage(&s, TestImage(1, 1), (kitty_cursor){ 0 }, 1));
     CHECK(GraphicsKittyStorePlaceImage(&s, TestImage(1, 2), (kitty_cursor){ .row = 3 }, 1));
     GraphicsKittyStoreScrollRegion(&s, 1, 0, 2, 5, 1);
     CHECK(s.placements[0].row == 0 && s.placements[1].row == 2);
     GraphicsKittyStoreScrollRegion(&s, 1, 0, 2, 5, 2);
     CHECK(s.placements_len == 1 && s.placements[0].row == 0);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     CHECK(GraphicsKittyStorePlaceImage(&s, TestImage(1, 3), (kitty_cursor){ .row = 4 }, 1));
     GraphicsKittyStoreScrollRegion(&s, 1, 0, 2, 8, 3);
     CHECK(s.placements[0].row == 1);
@@ -2883,18 +3127,18 @@ TestKittyPlacements(void)
     CHECK(s.placements_len == 1);
     GraphicsKittyStoreScrollRegion(&s, 1, 0, 2, 8, 1);
     CHECK(!s.placements_len && !s.images_len);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     CHECK(GraphicsKittyStorePlaceImage(&s, TestImage(1, 1), (kitty_cursor){ .row = 1, .base = 100 }, 0));
     CHECK(GraphicsKittyStorePlaceImage(&s, TestImage(1, 1), (kitty_cursor){ .base = 90 }, 0));
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=7,q=2;/wAA/w==\x1b\\", (kitty_cursor){ .row = 2, .base = 100 }, 4, 4, 0);
     CHECK(s.images_len == 3);
     GraphicsKittyStoreDropVisible(&s, 0, 100, 4);
     CHECK(s.placements_len == 1 && s.placements[0].row == 90 && s.images_len == 2 && GraphicsKittyStoreFind(&s, 7));
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     TestKittyFeed(&s, "\x1b_Ga=t,f=32,s=1,v=1,i=2,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=3,q=2;/wAA/w==\x1b\\", (kitty_cursor){ .row = 2 }, 8, 4, 0);
@@ -2909,15 +3153,15 @@ TestKittyPlacements(void)
     CHECK(s.images_len == 4);
     TestKittyFeed(&s, "\x1b_Ga=p,i=3,C=1,q=2\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(s.placements_len == 1);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     TestKittyFeed(&s, "\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(!s.placements_len && s.images_len == 1);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     img = TestImage(1, 1);
     memcpy(img.rgba, "\0\xff\0\xff", 4);
@@ -2930,16 +3174,16 @@ TestKittyPlacements(void)
     CHECK(TestPixels(GraphicsKittyStoreFind(&s, 1), "\xff\0\0\xff", 4));
     CHECK(TestPixels(GraphicsKittyStoreFind(&s, 2), "\0\xff\0\xff", 4));
     CHECK(TestPixels(GraphicsKittyStoreFind(&s, 3), "\0\0\xff\xff", 4));
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=t,f=32,s=1,v=1,i=4294967295,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     TestKittyFeed(&s, "\x1b_Ga=t,f=32,s=1,v=1,i=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     s.next_id = UINT32_MAX;
     CHECK(GraphicsKittyStorePlaceImage(&s, TestImage(1, 1), (kitty_cursor){ 0 }, 0));
     CHECK(s.images_len == 3 && GraphicsKittyStoreFind(&s, 2)->assigned);
     CHECK(!GraphicsKittyStoreFind(&s, UINT32_MAX)->assigned && !GraphicsKittyStoreFind(&s, 1)->assigned);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 }
 
 static void
@@ -2949,7 +3193,7 @@ TestKittyCache(void)
     char buf[128];
     uint32_t anonymous;
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     s.max_cache_bytes = 24;
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     for (int id = 2; id < 5; id++) {
@@ -2964,9 +3208,9 @@ TestKittyCache(void)
     CHECK(GraphicsKittyStoreFind(&s, 1)->rgba[0] == 255);
     TestKittyFeed(&s, "\x1b_Ga=p,i=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(TestReplyHas(&s, "ENOENT"));
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=t,f=32,s=1,v=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     anonymous = s.images[0].id;
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=7,C=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
@@ -2977,10 +3221,10 @@ TestKittyCache(void)
     TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(GraphicsKittyStoreFind(&s, anonymous) && s.placements_len == KITTY_MAX_PLACEMENTS);
     CHECK(s.placements[KITTY_MAX_PLACEMENTS - 1].image_id == anonymous);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
     for (int v = 0; v < 2; v++) {
-        GraphicsKittyStoreInit(&stores[v]);
+        stores[v] = TestStore();
         stores[v].max_cache_bytes = 24;
     }
     for (int id = 1; id < 6; id++) {
@@ -2999,8 +3243,8 @@ TestKittyCache(void)
         CHECK(!GraphicsKittyStoreFind(&stores[0], id) == !GraphicsKittyStoreFind(&stores[1], id));
     }
     CHECK(!GraphicsKittyStoreFind(&stores[0], 1) && GraphicsKittyStoreFind(&stores[0], 3));
-    GraphicsKittyStoreFree(&stores[0]);
-    GraphicsKittyStoreFree(&stores[1]);
+    GraphicsKittyStoreRelease(&stores[0]);
+    GraphicsKittyStoreRelease(&stores[1]);
 }
 
 static void
@@ -3009,7 +3253,7 @@ TestKittyDelete(void)
     kitty_store s;
     char buf[256];
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=1,C=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ .row = 1, .base = 100 }, 8, 4, 0);
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=2,C=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ .base = 90 }, 8, 4, 0);
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=3,C=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ .base = 100 }, 8, 4, 1);
@@ -3017,9 +3261,9 @@ TestKittyDelete(void)
     CHECK(s.placements_len == 2 && s.images_len == 3);
     TestKittyFeed(&s, "\x1b_Ga=p,i=1,C=1,q=2;\x1b\\", (kitty_cursor){ .base = 100 }, 8, 4, 0);
     CHECK(s.placements_len == 3);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=7,p=11,C=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     TestKittyFeed(&s, "\x1b_Ga=p,i=7,p=22,C=1,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 1);
     TestKittyFeed(&s, "\x1b_Ga=d,d=I,i=7,p=11,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
@@ -3028,9 +3272,9 @@ TestKittyDelete(void)
     CHECK(GraphicsKittyStoreFind(&s, 7));
     TestKittyFeed(&s, "\x1b_Ga=d,d=I,i=7,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(!GraphicsKittyStoreFind(&s, 7));
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=7,c=3,r=2,C=1,q=2;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     TestKittyFeed(&s, "\x1b_Ga=d,d=?,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(s.placements_len == 1);
@@ -3039,16 +3283,16 @@ TestKittyDelete(void)
     TestKittyFeed(&s, "\x1b_Ga=p,i=7,c=3,r=2,C=1,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     TestKittyFeed(&s, "\x1b_Ga=d,d=p,x=3,y=2,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(!s.placements_len);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=t,f=32,s=1,v=1,i=7,m=1,q=2;/wAA\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(s.assembling);
     TestKittyFeed(&s, "\x1b_Ga=d,d=i,i=7,q=2;\x1b\\", (kitty_cursor){ 0 }, 8, 4, 0);
     CHECK(!s.assembling && !s.chunks_len);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     {
         size_t mid = strlen(TEST_PNG_1X1) / 2;
 
@@ -3057,11 +3301,11 @@ TestKittyDelete(void)
         stbsp_snprintf(buf, sizeof buf, "\x1b_Gm=0;%s\x1b\\", TEST_PNG_1X1 + mid);
         CHECK(!TestKittyFeed(&s, buf, (kitty_cursor){ 0 }, 8, 8, 0).moved);
         CHECK(s.images_len == 1 && s.placements_len == 1 && s.placements[0].image_id == 7);
-        CHECK(s.placements[0].columns == 2 && s.placements[0].rows == 3);
+        CHECK(s.placements[0].size.cols == 2 && s.placements[0].size.rows == 3);
     }
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=T,f=100,i=4,C=1;" TEST_PNG_1X1 "\x1b\\", (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(s.images_len == 1 && s.placements_len == 1);
     TestKittyFeed(&s, "\x1b_Ga=d,d=a,q=2\x1b\\", (kitty_cursor){ 0 }, 8, 8, 0);
@@ -3072,7 +3316,7 @@ TestKittyDelete(void)
     CHECK(s.placements_len == 1 && s.placements[0].col == 1);
     TestKittyFeed(&s, "\x1b_Ga=d,d=A,q=2\x1b\\", (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(!s.images_len);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 }
 
 static void
@@ -3081,14 +3325,14 @@ TestKittyReplies(void)
     kitty_store s;
     char *first, *payload;
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=q,t=d,i=31;AAAA\x1b\\", (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(TestReplyIs(&s, "\x1b_Gi=31;OK\x1b\\") && !s.dirty);
     TestKittyFeed(&s, "\x1b_Ga=q,t=s,i=2;AAAA\x1b\\", (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(TestReplyHas(&s, "EINVAL"));
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "\x1b_Ga=T,f=32,s=1,v=1,i=7,p=1,C=1;/wAA/w==\x1b\\", (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(TestReplyIs(&s, "\x1b_Gi=7,p=1;OK\x1b\\"));
     TestKittyFeed(&s, "\x1b_Ga=p,i=7,p=2,C=1\x1b\\", (kitty_cursor){ 0 }, 8, 8, 0);
@@ -3101,9 +3345,9 @@ TestKittyReplies(void)
     CHECK(TestReplyIs(&s, "\x1b_Gi=7;OK\x1b\\"));
     TestKittyFeed(&s, "a=p,i=7,p=0,C=1", (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(TestReplyIs(&s, "\x1b_Gi=7;OK\x1b\\"));
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, "a=T,f=32,s=1,v=1,i=7,p=3,C=1,m=1;/wAA", (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(!s.reply_len);
     TestKittyFeed(&s, "m=0;/w==", (kitty_cursor){ 0 }, 8, 8, 0);
@@ -3116,9 +3360,9 @@ TestKittyReplies(void)
     CHECK(!s.reply_len);
     TestKittyFeed(&s, "a=p,i=8,p=3,q=2", (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(!s.reply_len);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     s.max_transfer = 64 * 1024;
     payload = TestMalloc(s.max_transfer + 1);
     memset(payload, 'A', s.max_transfer);
@@ -3135,24 +3379,22 @@ TestKittyReplies(void)
     CHECK(s.images_len == 1);
     TestFree(payload);
     TestFree(first);
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 }
 
 typedef struct {
-    uint8_t *buf;
-    size_t   len;
-    int      taken;
+    arena buf;
+    int   taken;
 } test_donor;
 
-static uint8_t *
-TestDonorTake(void *ctx, size_t *len)
+static arena
+TestDonorTake(void *ctx)
 {
     test_donor *d = ctx;
-    uint8_t *buf = d->buf;
+    arena buf = d->buf;
 
     d->taken++;
-    d->buf = NULL;
-    *len = d->len;
+    d->buf = (arena){ 0 };
     return buf;
 }
 
@@ -3161,22 +3403,21 @@ TestKittyDonor(void)
 {
     static const char seq[] = "\x1b_Ga=T,f=100,i=3,q=2;" TEST_PNG_1X1 "\x1b\\";
     size_t pad = 5, len = sizeof seq - 1;
-    test_donor d = { TestMalloc(pad + len), pad + len, 0 };
+    test_donor d = { 0 };
     kitty_donor donor = { &d, pad, TestDonorTake };
     kitty_store s;
     const kitty_image *img;
-    int allocs;
+    uint8_t *buf = ArenaPush(&d.buf, pad + len);
 
-    memcpy(d.buf + pad, seq, len);
-    GraphicsKittyStoreInit(&s);
-    allocs = test_alloc_calls;
-    GraphicsKittyStoreFeed(&s, (str){ (const char *)d.buf + pad, len }, (kitty_cursor){ 0 }, 8, 4, 0, &donor);
+    memcpy(buf + pad, seq, len);
+    s = TestStore();
+    GraphicsKittyStoreFeed(&s, (str){ (const char *)buf + pad, len }, (kitty_cursor){ 0 }, 8, 4, 0, &donor);
     img = GraphicsKittyStoreFind(&s, 3);
-    CHECK(d.taken == 1 && img && img->has_pending && img->pending.owned);
-    CHECK(test_alloc_calls - allocs <= 4);
+    CHECK(d.taken == 1 && img && img->pending.memory.base);
+    CHECK(img->pending.memory.base == buf);
     GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
     CHECK(TestPixels(GraphicsKittyStoreFind(&s, 3), "\xff\0\0\xff", 4));
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
 }
 
 #if defined(_WIN32)
@@ -3205,6 +3446,7 @@ TestKittyFiles(void)
         { "f=100,S=69", TEST_ZLIB_PNG, 255 },
     };
     char tmp[MAX_PATH + 1], path[MAX_PATH + 64], path_b64[512], seq[1024];
+    arena memory = { 0 };
     uint8_t *raw;
     size_t n;
     kitty_store s;
@@ -3217,12 +3459,12 @@ TestKittyFiles(void)
     TestFree(raw);
     TestBase64Encode((const uint8_t *)path, strlen(path), path_b64);
     stbsp_snprintf(seq, sizeof seq, "\x1b_Ga=T,f=100,t=f,i=9,C=1,c=1,r=1;%s\x1b\\", path_b64);
-    GraphicsKittyStoreInit(&s);
+    s = TestStore();
     TestKittyFeed(&s, seq, (kitty_cursor){ 0 }, 8, 8, 0);
     CHECK(s.images_len == 1 && s.placements_len == 1 && TestReplyIs(&s, "\x1b_Gi=9;OK\x1b\\"));
-    GraphicsKittyStoreFree(&s);
+    GraphicsKittyStoreRelease(&s);
     cmd = (kitty_command){ .transmission = 't', .payload = { path_b64, strlen(path_b64) } };
-    CHECK(!GraphicsKittyLoadPayload(&cmd, &n));
+    CHECK(!GraphicsKittyReadFile(&cmd, &memory, &n));
     CHECK(GraphicsKittyPathExists((str){ path_b64, strlen(path_b64) }));
     remove(path);
 
@@ -3234,16 +3476,16 @@ TestKittyFiles(void)
             char medium = m ? 't' : 'f';
 
             CHECK(TestWriteFile(path, raw, n));
-            GraphicsKittyStoreInit(&s);
+            s = TestStore();
             stbsp_snprintf(seq, sizeof seq, "a=T,%s,o=z,t=%c,i=9;%s", fixtures[f].header, medium, path_b64);
             TestKittyFeed(&s, seq, (kitty_cursor){ 0 }, 8, 8, 0);
             CHECK(TestReplyIs(&s, "\x1b_Gi=9;OK\x1b\\"));
-            CHECK(GraphicsKittyStoreFind(&s, 9) && GraphicsKittyStoreFind(&s, 9)->has_pending);
+            CHECK(GraphicsKittyStoreFind(&s, 9) && GraphicsKittyStoreFind(&s, 9)->pending.memory.base);
             GraphicsKittyStoreDecodeVisible(&s, 0, 0, 4);
             CHECK(TestPixels(GraphicsKittyStoreFind(&s, 9), (const char[]){ (char)255, 0, 0, (char)fixtures[f].alpha },
                              4));
             CHECK(GraphicsKittyPathExists((str){ path_b64, strlen(path_b64) }) == (medium == 'f'));
-            GraphicsKittyStoreFree(&s);
+            GraphicsKittyStoreRelease(&s);
         }
         TestFree(raw);
     }
@@ -3256,7 +3498,7 @@ TestKittyFiles(void)
         for (size_t i = 0; i < sizeof rejected / sizeof *rejected; i++) {
             TestBase64Encode((const uint8_t *)rejected[i], strlen(rejected[i]), path_b64);
             cmd = (kitty_command){ .transmission = 'f', .payload = { path_b64, strlen(path_b64) } };
-            CHECK(!GraphicsKittyLoadPayload(&cmd, &n));
+            CHECK(!GraphicsKittyReadFile(&cmd, &memory, &n));
         }
     }
     stbsp_snprintf(path, sizeof path, "%stty-graphics-protocol-%lu", tmp, GetCurrentProcessId());
@@ -3266,14 +3508,14 @@ TestKittyFiles(void)
 
         stbsp_snprintf(outside, sizeof outside, "%s..\\tty-graphics-protocol-%lu", tmp, GetCurrentProcessId());
         stbsp_snprintf(sub, sizeof sub, "%ssub\\tty-graphics-protocol-%lu", tmp, GetCurrentProcessId());
-        CHECK(!PlatformFileTakeTemp(outside, GRAPHICS_KITTY_TEMP_MARK, 64, &n));
-        CHECK(!PlatformFileTakeTemp(sub, GRAPHICS_KITTY_TEMP_MARK, 64, &n));
+        CHECK(!PlatformFileTakeTemp(&memory, outside, GRAPHICS_KITTY_TEMP_MARK, 64, &n));
+        CHECK(!PlatformFileTakeTemp(&memory, sub, GRAPHICS_KITTY_TEMP_MARK, 64, &n));
     }
     TestBase64Encode((const uint8_t *)path, strlen(path), path_b64);
     cmd = (kitty_command){ .transmission = 't', .payload = { path_b64, strlen(path_b64) } };
-    raw = GraphicsKittyLoadPayload(&cmd, &n);
+    raw = GraphicsKittyReadFile(&cmd, &memory, &n);
     CHECK(raw && n == 4 && !memcmp(raw, "abcd", 4));
-    TestFree(raw);
+    ArenaRelease(&memory);
     CHECK(!PlatformFileExists(path));
     remove(path);
 }
@@ -3305,23 +3547,27 @@ TestUtf8Encode(uint32_t cp, char *out)
     return 4;
 }
 
+/* The arena it is in is kept right before it. */
+#define TEST_VT_AT ((sizeof(arena) + ARENA_ALIGN - 1) / ARENA_ALIGN * ARENA_ALIGN)
+
 static vt_state *
 TestVtNew(uint16_t cols, uint16_t rows, uint32_t scrollback)
 {
-    vt_state *vt = TestMalloc(sizeof *vt);
+    arena memory = { 0 };
+    arena *kept = ArenaPush(&memory, sizeof *kept);
+    vt_state *vt = VtPlaceInMemory((vt_params){ cols, rows, scrollback }, &memory);
 
-    if (!vt || VtInit(vt, cols, rows, scrollback)) {
-        fprintf(stderr, "VtInit failed\n");
-        exit(1);
-    }
+    *kept = memory;
     return vt;
 }
 
 static void
 TestVtDel(vt_state *vt)
 {
-    VtFree(vt);
-    TestFree(vt);
+    arena memory = *(arena *)((uint8_t *)vt - TEST_VT_AT);
+
+    GraphicsKittyStoreRelease(&vt->kitty);
+    ArenaRelease(&memory);
 }
 
 static void
@@ -3617,35 +3863,48 @@ TestFeedTextReference(vt_state *vt, const char *bytes, size_t n)
 }
 
 typedef struct {
-    ring     ring;
-    vt_state vt;
+    ring    *ring;
+    arena    memory;
+    vt_state *vt;
 } test_term;
+
+static test_term *
+TestTermNewWith(uint16_t cols, uint16_t rows, uint32_t scrollback)
+{
+    arena memory = { 0 };
+    test_term *t = ArenaPush(&memory, sizeof *t);
+
+    t->ring = TestRingNew(TEST_RING);
+    if (!t->ring) {
+        fprintf(stderr, "TestTermNew failed\n");
+        exit(1);
+    }
+    t->ring->exact = true;
+    t->vt = VtPlaceInMemory((vt_params){ cols, rows, scrollback }, &memory);
+    t->memory = memory;
+    return t;
+}
 
 static test_term *
 TestTermNew(uint16_t cols, uint16_t rows)
 {
-    test_term *t = TestMalloc(sizeof *t);
-
-    if (!t || RingCreate(&t->ring, TEST_RING) || VtInit(&t->vt, cols, rows, 20)) {
-        fprintf(stderr, "TestTermNew failed\n");
-        exit(1);
-    }
-    t->ring.exact = true;
-    return t;
+    return TestTermNewWith(cols, rows, 20);
 }
 
 static void
 TestTermDel(test_term *t)
 {
-    VtFree(&t->vt);
-    RingDestroy(&t->ring);
-    TestFree(t);
+    arena memory = t->memory;
+
+    GraphicsKittyStoreRelease(&t->vt->kitty);
+    RingRelease(t->ring);
+    ArenaRelease(&memory);
 }
 
 static void
 TestTermFeedN(test_term *t, const char *bytes, size_t n)
 {
-    RingFeedAll(&t->ring, VtSink(&t->vt), (str){ bytes, n });
+    RingFeedAll(t->ring, VtSink(t->vt), (str){ bytes, n });
 }
 
 #define TERM_FEED(t, lit) TestTermFeedN((t), (lit), sizeof(lit) - 1)
@@ -3653,7 +3912,7 @@ TestTermFeedN(test_term *t, const char *bytes, size_t n)
 static size_t
 TestTermText(test_term *t, uint16_t row, uint16_t col, char *buf)
 {
-    cell c = VtCell(&t->vt, row, col);
+    cell c = VtCell(t->vt, row, col);
     uint32_t one;
     size_t len, n = 0;
     const uint32_t *cps;
@@ -3661,7 +3920,7 @@ TestTermText(test_term *t, uint16_t row, uint16_t col, char *buf)
     if (c.codepoint == 0) {
         return 0;
     }
-    cps = GridStylesText(t->vt.styles, c, &one, &len);
+    cps = GridStylesText(t->vt->styles, c, &one, &len);
     for (size_t i = 0; i < len; i++) {
         n += TestUtf8Encode(cps[i], buf + n);
     }
@@ -3686,9 +3945,9 @@ TestTermCellIs(test_term *t, uint16_t row, uint16_t col, const char *want, size_
 static bool
 TestTermCursorIs(test_term *t, uint16_t row, uint16_t col, bool pending)
 {
-    cursor c = VtCursor(&t->vt);
+    cursor c = VtCursor(t->vt);
 
-    return c.row == row && c.col == col && VtGrid(&t->vt)->wrap_pending == pending;
+    return c.row == row && c.col == col && VtGrid(t->vt)->wrap_pending == pending;
 }
 
 static bool
@@ -3840,10 +4099,10 @@ TestVtScreens(void)
     vt = TestVtNew(4, 2, 8);
     VtPrintCodepoint(vt, 'A');
     VtPrintCodepoint(vt, 'B');
-    CHECK(VtResize(vt, 6, 3) == 0);
+    VtResize(vt, 6, 3);
     CHECK(vt->cols == 6 && vt->rows == 3);
     CHECK(TestCp(vt, 0, 0) == 'A' && TestCp(vt, 0, 1) == 'B' && TestCp(vt, 0, 4) == ' ');
-    CHECK(VtResize(vt, 3, 2) == 0);
+    VtResize(vt, 3, 2);
     CHECK(TestCp(vt, 0, 0) == 'A' && TestCp(vt, 0, 1) == 'B');
     TestVtDel(vt);
 
@@ -4044,8 +4303,8 @@ TestVtHost(void)
 
     t = TestTermNew(8, 2);
     TERM_FEED(t, "\x1b]2;title\x07\x1b[c\x1b" "c");
-    CHECK(VtTakeReply(&t->vt).len != 0);
-    r = VtTakeHostRequests(&t->vt);
+    CHECK(VtTakeReply(t->vt).len != 0);
+    r = VtTakeHostRequests(t->vt);
     CHECK(r.title.ptr && TestStrIs(r.title, "title"));
     TestTermDel(t);
 
@@ -4094,7 +4353,7 @@ TestVtHost(void)
 
     t = TestTermNew(10, 4);
     TERM_FEED(t, "\x1b[>0q\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\\x1b[c");
-    CHECK(REPLY_IS(&t->vt, "\x1bP>|ghostty\x1b\\" "\x1b_Gi=31;OK\x1b\\" "\x1b[?62;22;28c"));
+    CHECK(REPLY_IS(t->vt, "\x1bP>|ghostty\x1b\\" "\x1b_Gi=31;OK\x1b\\" "\x1b[?62;22;28c"));
     TestTermDel(t);
 }
 
@@ -4186,9 +4445,9 @@ TestVtReflow(void)
     vt_state *vt = TestVtNew(8, 2, 16);
 
     TestPrintAscii(vt, "ABCDEFGH");
-    CHECK(VtResize(vt, 4, 4) == 0);
+    VtResize(vt, 4, 4);
     CHECK(TestCp(vt, 0, 0) == 'A' && TestCp(vt, 0, 3) == 'D' && TestCp(vt, 1, 0) == 'E' && TestCp(vt, 1, 3) == 'H');
-    CHECK(VtResize(vt, 8, 2) == 0);
+    VtResize(vt, 8, 2);
     CHECK(TestCp(vt, 0, 0) == 'A' && TestCp(vt, 0, 7) == 'H' && TestCp(vt, 1, 0) == ' ');
     TestVtDel(vt);
 
@@ -4196,14 +4455,14 @@ TestVtReflow(void)
     VtPrintCodepoint(vt, 'a');
     VtPrintCodepoint(vt, 'b');
     VtPrintCodepoint(vt, 0x754C);
-    CHECK(VtResize(vt, 5, 2) == 0);
+    VtResize(vt, 5, 2);
     VtPrintCodepoint(vt, 'X');
     CHECK(TestCp(vt, 0, 3) == 0 && TestCp(vt, 0, 4) == 'X');
     TestVtDel(vt);
 
     vt = TestVtNew(4, 4, 16);
     VtFeedText(vt, STR("ab\xe7\x95\x8c"));
-    CHECK(VtResize(vt, 3, 4) == 0);
+    VtResize(vt, 3, 4);
     VtFeedText(vt, STR("Z"));
     CHECK(TestCp(vt, 1, 1) == 0 && TestCp(vt, 1, 2) == 'Z');
     TestVtDel(vt);
@@ -4212,13 +4471,13 @@ TestVtReflow(void)
     VtGrid(vt)->pen.bg = (color){ 200, 0, 0, 255 };
     VtFeedText(vt, STR(" "));
     VtGrid(vt)->pen.bg = vt->scheme.bg;
-    CHECK(VtResize(vt, 5, 4) == 0);
+    VtResize(vt, 5, 4);
     CHECK(TestStyleAt(vt, 0, 0).bg.r == 200);
     TestVtDel(vt);
 
     vt = TestVtNew(4, 4, 16);
     VtFeedText(vt, STR("AAAABBBBCCCCDDDD"));
-    CHECK(VtResize(vt, 4, 2) == 0);
+    VtResize(vt, 4, 2);
     CHECK(TestCp(vt, VtCursor(vt).row, 0) == 'D');
     CHECK(VtGrid(vt)->wrap_pending);
     TestVtDel(vt);
@@ -4246,7 +4505,7 @@ TestVtImages(void)
     vt = TestVtNew(10, 4, 0);
     TestCsiOn(vt, "\x1b[?2;3;65535;65535S");
     CHECK(TAKE_REPLY_IS(vt, "\x1b[?2;0;2048;2048S"));
-    CHECK(VtResize(vt, 400, 4) == 0);
+    VtResize(vt, 400, 4);
     TestCsiOn(vt, "\x1b[?2;1S");
     CHECK(TAKE_REPLY_IS(vt, "\x1b[?2;0;3200;2048S"));
     TestCsiOn(vt, "\x1b[?2;2S");
@@ -4325,7 +4584,7 @@ TestVtImages(void)
     VtSetPixelSize(vt, 4, 4, 0, 0);
     VtFeedKitty(vt, STR("\x1b_Ga=T,f=32,s=1,v=1,i=8,q=2;/wAA/w==\x1b\\"), NULL);
     CHECK(VtCursor(vt).row == 1 && VtCursor(vt).col == 1);
-    CHECK(VtResize(vt, 4, 4) == 0);
+    VtResize(vt, 4, 4);
     CHECK(VtCursor(vt).row == 1 && VtCursor(vt).col == 1);
     TestVtDel(vt);
 
@@ -4344,28 +4603,27 @@ static void
 TestVtPlaceholders(void)
 {
     test_term *t = TestTermNew(10, 6);
-    kitty_virtual v;
 
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
     TERM_FEED(t, "\x1b_Ga=T,U=1,q=2,f=32,s=2,v=1,i=42,c=2,r=1;/wAA/wAA//8=\x1b\\");
     CHECK(TestTermCursorIs(t, 0, 0, false));
-    CHECK(GraphicsKittyStoreVirtualFor(&t->vt.kitty, 42, 0, &v));
-    CHECK(t->vt.kitty.placements_len == 0);
+    CHECK(GraphicsKittyStoreVirtual(&t->vt->kitty, 42));
+    CHECK(t->vt->kitty.placements_len == 0);
     TERM_FEED(t, "\x1b[38;5;42m\xf4\x8e\xbb\xae\xcc\x85\xcc\x85\xf4\x8e\xbb\xae\xcc\x85\xcc\x8d\x1b[39m");
     CHECK(TestTermCursorIs(t, 0, 2, false));
-    CHECK(GridStyleImage(GridStylesOf(t->vt.styles, VtCell(&t->vt, 0, 0))) == 42);
-    CHECK(GridStyleImage(GridStylesOf(t->vt.styles, VtCell(&t->vt, 0, 1))) == 42);
+    CHECK(GridStyleImage(GridStylesOf(t->vt->styles, VtCell(t->vt, 0, 0))) == 42);
+    CHECK(GridStyleImage(GridStylesOf(t->vt->styles, VtCell(t->vt, 0, 1))) == 42);
     TERM_FEED(t, "\r\n\x1b[38;2;0;1;2m\xf4\x8e\xbb\xae\xcc\x85\xcc\x85");
-    CHECK(GridStyleImage(GridStylesOf(t->vt.styles, VtCell(&t->vt, 1, 0))) == 0x000102);
+    CHECK(GridStyleImage(GridStylesOf(t->vt->styles, VtCell(t->vt, 1, 0))) == 0x000102);
     TERM_FEED(t, "\r\n\x1b[38;5;42m\x1b[38;2;9;9;9m\xf4\x8e\xbb\xae\xcc\x85\xcc\x85");
-    CHECK(GridStyleImage(GridStylesOf(t->vt.styles, VtCell(&t->vt, 2, 0))) == 0x090909);
+    CHECK(GridStyleImage(GridStylesOf(t->vt->styles, VtCell(t->vt, 2, 0))) == 0x090909);
     TERM_FEED(t, "\r\n\x1b[?2027h\x1b[38;5;42m\xf4\x8e\xbb\xae\xcc\x85\xcc\x85\x1b[?2027l");
-    CHECK(GridStyleImage(GridStylesOf(t->vt.styles, VtCell(&t->vt, 3, 0))) == 42);
+    CHECK(GridStyleImage(GridStylesOf(t->vt->styles, VtCell(t->vt, 3, 0))) == 42);
     TERM_FEED(t, "\r\n\x1b[38;5;42me\xcc\x81");
-    CHECK(GridStyleImage(GridStylesOf(t->vt.styles, VtCell(&t->vt, 4, 0))) == 0);
+    CHECK(GridStyleImage(GridStylesOf(t->vt->styles, VtCell(t->vt, 4, 0))) == 0);
     TERM_FEED(t, "\x1b_Ga=d,d=I,i=42,q=2\x1b\\");
-    CHECK(!GraphicsKittyStoreVirtualFor(&t->vt.kitty, 42, 0, &v));
-    CHECK(GraphicsKittyStoreFind(&t->vt.kitty, 42) == NULL);
+    CHECK(!GraphicsKittyStoreVirtual(&t->vt->kitty, 42));
+    CHECK(GraphicsKittyStoreFind(&t->vt->kitty, 42) == NULL);
     TestTermDel(t);
 }
 
@@ -4384,7 +4642,7 @@ TestVtLargeKitty(void)
     b64_len = TestBase64Encode(rgba, raw_len, b64);
     for (int chunked = 1; chunked >= 0; chunked--) {
         test_buf stream = { 0 };
-        ring r;
+        ring *r;
         vt_state *vt;
         const kitty_image *img;
         char head[96];
@@ -4410,9 +4668,9 @@ TestVtLargeKitty(void)
             TestBufPut(&stream, b64, b64_len);
             TestBufPut(&stream, "\x1b\\", 2);
         }
-        CHECK(RingCreate(&r, 64 * 1024) == 0);
+        CHECK((r = TestRingNew(64 * 1024)) != NULL);
         vt = TestVtNew(80, 24, 100);
-        RingFeedAll(&r, VtSink(vt), (str){ stream.ptr, stream.len });
+        RingFeedAll(r, VtSink(vt), (str){ stream.ptr, stream.len });
         img = GraphicsKittyStoreFind(&vt->kitty, 7);
         CHECK(img != NULL);
         if (img) {
@@ -4421,11 +4679,11 @@ TestVtLargeKitty(void)
             VtPrepareImages(vt);
             img = GraphicsKittyStoreFind(&vt->kitty, 7);
             CHECK(img && img->rgba && !memcmp(img->rgba, rgba, raw_len));
-            CHECK(vt->kitty.chunks_cap == 0);
-            CHECK(r.stream_cap <= 1024 * 1024);
+            CHECK(!vt->kitty.chunks.base);
+            CHECK(r->stream.committed <= 1024 * 1024);
         }
         TestVtDel(vt);
-        RingDestroy(&r);
+        RingRelease(r);
         TestBufFree(&stream);
     }
     TestFree(b64);
@@ -4603,12 +4861,14 @@ TestVtStyleCompaction(void)
     int bad = 0;
 
     for (int round = 0; round < 12 && !bad; round++) {
-        ring ra, rb;
+        ring *ra, *rb;
         vt_state *a = TestVtNew(13, 6, 30), *b = TestVtNew(13, 6, 30);
         uint32_t gens = 0;
 
-        CHECK(RingCreate(&ra, TEST_RING) == 0 && RingCreate(&rb, TEST_RING) == 0);
-        ra.exact = rb.exact = true;
+        ra = TestRingNew(TEST_RING);
+        rb = TestRingNew(TEST_RING);
+        CHECK(ra && rb);
+        ra->exact = rb->exact = true;
         a->styles->limit = 16;
         for (int step = 0; step < 1500; step++) {
             char buf[48];
@@ -4624,7 +4884,7 @@ TestVtStyleCompaction(void)
                 piece = pieces[TestRandom(sizeof pieces / sizeof *pieces)];
                 n = strlen(piece);
             }
-            TestVtRingPair(&ra, &rb, a, b, piece, n);
+            TestVtRingPair(ra, rb, a, b, piece, n);
             if (a->styles->gen != gen) {
                 gens++;
             }
@@ -4651,8 +4911,8 @@ TestVtStyleCompaction(void)
         CHECK(a->styles->list_len <= a->styles->limit);
         TestVtDel(a);
         TestVtDel(b);
-        RingDestroy(&ra);
-        RingDestroy(&rb);
+        RingRelease(ra);
+        RingRelease(rb);
     }
     CHECK(bad == 0);
 }
@@ -4670,16 +4930,18 @@ TestVtExtents(void)
     int bad = 0;
 
     for (int round = 0; round < 40 && !bad; round++) {
-        ring ra, rb;
+        ring *ra, *rb;
         vt_state *a = TestVtNew(13, 6, 20), *b = TestVtNew(13, 6, 20);
 
-        CHECK(RingCreate(&ra, TEST_RING) == 0 && RingCreate(&rb, TEST_RING) == 0);
-        ra.exact = rb.exact = true;
+        ra = TestRingNew(TEST_RING);
+        rb = TestRingNew(TEST_RING);
+        CHECK(ra && rb);
+        ra->exact = rb->exact = true;
         b->grids[0].lazy_clear = b->grids[1].lazy_clear = false;
         for (int step = 0; step < 400 && !bad; step++) {
             const char *piece = pieces[TestRandom(sizeof pieces / sizeof *pieces)];
 
-            TestVtRingPair(&ra, &rb, a, b, piece, strlen(piece));
+            TestVtRingPair(ra, rb, a, b, piece, strlen(piece));
             if (step % 97 == 96) {
                 uint16_t cols = (uint16_t)(8 + TestRandom(10));
 
@@ -4700,8 +4962,8 @@ TestVtExtents(void)
         }
         TestVtDel(a);
         TestVtDel(b);
-        RingDestroy(&ra);
-        RingDestroy(&rb);
+        RingRelease(ra);
+        RingRelease(rb);
     }
     CHECK(bad == 0);
 }
@@ -4717,11 +4979,13 @@ TestVtPruning(void)
     int bad = 0;
 
     for (int round = 0; round < 60 && !bad; round++) {
-        ring ra, rb;
+        ring *ra, *rb;
         vt_state *a = TestVtNew(13, 4, 20), *b = TestVtNew(13, 4, 20);
 
-        CHECK(RingCreate(&ra, TEST_RING) == 0 && RingCreate(&rb, TEST_RING) == 0);
-        rb.exact = true;
+        ra = TestRingNew(TEST_RING);
+        rb = TestRingNew(TEST_RING);
+        CHECK(ra && rb);
+        rb->exact = true;
         for (int step = 0; step < 40 && !bad; step++) {
             uint32_t idx[30];
 
@@ -4729,11 +4993,11 @@ TestVtPruning(void)
                 idx[i] = TestRandom(sizeof pieces / sizeof *pieces);
             }
             for (int i = 0; i < 30; i++) {
-                RingAppend(&ra, (str){ pieces[idx[i]], strlen(pieces[idx[i]]) });
-                RingAppend(&rb, (str){ pieces[idx[i]], strlen(pieces[idx[i]]) });
+                RingAppend(ra, (str){ pieces[idx[i]], strlen(pieces[idx[i]]) });
+                RingAppend(rb, (str){ pieces[idx[i]], strlen(pieces[idx[i]]) });
             }
-            RingDrain(&ra, VtSink(a), DRAIN_PRESSURE);
-            RingDrain(&rb, VtSink(b), DRAIN_PRESSURE);
+            RingDrain(ra, VtSink(a), DRAIN_PRESSURE);
+            RingDrain(rb, VtSink(b), DRAIN_PRESSURE);
             for (int k = 0; k < 2; k++) {
                 const pen *pa = &a->grids[k].pen, *pb = &b->grids[k].pen;
 
@@ -4747,8 +5011,8 @@ TestVtPruning(void)
         }
         TestVtDel(a);
         TestVtDel(b);
-        RingDestroy(&ra);
-        RingDestroy(&rb);
+        RingRelease(ra);
+        RingRelease(rb);
     }
     CHECK(bad == 0);
 }
@@ -4807,8 +5071,8 @@ TestVtClusters(void)
     CELL_IS(t, 0, 0, "e\xcc\x81\xcc\x82");
     CELL_IS(t, 0, 1, "x");
     CHECK(TestTermCursorIs(t, 0, 2, false));
-    CHECK(GridCellIsCluster(VtCell(&t->vt, 0, 0)));
-    CHECK(!GridCellIsCluster(VtCell(&t->vt, 0, 1)));
+    CHECK(GridCellIsCluster(VtCell(t->vt, 0, 0)));
+    CHECK(!GridCellIsCluster(VtCell(t->vt, 0, 1)));
     TERM_FEED(t, "\r\n\xcc\x81" "a");
     CELL_IS(t, 1, 0, "a");
     TERM_FEED(t, "\xe1\x84\x80\xe1\x85\xa1\xe1\x86\xa8\xf0\x9f\x91\xa8\xe2\x80\x8d\xf0\x9f\x91\xa9");
@@ -4833,9 +5097,9 @@ TestVtClusters(void)
     CELL_IS(t, 0, 1, "a");
     TERM_FEED(t, "\x1b[H\x1b[?2027hb\x1b[1m\xcc\x81\x1b[?2027l\xcc\x82");
     CELL_IS(t, 0, 0, "b\xcc\x81");
-    VtPrintCodepoint(&t->vt, 'q');
-    VtCup(&t->vt, 3, 3);
-    VtPrintCodepoint(&t->vt, 0x301);
+    VtPrintCodepoint(t->vt, 'q');
+    VtCup(t->vt, 3, 3);
+    VtPrintCodepoint(t->vt, 0x301);
     CELL_IS(t, 0, 1, "q");
     CELL_IS(t, 2, 2, " ");
     TestTermDel(t);
@@ -4891,7 +5155,7 @@ TestVtClusters(void)
     CELL_IS(t, 1, 0, "\xe2\x9d\xa4\xef\xb8\x8f");
     CELL_IS(t, 1, 1, "");
     CHECK(TestTermCursorIs(t, 1, 2, false));
-    CHECK(VtGrid(&t->vt)->wraps[GridLineIndex(VtGrid(&t->vt), 0)] != 0);
+    CHECK(VtGrid(t->vt)->wraps[GridLineIndex(VtGrid(t->vt), 0)] != 0);
     TERM_FEED(t, "\r\x1b[Kab\xe2\x9d\xa4\xef\xb8\x8f");
     CELL_IS(t, 1, 2, "\xe2\x9d\xa4\xef\xb8\x8f");
     CHECK(TestTermCursorIs(t, 1, 3, true));
@@ -4914,7 +5178,7 @@ TestVtClusters(void)
             TERM_FEED(t, "\xcc\x81");
         }
         TERM_FEED(t, "x");
-        got = GridStylesText(t->vt.styles, VtCell(&t->vt, 0, 0), &one, &len);
+        got = GridStylesText(t->vt->styles, VtCell(t->vt, 0, 0), &one, &len);
         CHECK(len == CLUSTERS_MAX_LEN && got[0] == 'e');
         CELL_IS(t, 0, 1, "x");
         CHECK(TestTermCursorIs(t, 0, 2, false));
@@ -4938,16 +5202,16 @@ TestVtClusters(void)
     CELL_IS(t, 0, 2, "e\xcc\x81");
     TERM_FEED(t, "\r\nabcde\xcc\x81" "fgh");
     CELL_IS(t, 1, 4, "e\xcc\x81");
-    CHECK(VtResize(&t->vt, 10, 4) == 0);
+    VtResize(t->vt, 10, 4);
     CELL_IS(t, 1, 4, "e\xcc\x81");
     CELL_IS(t, 1, 7, "h");
-    CHECK(VtResize(&t->vt, 3, 6) == 0);
-    TestDumpText(&t->vt, &dump);
+    VtResize(t->vt, 3, 6);
+    TestDumpText(t->vt, &dump);
     CHECK(strstr(dump.ptr, "abc\nde\xcc\x81" "f\ngh") != NULL);
     TestBufFree(&dump);
     TERM_FEED(t, "\r\n\n\n\n\n\n");
-    CHECK(VtResize(&t->vt, 10, 4) == 0);
-    VtViewScroll(&t->vt, 10);
+    VtResize(t->vt, 10, 4);
+    VtViewScroll(t->vt, 10);
     {
         bool found = false;
 
@@ -5057,12 +5321,12 @@ TestVtClusterCompaction(void)
         test_term *a = TestTermNew(13, 6), *b = TestTermNew(13, 6);
         uint32_t gens = 0;
 
-        a->vt.styles->clusters.limit = 4;
+        a->vt->styles->clusters.limit = 4;
         for (int step = 0; step < 1500 && !bad; step++) {
             char buf[16];
             const char *piece;
             size_t n = 0;
-            uint32_t gen = a->vt.styles->gen;
+            uint32_t gen = a->vt->styles->gen;
 
             if (TestRandom(2) == 0) {
                 uint32_t marks = 1 + TestRandom(3);
@@ -5078,16 +5342,16 @@ TestVtClusterCompaction(void)
             }
             TestTermFeedN(a, piece, n);
             TestTermFeedN(b, piece, n);
-            if (a->vt.styles->gen != gen) {
+            if (a->vt->styles->gen != gen) {
                 gens++;
             }
             if (step % 211 == 210) {
                 uint16_t cols = (uint16_t)(8 + TestRandom(10));
 
-                VtResize(&a->vt, cols, 6);
-                VtResize(&b->vt, cols, 6);
+                VtResize(a->vt, cols, 6);
+                VtResize(b->vt, cols, 6);
             }
-            if (!TestSameGrids(&b->vt, &a->vt) || a->vt.styles->clusters.spans_len > a->vt.styles->clusters.limit) {
+            if (!TestSameGrids(b->vt, a->vt) || a->vt->styles->clusters.spans_len > a->vt->styles->clusters.limit) {
                 fprintf(stderr, "cluster compaction round %d step %d\n", round, step);
                 bad++;
             }
@@ -5268,44 +5532,495 @@ TestFontCollection(uint8_t data[528])
 }
 
 static void
-TestGlyphCache(void)
+TestArena(void)
 {
-    glyph_cache c;
-    uint32_t a, b, d;
+    arena a = { 0 }, part;
+    uint8_t *p, *q;
+    bool zero = true;
 
-    CHECK(GlyphCacheInit(&c, 0) != 0);
-    CHECK(!GlyphCacheInit(&c, 3));
-    GlyphCacheReset(&c, 2);
-    CHECK(!GlyphCacheLookup(&c, 10));
-    a = GlyphCacheInsert(&c, 10);
-    b = GlyphCacheInsert(&c, 20);
-    CHECK(a && b && a != b);
-    CHECK(GlyphCacheInsert(&c, 10) == a);
-    d = GlyphCacheInsert(&c, 30);
-    CHECK(d == b);
-    CHECK(!GlyphCacheLookup(&c, 20));
-    CHECK(GlyphCacheLookup(&c, 10) == a && GlyphCacheLookup(&c, 30) == d);
-    CHECK(GlyphCacheLookup(&c, 10) == a);
-    CHECK(GlyphCacheInsert(&c, 40) == d);
-    CHECK(!GlyphCacheLookup(&c, 30) && GlyphCacheLookup(&c, 10) == a);
-    GlyphCacheReset(&c, 0);
-    CHECK(!GlyphCacheInsert(&c, 10) && !GlyphCacheLookup(&c, 10));
-    GlyphCacheReset(&c, 99);
-    CHECK(c.capacity == 3);
-    for (uint64_t k = 0; k < 1000; k++) {
-        uint32_t slot = GlyphCacheInsert(&c, k * 0x100000001ull);
+    p = ArenaPush(&a, 3);
+    q = ArenaPush(&a, 3 * ARENA_COMMIT);
+    CHECK(p && q == p + ARENA_ALIGN);
+    for (size_t i = 0; i < 3 * ARENA_COMMIT; i++) {
+        zero = zero && !q[i];
+    }
+    CHECK(zero);
+    part = ArenaSplit(&a, 2 * ARENA_COMMIT);
+    p = ArenaPush(&a, 1);
+    CHECK(part.base && !part.used && p == part.base + 2 * ARENA_COMMIT);
+    ArenaGrow(&part, 5);
+    ArenaGrow(&part, 5);
+    CHECK(part.used == ARENA_ALIGN);
+    ArenaGrow(&part, 2 * ARENA_COMMIT);
+    CHECK(part.used == part.size && !*p);
+    memset(part.base, 0xFF, 2 * ARENA_COMMIT);
+    CHECK(!*p);
+    ArenaRelease(&a);
+    CHECK(!a.base && !a.used);
+}
 
-        CHECK(slot >= 1 && slot <= 3 && GlyphCacheLookup(&c, k * 0x100000001ull) == slot);
-        if (k >= 3) {
-            CHECK(!GlyphCacheLookup(&c, (k - 3) * 0x100000001ull));
+static void
+TestHashMap(void)
+{
+    static uint8_t seen[5000];
+    arena memory = { 0 };
+    hashmap *m = NULL;
+    uint32_t probe = 0;
+    bool ok = true;
+
+    CHECK(HashMapNext(NULL, 7, &probe) == HASHMAP_NONE);
+    for (int round = 0; round < 2; round++) {
+        for (uint32_t id = 0; id < sizeof seen; id++) {
+            m = HashMapReserve(m, &memory);
+            HashMapPut(m, id / 3 * 0x10000001u, id); /* Three to a hash. */
+            ok = ok && m->len == id + 1 && m->len <= m->capacity && m->capacity <= m->mask / 2 + 1;
+        }
+        for (uint32_t h = 0; h <= sizeof seen / 3; h++) {
+            uint32_t id;
+
+            probe = 0;
+            while ((id = HashMapNext(m, h * 0x10000001u, &probe)) != HASHMAP_NONE) {
+                ok = ok && id / 3 == h;
+                seen[id]++;
+            }
+        }
+        for (size_t i = 0; i < sizeof seen; i++) {
+            ok = ok && seen[i] == round + 1;
+        }
+        probe = 0;
+        ok = ok && HashMapNext(m, 0x12345u, &probe) == HASHMAP_NONE;
+        HashMapClear(m);
+        probe = 0;
+        ok = ok && !m->len && HashMapNext(m, 0, &probe) == HASHMAP_NONE;
+    }
+    CHECK(ok);
+    ArenaRelease(&memory);
+}
+
+/* All lines of g, with those that were wrapped joined again. */
+static size_t
+TestGridText(const grid *g, char *out)
+{
+    size_t n = 0;
+
+    for (uint32_t k = 0; k < g->used; k++) {
+        uint32_t j = (g->head + g->cap - (g->used - g->height) + k) % g->cap;
+        uint32_t end = MIN(g->extent[j], g->width);
+
+        for (uint32_t c = 0; c < end; c++) {
+            uint32_t cp = g->cells[g->starts[j] + c].codepoint;
+
+            if (cp > ' ') {
+                out[n++] = (char)cp;
+            }
+        }
+        if (!g->wraps[j]) {
+            out[n++] = '\n';
         }
     }
-    GlyphCacheFree(&c);
+    while (n && out[n - 1] == '\n') {
+        n--;
+    }
+    return n;
+}
+
+/* No size may lose or move any text, while there is scrollback for it. */
+static void
+TestGridResizeText(void)
+{
+    enum { LINES = 120, MAX = 1 << 16 };
+    char *want = TestMalloc(MAX), *got = TestMalloc(MAX);
+    uint32_t seed = 12345;
+
+    for (int round = 0; round < 8; round++) {
+        vt_state *vt = TestVtNew(80, 24, 20000);
+        size_t n = 0;
+
+        for (int i = 0; i < LINES; i++) {
+            uint32_t len = 1 + (seed = seed * 1103515245 + 12345) / 65536 % 200;
+            size_t at = n;
+
+            for (uint32_t c = 0; c < len; c++) {
+                want[n++] = (char)('!' + (seed = seed * 1103515245 + 12345) / 65536 % 94);
+            }
+            VtFeedText(vt, (str){ want + at, len });
+            if (i < LINES - 1) {
+                want[n++] = '\n';
+                VtC0Dispatch(vt, '\r');
+                VtC0Dispatch(vt, '\n');
+            }
+        }
+        CHECK(TestGridText(&vt->grids[0], got) == n && !memcmp(got, want, n));
+        for (int i = 0; i < 25; i++) {
+            uint16_t cols = (uint16_t)(1 + (seed = seed * 1103515245 + 12345) / 65536 % (i % 5 ? 160 : 6));
+            uint16_t rows = (uint16_t)(1 + (seed = seed * 1103515245 + 12345) / 65536 % 60);
+
+            VtResize(vt, cols, rows);
+            CHECK(vt->grids[0].width == cols && vt->grids[0].height == rows && vt->grids[0].used >= rows);
+            CHECK(vt->grids[0].cursor.row < rows && vt->grids[0].cursor.col < cols);
+            CHECK(TestGridText(&vt->grids[0], got) == n && !memcmp(got, want, n));
+        }
+        TestVtDel(vt);
+    }
+    TestFree(want);
+    TestFree(got);
+}
+
+/* Lines that a narrow window needs are given back when it is wide again. */
+static void
+TestGridMemory(void)
+{
+    vt_state *vt = TestVtNew(80, 24, 4000);
+    const grid *g = &vt->grids[0];
+    size_t open = TestArenasOpen(), used = g->lines[g->lines_now].used;
+    char line[80];
+
+    CHECK(g->cap == 4000);
+    memset(line, 'x', sizeof line);
+    for (int i = 0; i < 4100; i++) {
+        VtFeedText(vt, (str){ line, sizeof line });
+    }
+    CHECK(g->used == 4000 && g->lines[g->lines_now].used == used);
+    VtResize(vt, 10, 24);
+    CHECK(g->cap >= 30000 && g->used <= g->cap);
+    CHECK(!g->lines[!g->lines_now].committed && g->cells == (cell *)g->lines[g->lines_now].base);
+    VtResize(vt, 80, 24);
+    CHECK(g->cap == 4000 && g->lines[g->lines_now].used == used && !g->lines[!g->lines_now].committed);
+    CHECK(TestArenasOpen() == open);
+    TestVtDel(vt);
+}
+
+/* Titles that a program saves come back in turn, and those too long are cut. */
+static void
+TestVtTitles(void)
+{
+    vt_state *vt = TestVtNew(8, 2, 2);
+    char osc[VT_TEXT_MAX + 64], want[16];
+    host_requests r;
+    int n;
+
+    CHECK(!VtTakeHostRequests(vt).title.ptr);
+    for (int i = 0; i < VT_TITLE_STACK_MAX + 3; i++) {
+        n = sprintf(osc, "\x1b]2;t%d\x07", i);
+        VtOscDispatch(vt, (str){ osc, (size_t)n });
+        TestCsiOn(vt, "\x1b[22t");
+    }
+    CHECK(vt->host.titles_top == VT_TITLE_STACK_MAX);
+    CHECK(StrEq(VtTakeHostRequests(vt).title, (str){ osc + 4, (size_t)n - 5 }));
+    for (int i = VT_TITLE_STACK_MAX - 1; i >= 0; i--) {
+        TestCsiOn(vt, "\x1b[23t");
+        sprintf(want, "t%d", i);
+        CHECK(StrEq(VtTakeHostRequests(vt).title, StrCstr(want)));
+    }
+    TestCsiOn(vt, "\x1b[23t");
+    CHECK(!vt->host.titles_top && !VtTakeHostRequests(vt).title.ptr);
+
+    n = sprintf(osc, "\x1b]2;");
+    memset(osc + n, 'x', VT_TEXT_MAX + 9);
+    osc[n + VT_TEXT_MAX + 9] = '\x07';
+    VtOscDispatch(vt, (str){ osc, (size_t)n + VT_TEXT_MAX + 10 });
+    r = VtTakeHostRequests(vt);
+    CHECK(r.title.len == VT_TEXT_MAX && r.title.ptr[VT_TEXT_MAX - 1] == 'x');
+    VtOscDispatch(vt, STR("\x1b]2;\x07"));
+    r = VtTakeHostRequests(vt);
+    CHECK(r.title.ptr && !r.title.len);
+    TestVtDel(vt);
+}
+
+/* What is copied stays until it is taken, but for a later copy that is valid. */
+static void
+TestVtCopies(void)
+{
+    vt_state *vt = TestVtNew(8, 2, 2);
+    host_requests r;
+
+    VtOscDispatch(vt, STR("\x1b]52;c;b25l\x07"));
+    VtOscDispatch(vt, STR("\x1b]52;c;!not base64!\x07"));
+    r = VtTakeHostRequests(vt);
+    CHECK(r.clipboard_set && StrEq(r.clipboard_text, STR("one")) && r.clipboard_into.clipboard && !r.clipboard_into.primary);
+    CHECK(!VtTakeHostRequests(vt).clipboard_set);
+    VtOscDispatch(vt, STR("\x1b]52;c;!not base64!\x07"));
+    CHECK(!VtTakeHostRequests(vt).clipboard_set);
+    VtOscDispatch(vt, STR("\x1b]52;c;b25l\x07"));
+    VtOscDispatch(vt, STR("\x1b]52;p;dHdvIQ==\x07"));
+    r = VtTakeHostRequests(vt);
+    CHECK(r.clipboard_set && StrEq(r.clipboard_text, STR("two!")) && r.clipboard_into.primary && !r.clipboard_into.clipboard);
+    VtOscDispatch(vt, STR("\x1b]52;c;?\x07"));
+    CHECK(!VtTakeHostRequests(vt).clipboard_set);
+    VtOscDispatch(vt, STR("\x1b]52;c;\x07")); /* Nothing clears the clipboard. */
+    CHECK(!VtTakeHostRequests(vt).clipboard_set);
+    TestVtDel(vt);
+}
+
+/* A tab takes its memory along, whether its shell ran or not. */
+static void
+TestTabMemory(void)
+{
+#if defined(_WIN32)
+    static const char *const good[] = { "cmd.exe", "/c", "exit", NULL };
+#else
+    static const char *const good[] = { "/bin/sh", "-c", "exit", NULL };
+#endif
+    static const char *const bad[] = { "/no/such/program", NULL };
+    static const color_scheme scheme;
+    tab_options o = { .title = "test", .dims = { .cols = 20, .rows = 5 }, .scrollback = 50, .scheme = &scheme, .cell_w = 8, .cell_h = 16 };
+    size_t open = TestArenasOpen();
+
+#if defined(_WIN32)
+    /* The lib folder is in the working directory, not beside the tests. */
+    CHECK(GetFullPathNameW(WIN32_LIB L"conpty.dll", MAX_PATH, win32_conpty, NULL) && GetFileAttributesW(win32_conpty) != INVALID_FILE_ATTRIBUTES);
+#endif
+    for (int i = 0; i < 4; i++) {
+        tabs all = { .scale = 1 };
+        window w = { .tabs = &all };
+        tab *t;
+
+        o.cmd = i % 2 ? bad : good;
+        t = TabStart(&o);
+        CHECK((uint8_t *)t == t->memory.base && !t->vt);
+        if (i < 2) {
+            CHECK(!TabOpened(t) == !(i % 2));
+            CHECK(!t->failed || (TabRetry(t, bad) == -1 && TabRetry(t, good) == 0));
+            TabClose(t);
+        } else {
+            CHECK(!TabsAdd(&w, t, &o) && all.count == 1 && t->vt->cols == 20 && t->vt->rows == 5);
+            CHECK(!TabOpened(t) == !(i % 2));
+            CHECK((uint8_t *)t->vt > t->memory.base && (uint8_t *)t->vt < t->memory.base + t->memory.committed);
+            CHECK(TestArenasOpen() == open + 1);
+            TabsClose(&all);
+        }
+        CHECK(TestArenasOpen() == open);
+    }
+}
+
+#if !defined(_WIN32)
+/* Without memory the program ends, in a child here. */
+static void
+TestFatal(void)
+{
+    pid_t pid = fork();
+    int status = 0;
+
+    if (!pid) {
+        arena a = { 0 };
+
+        close(2);
+        TestArenaReserve(ARENA_COMMIT);
+        ArenaPush(&a, 1);
+        ArenaPush(&a, ARENA_COMMIT);
+        _exit(0);
+    }
+    CHECK(pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 1);
+}
+
+/* A second paste must not change the text of one that is still to come. */
+static void
+TestLinuxPaste(void)
+{
+    static linux_queue q;
+    window w = { 0 };
+    event ev;
+
+    LinuxQueuePush(&q, (event){ .kind = EVENT_PASTE_REQUEST });
+    LinuxQueuePush(&q, (event){ .kind = EVENT_KEY_PRESS });
+    for (int i = 0; i < 2; i++) {
+        CHECK(LinuxQueuePop(&q, &ev) && ev.kind == (i ? EVENT_KEY_PRESS : EVENT_PASTE_REQUEST));
+        CHECK(StrBufSet(&w.paste, i ? STR("two") : STR("one")));
+        LinuxPushPaste(&w, &q);
+        CHECK(LinuxQueuePop(&q, &ev) && ev.kind == EVENT_PASTE && StrEq(ev.paste, i ? STR("two") : STR("one")));
+    }
+    CHECK(!q.len);
+    ArenaRelease(&w.paste.memory);
+}
+#endif
+
+/* What does not fit is refused without a trace, and cleared memory is zeroed. */
+static void
+TestArenaLimits(void)
+{
+    arena a = { 0 }, part;
+    uint8_t *p;
+    size_t open = TestArenasOpen(), used, bad = 0;
+
+    TestArenaReserve(2 * ARENA_COMMIT);
+    CHECK(!ArenaTryPush(&a, 2 * ARENA_COMMIT + 1) && !a.used && !a.committed);
+    p = ArenaTryPush(&a, ARENA_COMMIT + 1);
+    CHECK(p == a.base && a.used == ARENA_COMMIT + ARENA_ALIGN && a.committed == 2 * ARENA_COMMIT);
+    used = a.used;
+    CHECK(!ArenaTryPush(&a, ARENA_COMMIT) && a.used == used);
+    CHECK(!ArenaTryGrow(&a, 2 * ARENA_COMMIT + 1) && a.used == used);
+    CHECK(ArenaTryGrow(&a, used) && ArenaTryGrow(&a, 1) && a.used == used);
+    CHECK(ArenaTryGrow(&a, 2 * ARENA_COMMIT) && a.used == a.size);
+    CHECK(ArenaTryPush(&a, 0) && !ArenaTryPush(&a, 1));
+    memset(a.base, 0xFF, a.used);
+    ArenaRewind(&a, 64);
+    CHECK(a.used == 64 && a.base[63] == 0xFF && a.committed == 2 * ARENA_COMMIT);
+    p = ArenaPush(&a, ARENA_COMMIT);
+    for (size_t i = 0; i < ARENA_COMMIT; i++) {
+        bad += p[i];
+    }
+    CHECK(p == a.base + 64 && !bad);
+    ArenaRewind(&a, 0);
+    CHECK(a.base && !a.used && !a.base[0]);
+    ArenaRelease(&a);
+    ArenaRelease(&a);
+    CHECK(!a.base);
+    TestArenaReserve((size_t)64 << 30);
+
+    /* Released arenas are used again, zeroed, unless they are large or were split. */
+    p = ArenaPush(&a, 100);
+    memset(p, 0xFF, 100);
+    ArenaRelease(&a);
+    part = (arena){ 0 };
+    CHECK(ArenaPush(&part, 200) == (void *)p && part.used == 208 && !part.split);
+    for (size_t i = 0; i < 200; i++) {
+        bad += p[i];
+    }
+    CHECK(!bad);
+    ArenaSplit(&part, 1);
+    ArenaRelease(&part);
+    CHECK(!arena_spares[0]);
+    ArenaPush(&a, ARENA_KEEP + 1);
+    ArenaRelease(&a);
+    CHECK(!arena_spares[0]);
+    {
+        arena many[ARENA_SPARES + 2] = { 0 };
+
+        for (int i = 0; i < ARENA_SPARES + 2; i++) {
+            ArenaPush(&many[i], 1);
+        }
+        for (int i = 0; i < ARENA_SPARES + 2; i++) {
+            ArenaRelease(&many[i]);
+        }
+        for (int i = 0; i < ARENA_SPARES; i++) {
+            bad += !arena_spares[i];
+        }
+        CHECK(!bad && TestArenasOpen() == open);
+    }
+
+    /* Rewinding gives much memory back, and little is only zeroed. */
+    ArenaRewind(&a, 0);
+    CHECK(!a.base);
+    p = ArenaPush(&a, 2 * ARENA_KEEP);
+    memset(p, 0xFF, 2 * ARENA_KEEP);
+    CHECK(TestArenasOpen() == open + 1);
+    ArenaRewind(&a, 112);
+    CHECK(a.base == p && a.used == 112 && p[111] == 0xFF && a.committed == ARENA_COMMIT && TestArenasOpen() == open + 1);
+    CHECK(ArenaPush(&a, ARENA_KEEP) == (void *)(p + 112));
+    for (size_t i = 112; i < 112 + ARENA_KEEP; i++) {
+        bad += p[i];
+    }
+    CHECK(!bad);
+    ArenaRewind(&a, 0);
+    CHECK(a.base == p && !a.used && !a.committed);
+    ArenaPush(&a, 1);
+    part = ArenaSplit(&a, ARENA_COMMIT);
+    CHECK(ArenaTryGrow(&part, ARENA_COMMIT) && !ArenaTryGrow(&part, ARENA_COMMIT + 1) && !ArenaTryPush(&part, 1));
+    memset(part.base, 0xFF, ARENA_COMMIT);
+
+    /* Not all below a split is memory: rewinding starts over. */
+    ArenaRewind(&a, 0);
+    CHECK(!a.used && !a.committed && !a.split);
+    p = ArenaPush(&a, 3 * ARENA_COMMIT);
+    for (size_t i = 0; i < 3 * ARENA_COMMIT; i++) {
+        bad += p[i];
+    }
+    CHECK(p == a.base && !bad);
+    ArenaRelease(&a);
+}
+
+static void
+TestNum(void)
+{
+    uint64_t words[3] = { 0 };
+    uint8_t b[4];
+
+    CHECK(NumSat16(UINT64_MAX) == UINT16_MAX && NumSat16(65535) == 65535 && NumSat16(7) == 7);
+    CHECK(NumSatI16(40000) == INT16_MAX && NumSatI16(-40000) == INT16_MIN && NumSatI16(-5) == -5);
+    CHECK(NumSatAdd16(UINT32_MAX, 2) == UINT16_MAX && NumSatAdd16(3, 4) == 7);
+    CHECK(NumSatSub16(3, 4) == 0 && NumSatSub16(4, 3) == 1);
+    CHECK(NumBitWords(0) == 0 && NumBitWords(64) == 1 && NumBitWords(65) == 2);
+    NumBitSet(words, 64);
+    NumBitSet(words, 127);
+    CHECK(NumBitGet(words, 64) && NumBitGet(words, 127) && !NumBitGet(words, 63) && !NumBitGet(words, 128));
+    NumBitClear(words, 127);
+    CHECK(!words[0] && words[1] == 1 && !words[2]);
+    NumPutBe32(b, 0x81020304u);
+    CHECK(b[0] == 0x81 && NumBe32(b) == 0x81020304u && NumBe16(b + 2) == 0x0304);
+    CHECK(CLAMP(5, 1, 3) == 3 && CLAMP(0, 1, 3) == 1 && MIN(2, 1) == 1 && MAX(2, 1) == 2);
+}
+
+static void
+TestColorMix(void)
+{
+    const uint8_t rgba[4] = { 1, 2, 3, 4 };
+    bool ok = true;
+
+    CHECK(ColorPack((color){ 1, 2, 3, 4 }) == 0x04010203u && ColorPackBytes(rgba) == 0x04010203u);
+    for (uint32_t u = 0; u < 256; u++) {
+        for (uint32_t o = 0; o < 256; o++) {
+            for (uint32_t a = 0; a < 256; a += 8) {
+                uint32_t under = 0x7F000000u | u << 16 | o << 8 | (255 - u), over = 0x12000000u | o << 16 | u << 8 | o;
+                simd_u32x8 alpha = { a, a + 1, a + 2, a + 3, a + 4, a + 5, a + 6, a + 7 };
+                simd_u32x8 v = ColorMixVec((simd_u32x8){ 0 } + under, (simd_u32x8){ 0 } + over, alpha);
+
+                for (uint32_t k = 0; k < 8; k++) {
+                    uint32_t t = a + k, want = 0x7Fu;
+
+                    for (int shift = 16; shift >= 0; shift -= 8) {
+                        want = want << 8 | (2 * ((under >> shift & 0xFF) * (255 - t) + (over >> shift & 0xFF) * t) + 255) / 510;
+                    }
+                    ok = ok && v[k] == want && ColorMix(under, over, t) == want;
+                }
+            }
+        }
+    }
+    CHECK(ok);
+}
+
+static glyph_cache *
+TestGlyphCacheNew(arena *a, uint32_t capacity)
+{
+    glyph_cache_params params = { .capacity = capacity };
+
+    return GlyphCachePlaceInMemory(params, ArenaPush(a, GlyphCacheMemory(params)));
+}
+
+static void
+TestGlyphCache(void)
+{
+    arena memory = { 0 };
+    glyph_cache *c;
+    uint32_t a, b, d;
+
+    c = TestGlyphCacheNew(&memory, 2);
+    CHECK(!GlyphCacheLookup(c, 10));
+    a = GlyphCacheInsert(c, 10);
+    b = GlyphCacheInsert(c, 20);
+    CHECK(a && b && a != b);
+    CHECK(GlyphCacheInsert(c, 10) == a);
+    d = GlyphCacheInsert(c, 30);
+    CHECK(d == b);
+    CHECK(!GlyphCacheLookup(c, 20));
+    CHECK(GlyphCacheLookup(c, 10) == a && GlyphCacheLookup(c, 30) == d);
+    CHECK(GlyphCacheLookup(c, 10) == a);
+    CHECK(GlyphCacheInsert(c, 40) == d);
+    CHECK(!GlyphCacheLookup(c, 30) && GlyphCacheLookup(c, 10) == a);
+    c = TestGlyphCacheNew(&memory, 3);
+    CHECK(c->capacity == 3 && !GlyphCacheLookup(c, 10));
+    for (uint64_t k = 0; k < 1000; k++) {
+        uint32_t slot = GlyphCacheInsert(c, k * 0x100000001ull);
+
+        CHECK(slot >= 1 && slot <= 3 && GlyphCacheLookup(c, k * 0x100000001ull) == slot);
+        if (k >= 3) {
+            CHECK(!GlyphCacheLookup(c, (k - 3) * 0x100000001ull));
+        }
+    }
     for (int round = 0; round < 50; round++) {
         uint64_t keys[64];
         uint32_t cap = 1 + TestRandom(64), used = 0;
 
-        CHECK(!GlyphCacheInit(&c, cap));
+        c = TestGlyphCacheNew(&memory, cap);
         for (int step = 0; step < 4000; step++) {
             uint64_t k = TestRandom(96);
             uint32_t at = UINT32_MAX;
@@ -5316,12 +6031,12 @@ TestGlyphCache(void)
                 }
             }
             if (TestRandom(2)) {
-                CHECK((GlyphCacheLookup(&c, k) != 0) == (at != UINT32_MAX));
+                CHECK((GlyphCacheLookup(c, k) != 0) == (at != UINT32_MAX));
                 if (at == UINT32_MAX) {
                     continue;
                 }
             } else {
-                CHECK(GlyphCacheInsert(&c, k) != 0);
+                CHECK(GlyphCacheInsert(c, k) != 0);
                 if (at == UINT32_MAX && used == cap) {
                     memmove(keys, keys + 1, (used - 1) * sizeof keys[0]);
                     keys[used - 1] = k;
@@ -5335,44 +6050,37 @@ TestGlyphCache(void)
             memmove(keys + at, keys + at + 1, (used - at - 1) * sizeof keys[0]);
             keys[used - 1] = k;
         }
-        GlyphCacheFree(&c);
     }
-    test_fail_allocs = true;
-    CHECK(GlyphCacheInit(&c, 8) != 0);
-    test_fail_allocs = false;
+    ArenaRelease(&memory);
+    CHECK(!memory.base && !memory.used);
 }
 
 static void
 TestGlyphAtlas(void)
 {
-    glyph_atlas a;
+    glyph_atlas_params params = { .pixel_size = 1, .tile_w = 3, .tile_h = 2, .tiles = 5 };
+    arena memory = { 0 };
+    glyph_atlas *a;
     uint8_t mono[6] = { 1, 2, 3, 4, 5, 6 }, rgba[8] = { 200, 20, 10, 128, 1, 2, 3, 4 };
     uint32_t x, y, px;
 
-    GlyphAtlasInit(&a, 1);
-    CHECK(!GlyphAtlasLayout(&a, 0, 4, 4));
-    CHECK(GlyphAtlasLayout(&a, 3, 2, 5));
-    CHECK(a.columns == 3 && a.tile_count == 6 && a.width == 9 && a.height == 4);
-    GlyphAtlasTile(&a, 4, &x, &y);
+    a = GlyphAtlasPlaceInMemory(params, ArenaPush(&memory, GlyphAtlasMemory(params)));
+    CHECK(a->columns == 3 && a->width == 9 && a->height == 4);
+    GlyphAtlasTile(a, 4, &x, &y);
     CHECK(x == 3 && y == 2);
-    memset(a.pixels, 0, (size_t)a.width * a.height);
-    GlyphAtlasStore(&a, 4, mono, 3, 3, 2);
-    CHECK(a.pixels[2 * 9 + 3] == 1 && a.pixels[2 * 9 + 5] == 3 && a.pixels[3 * 9 + 4] == 5);
-    CHECK(GlyphAtlasTilePixels(&a, 4) == a.pixels + 2 * 9 + 3);
-    CHECK(!GlyphAtlasLayout(&a, 70000, 1, 1));
-    GlyphAtlasFree(&a);
-    GlyphAtlasInit(&a, 4);
-    CHECK(GlyphAtlasLayout(&a, 2, 1, 1));
-    GlyphAtlasStore(&a, 0, rgba, 2, 2, 1);
-    memcpy(&px, a.pixels, 4);
+    GlyphAtlasStore(a, 4, mono, 3, 3, 2);
+    CHECK(a->pixels[2 * 9 + 3] == 1 && a->pixels[2 * 9 + 5] == 3 && a->pixels[3 * 9 + 4] == 5);
+    CHECK(GlyphAtlasTilePixels(a, 4) == a->pixels + 2 * 9 + 3);
+    params.tile_w = 70000;
+    CHECK(GlyphAtlasMemory(params) == SIZE_MAX);
+    params = (glyph_atlas_params){ .pixel_size = 4, .tile_w = 2, .tile_h = 1, .tiles = 1 };
+    a = GlyphAtlasPlaceInMemory(params, ArenaPush(&memory, GlyphAtlasMemory(params)));
+    GlyphAtlasStore(a, 0, rgba, 2, 2, 1);
+    memcpy(&px, a->pixels, 4);
     CHECK(px == 0x80c8140a);
-    memcpy(&px, a.pixels + 4, 4);
+    memcpy(&px, a->pixels + 4, 4);
     CHECK(px == 0x04010203);
-    test_fail_allocs = true;
-    CHECK(!GlyphAtlasLayout(&a, 64, 64, 64));
-    test_fail_allocs = false;
-    CHECK(a.width == 2);
-    GlyphAtlasFree(&a);
+    ArenaRelease(&memory);
 }
 
 static void
@@ -5392,6 +6100,8 @@ TestFontJunk(void)
     CHECK(FontOpen(&f, dir, sizeof dir, 0) == FONT_INVALID);
 }
 
+static arena test_glyphs;
+
 static void
 TestFontSbix(void)
 {
@@ -5406,15 +6116,13 @@ TestFontSbix(void)
     CHECK(!FontSbixGlyphIndex(&sf, 'A'));
     CHECK(FontSbixHasBitmap(&sf, 1) && FontSbixHasBitmap(&sf, 2) && FontSbixHasBitmap(&sf, 3));
     CHECK(!FontSbixHasBitmap(&sf, 0) && !FontSbixHasBitmap(&sf, 4));
-    CHECK(!FontSbixRasterize(&sf, 1, 16, &b));
+    CHECK(!FontSbixRasterize(&sf, 1, 16, &test_glyphs, &b));
     CHECK(b.color && b.width == 2 && b.height == 2 && b.bearing_x == -2 && b.bearing_y == 1 && b.advance == 10);
     for (int i = 0; i < 4; i++) {
         CHECK(TestPixelIs(b.pixels + i * 4, 200, 20, 10, 128));
     }
-    CHECK(!FontSbixRasterize(&sf, 2, 16, &d));
+    CHECK(!FontSbixRasterize(&sf, 2, 16, &test_glyphs, &d));
     CHECK(!memcmp(b.pixels, d.pixels, 16) && d.bearing_x == 3 && d.bearing_y == 6 && d.advance == 11);
-    TestFree(b.pixels);
-    TestFree(d.pixels);
 
     memcpy(bytes, valid, sizeof bytes);
     for (int reorder = 0; reorder < 2; reorder++) {
@@ -5424,16 +6132,13 @@ TestFontSbix(void)
         }
         CHECK(TestSbixOpen(bytes, sizeof bytes, &sf));
         for (int i = 0; i < 3; i++) {
-            CHECK(!FontSbixRasterize(&sf, 1, sizes[i], &b));
+            CHECK(!FontSbixRasterize(&sf, 1, sizes[i], &test_glyphs, &b));
             CHECK(TestPixelIs(b.pixels, 0, 200, 60, 255));
-            TestFree(b.pixels);
         }
-        CHECK(!FontSbixRasterize(&sf, 1, 8, &b));
+        CHECK(!FontSbixRasterize(&sf, 1, 8, &test_glyphs, &b));
         CHECK(b.width == 1 && TestPixelIs(b.pixels, 200, 20, 10, 128));
-        TestFree(b.pixels);
-        CHECK(!FontSbixRasterize(&sf, 3, 8, &b));
+        CHECK(!FontSbixRasterize(&sf, 3, 8, &test_glyphs, &b));
         CHECK(TestPixelIs(b.pixels, 0, 200, 60, 255));
-        TestFree(b.pixels);
     }
 
     for (size_t len = 0; len < sizeof valid; len++) {
@@ -5452,32 +6157,34 @@ TestFontSbix(void)
         TestFontPut16(bytes, strike_at + TestFontGet32(bytes, strike_at + 12) + 8, 2);
     }
     CHECK(TestSbixOpen(bytes, sizeof bytes, &sf));
-    CHECK(!FontSbixHasBitmap(&sf, 2) && FontSbixRasterize(&sf, 2, 16, &b) == FONT_GLYPH_NOT_FOUND);
+    CHECK(!FontSbixHasBitmap(&sf, 2) && FontSbixRasterize(&sf, 2, 16, &test_glyphs, &b) == FONT_GLYPH_NOT_FOUND);
     memcpy(bytes, valid, sizeof bytes);
     for (int k = 0; k < 2; k++) {
         TestFontPut32(bytes, TEST_SBIX_AT + 16 + (k ? TEST_SBIX_SMALL_LEN : 0) + 24 + 8 + 16, 0xffffffff);
     }
     CHECK(TestSbixOpen(bytes, sizeof bytes, &sf));
-    CHECK(!FontSbixHasBitmap(&sf, 1) && FontSbixRasterize(&sf, 1, 16, &b) == FONT_GLYPH_NOT_FOUND);
+    CHECK(!FontSbixHasBitmap(&sf, 1) && FontSbixRasterize(&sf, 1, 16, &test_glyphs, &b) == FONT_GLYPH_NOT_FOUND);
     memcpy(bytes, valid, sizeof bytes);
     TestFontPut32(bytes, TEST_SBIX_CMAP_AT + 24, 0xffffffff);
     CHECK(TestSbixOpen(bytes, sizeof bytes, &sf) && !FontSbixGlyphIndex(&sf, 0x1f600));
 
     CHECK(TestSbixOpen(valid, sizeof valid, &sf));
-    for (long budget = 0;; budget++) {
-        int before = test_allocs - test_frees, rc;
+    ArenaRelease(&test_glyphs);
+    for (size_t reserve = 0;; reserve += ARENA_COMMIT) {
+        size_t open = TestArenasOpen();
+        arena small = { 0 };
+        int rc;
 
-        test_alloc_budget = budget;
-        rc = FontSbixRasterize(&sf, 1, 16, &b);
-        test_alloc_budget = -1;
+        TestArenaReserve(reserve);
+        rc = FontSbixRasterize(&sf, 1, 16, &small, &b);
+        ArenaRelease(&small);
+        TestArenaReserve((size_t)64 << 30);
+        CHECK(TestArenasOpen() == open);
         if (!rc) {
-            TestFree(b.pixels);
-            CHECK(test_allocs - test_frees == before);
             break;
         }
-        CHECK(rc == FONT_OUT_OF_MEMORY || rc == FONT_GLYPH_NOT_FOUND);
-        CHECK(test_allocs - test_frees == before);
-        if (budget > 64) {
+        CHECK(rc == FONT_GLYPH_NOT_FOUND);
+        if (reserve > 64 * ARENA_COMMIT) {
             CHECK(!"sbix rasterize never succeeded");
             break;
         }
@@ -5508,9 +6215,8 @@ TestFontSbix(void)
         CHECK(!FontAdvanceWidth(&f, gid, &adv) && adv == 600);
         m = FontMetrics(&f, 16);
         CHECK(m.units_per_em == 1000 && m.ascender > 12.799f && m.ascender < 12.801f);
-        CHECK(!FontRasterize(&f, gid, 16, &b));
+        CHECK(!FontRasterize(&f, gid, 16, &test_glyphs, &b));
         CHECK(b.color && b.width == 2 && TestPixelIs(b.pixels, 200, 20, 10, 128));
-        TestFree(b.pixels);
     }
 }
 
@@ -5564,11 +6270,10 @@ TestFontSbixContours(void)
         TestFontPut16(data, glyf_at, (uint16_t)contours);
         CHECK(!FontOpen(&f, data, at, 0));
         CHECK(f.outline && f.has_sbix);
-        CHECK(!FontRasterize(&f, 1, 16, &b));
+        CHECK(!FontRasterize(&f, 1, 16, &test_glyphs, &b));
         CHECK(b.color);
         CHECK(b.bearing_x == (contours ? 0 : -2));
         CHECK(b.bearing_y == (contours ? 4 : 1));
-        TestFree(b.pixels);
     }
 }
 
@@ -5661,12 +6366,43 @@ TestFontColr(void)
     CHECK(half[0] > 120 && half[0] < 136 && half[2] > 120 && half[2] < 136 && half[3] == 255);
 }
 
+static arena test_files, test_fonts;
+
 static bool
-TestFontSystem(const char *family, font_style style, fontfile *out)
+TestFontsNew(type_context **t, type_options options)
+{
+    bool ok = !test_fonts.base;
+
+    *t = FontTypePlaceInMemory(options, &test_fonts);
+    return ok && !(*t)->faces_len && !(*t)->lazy_len;
+}
+
+static void
+TestFontsDel(type_context *t)
+{
+    CHECK((uint8_t *)t == test_fonts.base);
+    ArenaRelease(&test_fonts);
+}
+
+/* Whether it is there now, once. */
+static bool
+TestFontAddLazy(type_context *t, str name, face_options options, bool exact, font_loader loader)
+{
+    int found = 0;
+
+    FontTypeAddLazyFont(t, name, options, exact, loader);
+    for (size_t i = 0; i < t->lazy_len; i++) {
+        found += StrEq(StrCstr(t->lazy_fonts[i].name), name) && t->lazy_fonts[i].options.style == options.style;
+    }
+    return found == 1;
+}
+
+static bool
+TestFontSystem(const char *family, font_style style, loaded_font *out)
 {
     str name = StrCstr(family);
 
-    return !FontFileNative(&name, style, true, out);
+    return !FontFileNative(&name, style, true, &test_files, out);
 }
 
 static const uint8_t *test_loader_bytes;
@@ -5675,7 +6411,7 @@ static uint32_t test_loader_index;
 static int test_loader_calls[2];
 
 static int
-TestFontLoader(str name, font_style style, bool exact, loaded_font *out)
+TestFontLoader(str name, font_style style, bool exact, arena *files, loaded_font *out)
 {
     (void)style;
     (void)exact;
@@ -5684,14 +6420,9 @@ TestFontLoader(str name, font_style style, bool exact, loaded_font *out)
         return FONT_NOT_FOUND;
     }
     test_loader_calls[1]++;
-    out->bytes = TestMalloc(test_loader_len);
-    if (!out->bytes) {
-        return FONT_OUT_OF_MEMORY;
-    }
-    memcpy(out->bytes, test_loader_bytes, test_loader_len);
+    out->bytes = memcpy(ArenaPush(files, test_loader_len), test_loader_bytes, test_loader_len);
     out->len = test_loader_len;
     out->index = test_loader_index;
-    out->release = NULL;
     return FONT_OK;
 }
 
@@ -5702,8 +6433,8 @@ TestSameBitmap(const type_context *t, const glyph *a, const glyph *b)
         return false;
     }
     for (uint32_t y = 0; y < a->height; y++) {
-        if (memcmp(t->atlas.pixels + (size_t)(a->atlas_y + y) * t->atlas.width + a->atlas_x,
-                   t->atlas.pixels + (size_t)(b->atlas_y + y) * t->atlas.width + b->atlas_x, a->width)) {
+        if (memcmp(t->atlas->pixels + (size_t)(a->atlas_y + y) * t->atlas->width + a->atlas_x,
+                   t->atlas->pixels + (size_t)(b->atlas_y + y) * t->atlas->width + b->atlas_x, a->width)) {
             return false;
         }
     }
@@ -5715,64 +6446,60 @@ TestFontType(void)
 {
     static uint8_t sbix[TEST_SBIX_USED];
     uint8_t dir[12] = { 0 }, collection[528];
-    type_context t;
+    type_context *t;
     cell_metrics cm;
     font_metrics m;
-    loaded_font owned;
     font_id primary, second, again;
-    bool found;
     glyph g;
     uint32_t at, px;
 
-    CHECK(!FontTypeInit(&t, (type_options){ 64, 64, 8 }));
+    CHECK(TestFontsNew(&t, (type_options){ 64, 64, 8 }));
     TestFontPut32(dir, 0, 0x00010000);
-    CHECK(FontTypeAddFont(&t, dir, sizeof dir, (face_options){ 0 }, NULL) == FONT_INVALID);
-    CHECK(!FontTypeCellMetrics(&t, 16, &cm));
-    FontTypeFree(&t);
+    CHECK(FontTypeAddFont(t, dir, sizeof dir, (face_options){ 0 }, NULL) == FONT_INVALID);
+    CHECK(!FontTypeCellMetrics(t, 16, &cm));
+    TestFontsDel(t);
 
     TestFontCollection(collection);
-    CHECK(!FontTypeInit(&t, FontTypeDefaultOptions()));
-    owned = (loaded_font){ .bytes = TestMalloc(sizeof collection), .len = sizeof collection, .index = 1 };
-    memcpy(owned.bytes, collection, sizeof collection);
-    CHECK(!FontTypeAddOwnedFont(&t, owned, (face_options){ 0 }, NULL));
-    CHECK(!FontTypeMetrics(&t, 16, &m) && m.units_per_em == 2000);
-    FontTypeFree(&t);
+    CHECK(TestFontsNew(&t, FontTypeDefaultOptions()));
+    CHECK(!FontTypeAddFont(t, collection, sizeof collection, (face_options){ .index = 1 }, NULL));
+    CHECK(!FontTypeMetrics(t, 16, &m) && m.units_per_em == 2000);
+    TestFontsDel(t);
 
     test_loader_bytes = collection;
     test_loader_len = sizeof collection;
     test_loader_index = 1;
-    CHECK(!FontTypeInit(&t, (type_options){ 16, 16, 4 }));
-    CHECK(!FontTypeAddFont(&t, collection, sizeof collection, (face_options){ 0 }, &primary));
-    CHECK(!FontTypeAddLazyFont(&t, STR("second member"), (face_options){ 0 }, true, TestFontLoader));
-    CHECK(!FontTypeAddLazyFont(&t, STR("same second member"), (face_options){ 0 }, true, TestFontLoader));
-    CHECK(!FontTypeLoadLazy(&t, 0, &found, &second) && found && second != primary);
-    CHECK(t.faces_len == 2);
-    CHECK(FontMetrics(&t.faces[primary].font, 16).units_per_em == 1000);
-    CHECK(FontMetrics(&t.faces[second].font, 16).units_per_em == 2000);
-    CHECK(!FontTypeLoadLazy(&t, 1, &found, &again) && found && again == second);
-    CHECK(t.faces_len == 2 && t.owned_len == 1);
-    FontTypeFree(&t);
+    CHECK(TestFontsNew(&t, (type_options){ 16, 16, 4 }));
+    CHECK(!FontTypeAddFont(t, collection, sizeof collection, (face_options){ 0 }, &primary));
+    CHECK(TestFontAddLazy(t, STR("second member"), (face_options){ 0 }, true, TestFontLoader));
+    CHECK(TestFontAddLazy(t, STR("same second member"), (face_options){ 0 }, true, TestFontLoader));
+    CHECK(FontTypeLoadLazy(t, 0, &second) && second != primary);
+    CHECK(t->faces_len == 2);
+    CHECK(FontMetrics(&t->faces[primary].font, 16).units_per_em == 1000);
+    CHECK(FontMetrics(&t->faces[second].font, 16).units_per_em == 2000);
+    CHECK(FontTypeLoadLazy(t, 1, &again) && again == second);
+    CHECK(t->faces_len == 2 && t->files.used == sizeof collection);
+    TestFontsDel(t);
 
     TestSbixFont(sbix);
-    CHECK(!FontTypeInit(&t, FontTypeDefaultOptions()));
-    CHECK(!FontTypeAddFont(&t, sbix, sizeof sbix, (face_options){ 0 }, &primary));
-    CHECK(!FontTypeGlyph(&t, 0x1f600, 16, 0, &g));
+    CHECK(TestFontsNew(&t, FontTypeDefaultOptions()));
+    CHECK(!FontTypeAddFont(t, sbix, sizeof sbix, (face_options){ 0 }, &primary));
+    CHECK(!FontTypeGlyph(t, 0x1f600, 16, 0, &g));
     CHECK(g.font_id == primary && g.color && g.width == 2);
-    at = (uint32_t)g.atlas_y * t.color_atlas.width + g.atlas_x;
-    memcpy(&px, t.color_atlas.pixels + (size_t)at * 4, 4);
+    at = (uint32_t)g.atlas_y * t->color_atlas->width + g.atlas_x;
+    memcpy(&px, t->color_atlas->pixels + (size_t)at * 4, 4);
     CHECK(px == 0x80c8140a);
-    CHECK(FontTypePeekGlyph(&t, 0x1f600, 16, 0, &g) && g.color);
-    FontTypeFree(&t);
+    CHECK(FontTypePeekGlyph(t, 0x1f600, 16, 0, &g) && g.color);
+    TestFontsDel(t);
 }
 
 static void
 TestFontTypeSystem(void)
 {
     static const font_style styles[2] = { FONT_STYLE_BOLD, FONT_STYLE_ITALIC };
-    fontfile regular, styled[2], emoji;
+    loaded_font regular, styled[2], emoji;
     uint32_t top = 0, bot = 0, cover;
     uint64_t hits;
-    type_context t;
+    type_context *t;
     glyph g, again, a, b;
     bool checked = false;
     font f;
@@ -5781,105 +6508,104 @@ TestFontTypeSystem(void)
 
     if (!TestFontSystem("Consolas", 0, &regular)) {
         printf("skip: Consolas is not installed\n");
+        ArenaRelease(&test_files);
+        ArenaRelease(&test_glyphs);
         return;
     }
     CHECK(!FontOpen(&f, regular.bytes, regular.len, regular.index));
     CHECK(FontGlyphIndex(&f, 'A') && FontMetrics(&f, 16).ascender > 0);
-    CHECK(!FontRasterize(&f, FontGlyphIndex(&f, 'A'), 16, &bmp) && bmp.width && bmp.height);
+    CHECK(!FontRasterize(&f, FontGlyphIndex(&f, 'A'), 16, &test_glyphs, &bmp) && bmp.width && bmp.height);
     for (size_t i = 0; i < (size_t)bmp.width * bmp.height; i++) {
         filled += bmp.pixels[i] != 0;
     }
     CHECK(filled > 10);
-    TestFree(bmp.pixels);
 
-    CHECK(!FontTypeInit(&t, (type_options){ 256, 256, 32 }));
-    CHECK(!FontTypeAddFont(&t, regular.bytes, regular.len, (face_options){ .index = regular.index }, NULL));
-    CHECK(!FontTypeGlyph(&t, 'A', 16, 0, &g));
+    CHECK(TestFontsNew(&t, (type_options){ 256, 256, 32 }));
+    CHECK(!FontTypeAddFont(t, regular.bytes, regular.len, (face_options){ .index = regular.index }, NULL));
+    CHECK(!FontTypeGlyph(t, 'A', 16, 0, &g));
     CHECK(g.advance > 0 && g.width > 0 && g.height > 0);
     for (uint32_t row = 0; row < g.height; row++) {
         for (uint32_t col = 0; col < g.width; col++) {
-            cover = t.atlas.pixels[(size_t)(g.atlas_y + row) * t.atlas.width + g.atlas_x + col];
+            cover = t->atlas->pixels[(size_t)(g.atlas_y + row) * t->atlas->width + g.atlas_x + col];
             if (cover >= 80) {
                 *(row < g.height / 2u ? &top : &bot) += 1;
             }
         }
     }
     CHECK(bot > top);
-    CHECK(!FontTypeGlyph(&t, 'A', 16, 0, &again) && again.atlas_x == g.atlas_x && again.atlas_y == g.atlas_y);
-    FontTypeClearAtlas(&t);
-    hits = t.stats.hits;
-    CHECK(!FontTypeGlyph(&t, 'A', 16, 0, &g) && t.stats.hits == hits + 1 && g.width > 0);
-    CHECK(!FontTypeGlyph(&t, 0x2500, 16, 0, &g));
-    CHECK(FontTypePeekGlyph(&t, 0x2500, 16, 0, &again) && again.atlas_x == g.atlas_x && again.atlas_y == g.atlas_y);
+    CHECK(!FontTypeGlyph(t, 'A', 16, 0, &again) && again.atlas_x == g.atlas_x && again.atlas_y == g.atlas_y);
+    FontTypeClearAtlas(t);
+    hits = t->stats.hits;
+    CHECK(!FontTypeGlyph(t, 'A', 16, 0, &g) && t->stats.hits == hits + 1 && g.width > 0);
+    CHECK(!FontTypeGlyph(t, 0x2500, 16, 0, &g));
+    CHECK(FontTypePeekGlyph(t, 0x2500, 16, 0, &again) && again.atlas_x == g.atlas_x && again.atlas_y == g.atlas_y);
 
-    CHECK(!FontTypeGlyph(&t, 'A', 16, 0, &a));
+    CHECK(!FontTypeGlyph(t, 'A', 16, 0, &a));
     for (int i = 0; i < 2; i++) {
         if (!TestFontSystem("Consolas", styles[i], &styled[i])) {
             continue;
         }
         if (styled[i].len == regular.len && !memcmp(styled[i].bytes, regular.bytes, regular.len)) {
-            FontFileFree(&styled[i]);
             continue;
         }
-        CHECK(!FontTypeAddOwnedFont(&t, (loaded_font){ styled[i].bytes, styled[i].len, styled[i].index, NULL },
-                                    (face_options){ .style = styles[i] }, NULL));
-        CHECK(!FontTypeGlyph(&t, 'A', 16, styles[i], &b));
-        CHECK(b.width > 0 && !TestSameBitmap(&t, &a, &b));
+        CHECK(!FontTypeAddFont(t, styled[i].bytes, styled[i].len, (face_options){ .style = styles[i], .index = styled[i].index }, NULL));
+        CHECK(!FontTypeGlyph(t, 'A', 16, styles[i], &b));
+        CHECK(b.width > 0 && !TestSameBitmap(t, &a, &b));
         checked = true;
     }
     if (!checked) {
         printf("skip: Consolas has no bold or italic face\n");
     }
-    FontTypeFree(&t);
+    TestFontsDel(t);
 
     test_loader_bytes = regular.bytes;
     test_loader_len = regular.len;
     test_loader_index = regular.index;
     memset(test_loader_calls, 0, sizeof test_loader_calls);
-    CHECK(!FontTypeInit(&t, (type_options){ 256, 256, 16 }));
-    CHECK(!FontTypeAddFont(&t, regular.bytes, regular.len, (face_options){ .index = regular.index }, NULL));
-    CHECK(!FontTypeAddLazyFont(&t, STR("missing"), (face_options){ 0 }, true, TestFontLoader));
-    CHECK(!FontTypeAddLazyFont(&t, STR("missing"), (face_options){ 0 }, true, TestFontLoader));
-    CHECK(!FontTypeAddLazyFont(&t, STR("style"), (face_options){ .style = FONT_STYLE_BOLD }, false, TestFontLoader));
-    CHECK(t.lazy_len == 2);
-    CHECK(!FontTypeGlyph(&t, 'A', 16, 0, &g));
+    CHECK(TestFontsNew(&t, (type_options){ 256, 256, 16 }));
+    CHECK(!FontTypeAddFont(t, regular.bytes, regular.len, (face_options){ .index = regular.index }, NULL));
+    CHECK(TestFontAddLazy(t, STR("missing"), (face_options){ 0 }, true, TestFontLoader));
+    CHECK(TestFontAddLazy(t, STR("missing"), (face_options){ 0 }, true, TestFontLoader));
+    CHECK(TestFontAddLazy(t, STR("style"), (face_options){ .style = FONT_STYLE_BOLD }, false, TestFontLoader));
+    CHECK(t->lazy_len == 2);
+    CHECK(!FontTypeGlyph(t, 'A', 16, 0, &g));
     CHECK(test_loader_calls[0] == 0 && test_loader_calls[1] == 0);
-    CHECK(!FontTypeGlyph(&t, 0x10FFFF, 16, 0, &g));
-    CHECK(!FontTypeGlyph(&t, 0x10FFFE, 16, 0, &g));
+    CHECK(!FontTypeGlyph(t, 0x10FFFF, 16, 0, &g));
+    CHECK(!FontTypeGlyph(t, 0x10FFFE, 16, 0, &g));
     CHECK(test_loader_calls[0] == 1 && test_loader_calls[1] == 0);
-    CHECK(!FontTypeGlyph(&t, 'A', 16, FONT_STYLE_BOLD, &g));
-    CHECK(!FontTypeGlyph(&t, 'B', 16, FONT_STYLE_BOLD, &g));
+    CHECK(!FontTypeGlyph(t, 'A', 16, FONT_STYLE_BOLD, &g));
+    CHECK(!FontTypeGlyph(t, 'B', 16, FONT_STYLE_BOLD, &g));
     CHECK(test_loader_calls[0] == 1 && test_loader_calls[1] == 1);
-    CHECK(t.faces_len == 1);
-    FontTypeClearFonts(&t);
-    CHECK(t.lazy_len == 0);
-    CHECK(!FontTypeAddFont(&t, regular.bytes, regular.len, (face_options){ .index = regular.index }, NULL));
-    CHECK(!FontTypeAddLazyFont(&t, STR("missing"), (face_options){ 0 }, true, TestFontLoader));
-    CHECK(!FontTypeGlyph(&t, 0x10FFFF, 16, 0, &g));
+    CHECK(t->faces_len == 1);
+    FontTypeClearFonts(t);
+    CHECK(t->lazy_len == 0);
+    CHECK(!FontTypeAddFont(t, regular.bytes, regular.len, (face_options){ .index = regular.index }, NULL));
+    CHECK(TestFontAddLazy(t, STR("missing"), (face_options){ 0 }, true, TestFontLoader));
+    CHECK(!FontTypeGlyph(t, 0x10FFFF, 16, 0, &g));
     CHECK(test_loader_calls[0] == 2);
-    FontTypeFree(&t);
+    TestFontsDel(t);
 
     if (TestFontSystem("Segoe UI Emoji", 0, &emoji)) {
         uint32_t colored = 0;
 
-        CHECK(!FontTypeInit(&t, (type_options){ 256, 256, 8 }));
-        CHECK(!FontTypeAddFont(&t, emoji.bytes, emoji.len, (face_options){ .index = emoji.index }, NULL));
-        CHECK(!FontTypeGlyph(&t, 0x1F600, 16, 0, &g));
+        CHECK(TestFontsNew(&t, (type_options){ 256, 256, 8 }));
+        CHECK(!FontTypeAddFont(t, emoji.bytes, emoji.len, (face_options){ .index = emoji.index }, NULL));
+        CHECK(!FontTypeGlyph(t, 0x1F600, 16, 0, &g));
         CHECK(g.color && g.width > 4 && g.height > 4);
         for (uint32_t row = 0; row < g.height; row++) {
             for (uint32_t col = 0; col < g.width; col++) {
-                uint8_t *p = t.color_atlas.pixels + ((size_t)(g.atlas_y + row) * t.color_atlas.width + g.atlas_x + col) * 4;
+                uint8_t *p = t->color_atlas->pixels + ((size_t)(g.atlas_y + row) * t->color_atlas->width + g.atlas_x + col) * 4;
 
                 colored += p[3] >= 32 && (p[0] != p[1] || p[1] != p[2]);
             }
         }
         CHECK(colored > 8);
-        FontTypeFree(&t);
-        FontFileFree(&emoji);
+        TestFontsDel(t);
     } else {
         printf("skip: Segoe UI Emoji is not installed\n");
     }
-    FontFileFree(&regular);
+    ArenaRelease(&test_files);
+    ArenaRelease(&test_glyphs);
 }
 
 #if defined(_WIN32)
@@ -5909,21 +6635,22 @@ TestFontSource(void)
     str fallback = STR("Cascadia Mono"), fake = STR("Velocitty No Such Font");
     font_request req = { .fallbacks = &fallback, .fallbacks_len = 1 };
     size_t builtin;
-    type_context t;
-    fontfile f;
+    type_context *t;
+    loaded_font f;
     glyph g;
 
     FontSourceFallbacks(&builtin);
-    CHECK(FontFileNative(&fake, 0, true, &f) == FONT_NOT_FOUND);
-    CHECK(!FontTypeInit(&t, FontTypeDefaultOptions()));
-    if (!FontSourceBind(&t, req)) {
-        CHECK(t.faces_len == 1 && t.lazy_len == 3 + 1 + builtin);
-        CHECK(!FontTypeGlyph(&t, 'A', 16, 0, &g) && g.width);
-        CHECK(t.faces_len == 1);
+    CHECK(FontFileNative(&fake, 0, true, &test_files, &f) == FONT_NOT_FOUND && !test_files.used);
+    CHECK(TestFontsNew(&t, FontTypeDefaultOptions()));
+    if (!FontSourceBind(t, req)) {
+        CHECK(t->faces_len == 1 && t->lazy_len == 3 + 1 + builtin);
+        CHECK(!FontTypeGlyph(t, 'A', 16, 0, &g) && g.width);
+        CHECK(t->faces_len == 1);
     } else {
         printf("skip: no default monospace font\n");
     }
-    FontTypeFree(&t);
+    TestFontsDel(t);
+    ArenaRelease(&test_files);
 }
 
 static void
@@ -6194,10 +6921,10 @@ TestConfigEditIs(const char *src, const char *over, const char *want)
         ok = ok && ConfigSlotSame(ConfigSlotNth(i), &c, &now);
     }
     if (!ok || !StrEq(StrBufView(&text), StrCstr(want))) {
-        fprintf(stderr, "edited to:\n%.*s\n", (int)text.len, text.ptr);
+        fprintf(stderr, "edited to:\n%.*s\n", (int)text.len, StrBufView(&text).ptr);
         ok = false;
     }
-    StrBufFree(&text);
+    ArenaRelease(&text.memory);
     return ok;
 }
 
@@ -6256,18 +6983,18 @@ TestConfigEdit(void)
         }
         once = text.len;
         CHECK(ConfigEdit(&text, &want) && text.len == once);
-        StrBufFree(&text);
+        ArenaRelease(&text.memory);
     }
     {
         str_buf text = { 0 };
 
         CHECK(StrBufAppend(&text, STR("[general]\npad = 1\n")) && TestConfigParse(all, &want));
-        test_fail_allocs = true;
+        TestArenaReserve(0);
         CHECK(!ConfigEdit(&text, &want));
-        test_fail_allocs = false;
+        TestArenaReserve((size_t)64 << 30);
         CHECK(StrEq(StrBufView(&text), STR("[general]\npad = 1\n")));
         CHECK(StrBufAppend(&text, STR("bad line\n")) && !ConfigEdit(&text, &want));
-        StrBufFree(&text);
+        ArenaRelease(&text.memory);
     }
 
     {
@@ -6375,17 +7102,31 @@ TestStrParseFloat(void)
 }
 
 
+static bool
+TestFrameResize(frame *f, uint32_t width, uint32_t height)
+{
+    DrawFrameResize(f, width, height);
+    return f->width == width && f->height == height && f->dirty_full && f->pixels_memory.used >= (size_t)width * height * 4;
+}
+
+static bool
+TestFrameNew(frame *f, uint32_t width, uint32_t height)
+{
+    *f = (frame){ 0 };
+    return TestFrameResize(f, width, height) && !f->pixels[0] && !f->pixels[(size_t)width * height - 1];
+}
+
+static void
+TestFrameDel(frame *f)
+{
+    ArenaRelease(&f->pixels_memory);
+    ArenaRelease(&f->prev_memory);
+}
+
 static test_term *
 TestDrawTerm(uint16_t cols, uint16_t rows, uint32_t scrollback)
 {
-    test_term *t = TestMalloc(sizeof *t);
-
-    if (!t || RingCreate(&t->ring, TEST_RING) || VtInit(&t->vt, cols, rows, scrollback)) {
-        fprintf(stderr, "TestDrawTerm failed\n");
-        exit(1);
-    }
-    t->ring.exact = true;
-    return t;
+    return TestTermNewWith(cols, rows, scrollback);
 }
 
 static void
@@ -6397,8 +7138,8 @@ TestDrawFeed(test_term *t, const char *s)
 static void
 TestDrawDrain(test_term *t, const char *s)
 {
-    RingAppend(&t->ring, StrCstr(s));
-    RingDrain(&t->ring, VtSink(&t->vt), DRAIN_PRESSURE);
+    RingAppend(t->ring, StrCstr(s));
+    RingDrain(t->ring, VtSink(t->vt), DRAIN_PRESSURE);
 }
 
 static void
@@ -6415,7 +7156,7 @@ TestDrawGraphics(test_term *t, uint16_t row, uint16_t col, const char *apc)
 static void
 TestDrawRender(frame *f, test_term *t)
 {
-    DrawFrame(f, &t->vt, DrawGlyphsOf(NULL, 8), (selection){ 0 });
+    DrawFrame(f, t->vt, DrawGlyphsOf(NULL, 8), (selection){ 0 });
 }
 
 static bool
@@ -6423,7 +7164,7 @@ TestDrawFresh(frame *fresh, frame *f, test_term *t, selection sel)
 {
     DrawFrameInvalidate(fresh);
     DrawFrameForgetPrev(fresh);
-    DrawFrame(fresh, &t->vt, DrawGlyphsOf(NULL, 8), sel);
+    DrawFrame(fresh, t->vt, DrawGlyphsOf(NULL, 8), sel);
     return memcmp(fresh->pixels, f->pixels, (size_t)f->width * f->height * sizeof *f->pixels) == 0;
 }
 
@@ -6456,11 +7197,10 @@ TestDrawBox(void)
 static bool
 TestDrawCopyIs(test_term *t, const selection *sel, const char *want)
 {
-    size_t len;
-    char *text = DrawSelCopy(&t->vt, sel, &len);
-    bool ok = text && len == strlen(want) && memcmp(text, want, len) == 0;
+    str_buf text = { 0 };
+    bool ok = DrawSelCopy(t->vt, sel, &text) && StrEq(StrBufView(&text), StrCstr(want));
 
-    TestFree(text);
+    ArenaRelease(&text.memory);
     return ok;
 }
 
@@ -6477,27 +7217,27 @@ TestDrawSelect(void)
     CHECK(DrawSelCoversRow(&sel, 1, 8) && DrawSelCoversRow(&sel, 2, 8) && !DrawSelCoversRow(&sel, 0, 8));
 
     t = TestDrawTerm(8, 2, 4);
-    VtFeedText(&t->vt, STR("hello   \r\nwo rld  "));
+    VtFeedText(t->vt, STR("hello   \r\nwo rld  "));
     DrawSelBegin(&sel, 0, 0);
     DrawSelExtend(&sel, 7, 1);
     CHECK(TestDrawCopyIs(t, &sel, "hello\nwo rld"));
     TestTermDel(t);
 
     t = TestDrawTerm(12, 1, 2);
-    VtFeedText(&t->vt, STR("ab_cd ef!"));
-    DrawSelGrab(&sel, &t->vt, 3, 0, SEL_WORD);
+    VtFeedText(t->vt, STR("ab_cd ef!"));
+    DrawSelGrab(&sel, t->vt, 3, 0, SEL_WORD);
     CHECK(sel.a.col == 0 && sel.b.col == 4);
-    DrawSelDrag(&sel, &t->vt, 7, 0);
+    DrawSelDrag(&sel, t->vt, 7, 0);
     CHECK(TestDrawCopyIs(t, &sel, "ab_cd ef"));
-    DrawSelGrab(&sel, &t->vt, 2, 0, SEL_LINE);
+    DrawSelGrab(&sel, t->vt, 2, 0, SEL_LINE);
     CHECK(sel.a.col == 0 && sel.b.col == 11);
     TestTermDel(t);
 
     t = TestDrawTerm(12, 1, 2);
-    VtFeedText(&t->vt, STR("ae\u0301b \U0001F468\u200D\U0001F469!"));
-    DrawSelGrab(&sel, &t->vt, 1, 0, SEL_WORD);
+    VtFeedText(t->vt, STR("ae\u0301b \U0001F468\u200D\U0001F469!"));
+    DrawSelGrab(&sel, t->vt, 1, 0, SEL_WORD);
     CHECK(sel.a.col == 0 && sel.b.col == 2);
-    DrawSelDrag(&sel, &t->vt, 11, 0);
+    DrawSelDrag(&sel, t->vt, 11, 0);
     CHECK(TestDrawCopyIs(t, &sel, "ae\u0301b \U0001F468\u200D\U0001F469!"));
     DrawSelClear(&sel);
     CHECK(TestDrawCopyIs(t, &sel, ""));
@@ -6511,13 +7251,13 @@ TestDrawUrlIs(test_term *t, uint16_t col, uint16_t row, const char *want)
     link_span span;
     str got;
 
-    if (!DrawLinkFind(&t->vt, col, row, &span)) {
+    if (!DrawLinkFind(t->vt, col, row, &span)) {
         if (want) {
             printf("no URL at %u,%u; want %s\n", col, row, want);
         }
         return want == NULL;
     }
-    return want && DrawLinkText(&t->vt, span, buf, sizeof buf, &got) && StrEq(got, StrCstr(want));
+    return want && DrawLinkText(t->vt, span, buf, sizeof buf, &got) && StrEq(got, StrCstr(want));
 }
 
 static bool
@@ -6525,7 +7265,7 @@ TestDrawLinkIs(test_term *t, uint16_t col, uint16_t row, const char *want)
 {
     str got;
 
-    if (!DrawLinkHyperlinkAt(&t->vt, col, row, &got)) {
+    if (!DrawLinkHyperlinkAt(t->vt, col, row, &got)) {
         return want == NULL;
     }
     return want && StrEq(got, StrCstr(want));
@@ -6547,10 +7287,10 @@ TestDrawLinkUpdates(void)
     link_set prev, got, want;
     bool ok = true;
 
-    DrawLinkScan(&t->vt, &prev);
+    DrawLinkScan(t->vt, &prev);
     for (int r = 0; r < rows; r++) {
-        memcpy(snap + r * cols, VtRowCells(&t->vt, r), sizeof(cell) * cols);
-        snap_wraps[r] = GridViewRowWrapped(VtGridConst(&t->vt), r);
+        memcpy(snap + r * cols, VtRowCells(t->vt, r), sizeof(cell) * cols);
+        snap_wraps[r] = GridViewRowWrapped(VtGridConst(t->vt), r);
     }
     for (int step = 0; step < 20000 && ok; step++) {
         int32_t scroll = 0;
@@ -6561,7 +7301,7 @@ TestDrawLinkUpdates(void)
             TestDrawFeed(t, pieces[TestRandom(sizeof pieces / sizeof pieces[0])]);
         }
         if (TestRandom(6) == 0) {
-            VtViewScroll(&t->vt, (int32_t)TestRandom(7) - 3);
+            VtViewScroll(t->vt, (int32_t)TestRandom(7) - 3);
         }
         for (int32_t s = -(rows - 1); s < rows; s++) {
             int hits = 0;
@@ -6569,7 +7309,7 @@ TestDrawLinkUpdates(void)
             for (int r = 0; r < rows; r++) {
                 int32_t from = r + s;
 
-                if (from >= 0 && from < rows && !memcmp(VtRowCells(&t->vt, r), snap + from * cols, sizeof(cell) * cols)) {
+                if (from >= 0 && from < rows && !memcmp(VtRowCells(t->vt, r), snap + from * cols, sizeof(cell) * cols)) {
                     hits++;
                 }
             }
@@ -6587,15 +7327,15 @@ TestDrawLinkUpdates(void)
             const cell *was = snap + (in ? from : r) * cols;
 
             old_wraps[r] = in ? snap_wraps[from] : false;
-            dirty[r] = memcmp(VtRowCells(&t->vt, r), was, sizeof(cell) * cols) != 0;
+            dirty[r] = memcmp(VtRowCells(t->vt, r), was, sizeof(cell) * cols) != 0;
         }
-        DrawLinkUpdate(&t->vt, &prev, scroll, dirty, old_wraps, &got);
-        DrawLinkScan(&t->vt, &want);
+        DrawLinkUpdate(t->vt, &prev, scroll, dirty, old_wraps, &got);
+        DrawLinkScan(t->vt, &want);
         ok = got.n == want.n && !memcmp(got.spans, want.spans, want.n * sizeof want.spans[0]);
         prev = got;
         for (int r = 0; r < rows; r++) {
-            memcpy(snap + r * cols, VtRowCells(&t->vt, r), sizeof(cell) * cols);
-            snap_wraps[r] = GridViewRowWrapped(VtGridConst(&t->vt), r);
+            memcpy(snap + r * cols, VtRowCells(t->vt, r), sizeof(cell) * cols);
+            snap_wraps[r] = GridViewRowWrapped(VtGridConst(t->vt), r);
         }
     }
     CHECK(ok);
@@ -6611,10 +7351,11 @@ TestDrawLinks(void)
     uint32_t sigs[4];
     char buf[64];
     str url;
+    bool ok;
 
-    VtFeedText(&t->vt, STR("see https://example.com/a?b=1. ok\r\n"));
-    VtFeedText(&t->vt, STR("(http://x.org/wiki/Foo_(bar)) xhttp://no\r\n"));
-    VtFeedText(&t->vt, STR("ftp://nope http:// https://"));
+    VtFeedText(t->vt, STR("see https://example.com/a?b=1. ok\r\n"));
+    VtFeedText(t->vt, STR("(http://x.org/wiki/Foo_(bar)) xhttp://no\r\n"));
+    VtFeedText(t->vt, STR("ftp://nope http:// https://"));
     CHECK(TestDrawUrlIs(t, 4, 0, "https://example.com/a?b=1"));
     CHECK(TestDrawUrlIs(t, 28, 0, "https://example.com/a?b=1"));
     CHECK(TestDrawUrlIs(t, 29, 0, NULL) && TestDrawUrlIs(t, 0, 0, NULL));
@@ -6624,13 +7365,13 @@ TestDrawLinks(void)
     TestTermDel(t);
 
     t = TestDrawTerm(20, 4, 4);
-    VtFeedText(&t->vt, STR("go: https://login.tailscale.com/a/1 x\r\n"));
-    VtFeedText(&t->vt, STR("http://a.b\r\nc"));
+    VtFeedText(t->vt, STR("go: https://login.tailscale.com/a/1 x\r\n"));
+    VtFeedText(t->vt, STR("http://a.b\r\nc"));
     CHECK(TestDrawUrlIs(t, 4, 0, "https://login.tailscale.com/a/1"));
     CHECK(TestDrawUrlIs(t, 10, 1, "https://login.tailscale.com/a/1"));
     CHECK(TestDrawUrlIs(t, 14, 1, "https://login.tailscale.com/a/1"));
     CHECK(TestDrawUrlIs(t, 16, 1, NULL) && TestDrawUrlIs(t, 0, 2, "http://a.b") && TestDrawUrlIs(t, 0, 3, NULL));
-    DrawLinkScan(&t->vt, &set);
+    DrawLinkScan(t->vt, &set);
     CHECK(set.n == 2 && set.spans[0].lo == 4 && set.spans[0].hi == 20 + 14);
     DrawLinkSetRowSigs(&set, 20, sigs, 4);
     CHECK(sigs[0] && sigs[1] && sigs[2] && !sigs[3] && sigs[0] != sigs[1]);
@@ -6643,32 +7384,32 @@ TestDrawLinks(void)
     CHECK(TestDrawLinkIs(t, 0, 0, "https://one.example/") && TestDrawLinkIs(t, 2, 0, "https://one.example/"));
     CHECK(TestDrawLinkIs(t, 3, 0, NULL) && TestDrawLinkIs(t, 5, 0, NULL));
     CHECK(TestDrawLinkIs(t, 8, 0, "file://box/tmp/x"));
-    CHECK((VtStyleOf(&t->vt, VtCell(&t->vt, 0, 0)).attrs & ATTR_LINK) && !(VtStyleOf(&t->vt, VtCell(&t->vt, 0, 3)).attrs & ATTR_LINK));
-    CHECK(DrawLinkTargetAt(&t->vt, 8, 0, buf, sizeof buf, &url) && StrEq(url, STR("file://box/tmp/x")));
+    CHECK((VtStyleOf(t->vt, VtCell(t->vt, 0, 0)).attrs & ATTR_LINK) && !(VtStyleOf(t->vt, VtCell(t->vt, 0, 3)).attrs & ATTR_LINK));
+    CHECK(DrawLinkTargetAt(t->vt, 8, 0, buf, sizeof buf, &url) && StrEq(url, STR("file://box/tmp/x")));
     TestTermDel(t);
 
     t = TestDrawTerm(20, 2, 8);
     TestDrawFeed(t, "http://a))]])\r\nhttp://(b)]");
     CHECK(TestDrawUrlIs(t, 0, 0, "http://a") && TestDrawUrlIs(t, 0, 1, "http://(b)"));
     TestDrawFeed(t, "\r\nhttps://example.org/xxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\r\n");
-    VtViewScroll(&t->vt, 2);
-    CHECK(GridViewRowWrapped(VtGridConst(&t->vt), 1));
+    VtViewScroll(t->vt, 2);
+    CHECK(GridViewRowWrapped(VtGridConst(t->vt), 1));
     CHECK(TestDrawUrlIs(t, 0, 0, NULL));
-    DrawLinkScan(&t->vt, &set);
+    DrawLinkScan(t->vt, &set);
     CHECK(set.n == 1);
     TestTermDel(t);
 
     t = TestDrawTerm(60, 3, 4);
-    VtFeedText(&t->vt, STR("see www.example.com/a. and (www.x.org) ok\r\n"));
-    VtFeedText(&t->vt, STR("www.nodot x.www.y.com a/www.b.com www. http://www.z.io\r\n"));
+    VtFeedText(t->vt, STR("see www.example.com/a. and (www.x.org) ok\r\n"));
+    VtFeedText(t->vt, STR("www.nodot x.www.y.com a/www.b.com www. http://www.z.io\r\n"));
     CHECK(TestDrawUrlIs(t, 4, 0, "www.example.com/a") && TestDrawUrlIs(t, 28, 0, "www.x.org"));
     CHECK(TestDrawUrlIs(t, 0, 1, NULL) && TestDrawUrlIs(t, 14, 1, NULL) && TestDrawUrlIs(t, 24, 1, NULL));
     CHECK(TestDrawUrlIs(t, 34, 1, NULL) && TestDrawUrlIs(t, 39, 1, "http://www.z.io"));
-    CHECK(DrawLinkFind(&t->vt, 4, 0, &span) && DrawLinkUrl(&t->vt, span, buf, sizeof buf, &url) &&
+    CHECK(DrawLinkFind(t->vt, 4, 0, &span) && DrawLinkUrl(t->vt, span, buf, sizeof buf, &url) &&
           StrEq(url, STR("http://www.example.com/a")));
-    CHECK(DrawLinkFind(&t->vt, 39, 1, &span) && DrawLinkUrl(&t->vt, span, buf, sizeof buf, &url) && StrEq(url, STR("http://www.z.io")));
-    CHECK(DrawLinkTargetAt(&t->vt, 30, 0, buf, sizeof buf, &url) && StrEq(url, STR("http://www.x.org")));
-    CHECK(!DrawLinkUrl(&t->vt, span, buf, 4, &url));
+    CHECK(DrawLinkFind(t->vt, 39, 1, &span) && DrawLinkUrl(t->vt, span, buf, sizeof buf, &url) && StrEq(url, STR("http://www.z.io")));
+    CHECK(DrawLinkTargetAt(t->vt, 30, 0, buf, sizeof buf, &url) && StrEq(url, STR("http://www.x.org")));
+    CHECK(!DrawLinkUrl(t->vt, span, buf, 4, &url));
     TestTermDel(t);
 
     TestDrawLinkUpdates();
@@ -6680,11 +7421,45 @@ TestDrawLinks(void)
         stbsp_snprintf(seq, sizeof seq, "\x1b]8;;http://%d\x1b\\x\x1b]8;;\x1b\\", i);
         TestDrawFeed(t, seq);
     }
-    CHECK(VtHyperlinksLive(&t->vt.hyperlinks) == HYPERLINKS_MIN_ENTRIES);
+    CHECK(t->vt->hyperlinks->live == HYPERLINKS_MIN_ENTRIES);
     TestDrawFeed(t, "\x1b[2J\x1b[3J\x1b[H\x1b]8;;http://fresh\x1b\\y\x1b]8;;\x1b\\");
     CHECK(TestDrawLinkIs(t, 0, 0, "http://fresh"));
-    CHECK(VtHyperlinksLive(&t->vt.hyperlinks) < HYPERLINKS_MIN_ENTRIES / 8);
+    CHECK(t->vt->hyperlinks->live < HYPERLINKS_MIN_ENTRIES / 8);
+    ok = true;
+    for (int i = 0; i < 3 * HYPERLINKS_MIN_ENTRIES; i++) {
+        char seq[96], want[32];
+
+        stbsp_snprintf(want, sizeof want, "http://again/%d", i);
+        stbsp_snprintf(seq, sizeof seq, "\r\x1b]8;;%s\x1b\\x\x1b]8;;\x1b\\", want);
+        TestDrawFeed(t, "\x1b[H");
+        TestDrawFeed(t, seq);
+        ok = ok && TestDrawLinkIs(t, 0, 0, want) && t->vt->hyperlinks->live <= HYPERLINKS_MIN_ENTRIES;
+        if (i == 0) {
+            TestDrawFeed(t, "\r\n\x1b]8;;http://kept\x1b\\k\x1b]8;;\x1b\\");
+        }
+    }
+    CHECK(ok && TestDrawLinkIs(t, 0, 1, "http://kept"));
     TestTermDel(t);
+}
+
+/* A frame stays in place, and gives memory back once it is much smaller. */
+static void
+TestDrawFrameMemory(void)
+{
+    frame f;
+    const uint32_t *pixels;
+    size_t used;
+
+    CHECK(TestFrameNew(&f, 1000, 1000));
+    pixels = f.pixels;
+    used = f.pixels_memory.used;
+    CHECK(TestFrameResize(&f, 900, 1000) && f.pixels == pixels && f.pixels_memory.used == used);
+    CHECK(TestFrameResize(&f, 1100, 1000) && f.pixels == pixels && f.pixels_memory.used >= 4400000);
+    CHECK(TestFrameResize(&f, 100, 100) && f.pixels_memory.used == 40000 && f.pixels_memory.committed == ARENA_COMMIT);
+    f.dirty_full = false;
+    DrawFrameResize(&f, 100, 100);
+    CHECK(!f.dirty_full);
+    TestFrameDel(&f);
 }
 
 static void
@@ -6697,7 +7472,7 @@ TestDrawPresent(void)
     frame f;
     shown s;
 
-    CHECK(!DrawFrameInit(&f, 2, 2));
+    CHECK(TestFrameNew(&f, 2, 2));
     for (int i = 0; i < 4; i++) {
         f.pixels[i] = 7;
     }
@@ -6712,7 +7487,7 @@ TestDrawPresent(void)
     f.dirty_h = 0;
     CHECK(DrawPresenterUpdate(&p, dst, &f, 1).kind == SHOWN_NONE);
     CHECK(DrawPresentOrigin(dst, &f).x == 1 && DrawPresentOrigin(dst, &f).w == 2);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
 }
 
 #define TEST_RED_1X1 "\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1;/wAA/w==\x1b\\"
@@ -6728,165 +7503,165 @@ TestDrawImageAnchors(void)
     test_term *t = TestDrawTerm(8, 4, 20);
     frame f;
 
-    t->vt.flags.cursor_visible = 0;
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    VtFeedText(&t->vt, STR("abcdefghijklmnop"));
+    t->vt->flags.cursor_visible = 0;
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    VtFeedText(t->vt, STR("abcdefghijklmnop"));
     TestDrawGraphics(t, 0, 5, TEST_RED_1X1);
-    CHECK(!DrawFrameInit(&f, 32, 16));
+    CHECK(TestFrameNew(&f, 32, 16));
     for (int n = 0; n < 3; n++) {
         for (size_t i = 0; i < 2; i++) {
             const kitty_placement *p;
 
-            CHECK(!VtResize(&t->vt, sizes[i].cols, sizes[i].rows));
-            CHECK(!DrawFrameResize(&f, sizes[i].cols * 4u, sizes[i].rows * 4u));
+            VtResize(t->vt, sizes[i].cols, sizes[i].rows);
+            CHECK(TestFrameResize(&f, sizes[i].cols * 4u, sizes[i].rows * 4u));
             TestDrawRender(&f, t);
-            CHECK(t->vt.kitty.placements_len == 1);
-            p = &t->vt.kitty.placements[0];
-            CHECK(p->row - VtImageBase(&t->vt) == sizes[i].row && p->col == sizes[i].col);
+            CHECK(t->vt->kitty.placements_len == 1);
+            p = &t->vt->kitty.placements[0];
+            CHECK(p->row - VtImageBase(t->vt) == sizes[i].row && p->col == sizes[i].col);
             CHECK(f.pixels[sizes[i].row * 4 * f.width + sizes[i].col * 4] == 0xffff0000u);
         }
     }
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 
     t = TestDrawTerm(4, 4, 20);
-    t->vt.flags.cursor_visible = 0;
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    VtFeedText(&t->vt, STR("abcdefgh"));
+    t->vt->flags.cursor_visible = 0;
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    VtFeedText(t->vt, STR("abcdefgh"));
     TestDrawGraphics(t, 1, 1, TEST_RED_1X1);
-    VtRegionScrollUp(&t->vt, 2);
-    VtViewScroll(&t->vt, 2);
-    CHECK(!VtResize(&t->vt, 8, 4));
-    CHECK(!DrawFrameInit(&f, 32, 16));
+    VtRegionScrollUp(t->vt, 2);
+    VtViewScroll(t->vt, 2);
+    VtResize(t->vt, 8, 4);
+    CHECK(TestFrameNew(&f, 32, 16));
     TestDrawRender(&f, t);
-    CHECK(GraphicsKittyStoreFind(&t->vt.kitty, 8) != NULL && t->vt.kitty.placements_len == 1);
-    CHECK(t->vt.kitty.placements[0].row - VtImageBase(&t->vt) == 0 && t->vt.kitty.placements[0].col == 5);
+    CHECK(GraphicsKittyStoreFind(&t->vt->kitty, 8) != NULL && t->vt->kitty.placements_len == 1);
+    CHECK(t->vt->kitty.placements[0].row - VtImageBase(t->vt) == 0 && t->vt->kitty.placements[0].col == 5);
     CHECK(f.pixels[20] == 0xffff0000u);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 
     t = TestDrawTerm(4, 4, 50);
-    t->vt.flags.cursor_visible = 0;
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
     TestDrawGraphics(t, 1, 1, TEST_RED_1X1);
-    VtFeedText(&t->vt, STR("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-    VtViewScroll(&t->vt, 1000);
-    CHECK(!VtResize(&t->vt, 8, 4));
-    CHECK(VtScrollOffset(&t->vt) > 0);
-    CHECK(!DrawFrameInit(&f, 32, 16));
+    VtFeedText(t->vt, STR("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
+    VtViewScroll(t->vt, 1000);
+    VtResize(t->vt, 8, 4);
+    CHECK(VtScrollOffset(t->vt) > 0);
+    CHECK(TestFrameNew(&f, 32, 16));
     TestDrawRender(&f, t);
     CHECK(f.pixels[20] == 0xffff0000u);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 
     t = TestDrawTerm(8, 4, 20);
-    t->vt.flags.cursor_visible = 0;
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
     TestDrawGraphics(t, 2, 5, TEST_RED_1X1);
-    CHECK(GraphicsKittyStoreFind(&t->vt.kitty, 8)->has_pending);
-    CHECK(!VtResize(&t->vt, 4, 4));
-    CHECK(!DrawFrameInit(&f, 16, 16));
+    CHECK(GraphicsKittyStoreFind(&t->vt->kitty, 8)->pending.memory.base);
+    VtResize(t->vt, 4, 4);
+    CHECK(TestFrameNew(&f, 16, 16));
     TestDrawRender(&f, t);
-    CHECK(f.pixels[12 * 16 + 4] == 0xffff0000u && !GraphicsKittyStoreFind(&t->vt.kitty, 8)->has_pending);
+    CHECK(f.pixels[12 * 16 + 4] == 0xffff0000u && !GraphicsKittyStoreFind(&t->vt->kitty, 8)->pending.memory.base);
     DrawFrameInvalidate(&f);
     TestDrawRender(&f, t);
     CHECK(f.pixels[12 * 16 + 4] == 0xffff0000u);
-    VtSetPixelSize(&t->vt, 8, 8, 0, 0);
-    CHECK(!DrawFrameResize(&f, 32, 32));
-    DrawFrame(&f, &t->vt, DrawGlyphsOf(NULL, 16), (selection){ 0 });
+    VtSetPixelSize(t->vt, 8, 8, 0, 0);
+    CHECK(TestFrameResize(&f, 32, 32));
+    DrawFrame(&f, t->vt, DrawGlyphsOf(NULL, 16), (selection){ 0 });
     CHECK(f.pixels[24 * 32 + 8] == 0xffff0000u);
-    CHECK(!VtResize(&t->vt, 8, 4));
-    CHECK(!DrawFrameResize(&f, 64, 32));
-    DrawFrame(&f, &t->vt, DrawGlyphsOf(NULL, 16), (selection){ 0 });
+    VtResize(t->vt, 8, 4);
+    CHECK(TestFrameResize(&f, 64, 32));
+    DrawFrame(&f, t->vt, DrawGlyphsOf(NULL, 16), (selection){ 0 });
     CHECK(f.pixels[16 * 64 + 40] == 0xffff0000u);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 
     t = TestDrawTerm(4, 4, 20);
-    t->vt.flags.cursor_visible = 0;
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
     TestDrawGraphics(t, 0, 0, "\x1b_Ga=T,f=32,s=1,v=1,i=8,C=1,c=1,r=1,q=2;/wAA/w==\x1b\\");
-    CHECK(!DrawFrameInit(&f, 16, 16));
+    CHECK(TestFrameNew(&f, 16, 16));
     TestDrawRender(&f, t);
     CHECK(f.pixels[0] == 0xffff0000u);
-    VtEd(&t->vt, 2);
+    VtEd(t->vt, 2);
     TestDrawRender(&f, t);
-    CHECK(f.pixels[0] == 0xff000000u && t->vt.kitty.placements_len == 0 && GraphicsKittyStoreFind(&t->vt.kitty, 8));
+    CHECK(f.pixels[0] == 0xff000000u && t->vt->kitty.placements_len == 0 && GraphicsKittyStoreFind(&t->vt->kitty, 8));
     for (int n = 0; n < 2; n++) {
         TestDrawGraphics(t, 0, 0, "\x1b_Ga=p,i=8,C=1,c=1,r=1,q=2;\x1b\\");
-        VtMarkDirtyAll(&t->vt);
+        VtMarkDirtyAll(t->vt);
         TestDrawRender(&f, t);
         CHECK(f.pixels[0] == 0xffff0000u);
         TestDrawGraphics(t, 0, 0, "\x1b_Ga=d,d=i,i=8,q=2;\x1b\\");
         TestDrawRender(&f, t);
         CHECK(f.pixels[0] == 0xff000000u);
     }
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 
     t = TestDrawTerm(4, 4, 20);
-    t->vt.flags.cursor_visible = 0;
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    VtFeedText(&t->vt, STR("ab\u4e2dX"));
+    t->vt->flags.cursor_visible = 0;
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    VtFeedText(t->vt, STR("ab\u4e2dX"));
     TestDrawGraphics(t, 0, 2, TEST_RED_1X1);
-    CHECK(!VtResize(&t->vt, 3, 6));
-    CHECK(!DrawFrameInit(&f, 12, 24));
+    VtResize(t->vt, 3, 6);
+    CHECK(TestFrameNew(&f, 12, 24));
     TestDrawRender(&f, t);
-    CHECK(t->vt.kitty.placements[0].row - VtImageBase(&t->vt) == 1 && t->vt.kitty.placements[0].col == 0);
+    CHECK(t->vt->kitty.placements[0].row - VtImageBase(t->vt) == 1 && t->vt->kitty.placements[0].col == 0);
     CHECK(f.pixels[4 * 12] == 0xffff0000u);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 
     t = TestDrawTerm(2, 2, 8);
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    t->vt.flags.cursor_visible = 0;
-    CHECK(!DrawFrameInit(&f, 8, 8));
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    CHECK(TestFrameNew(&f, 8, 8));
     TestDrawGraphics(t, 0, 0, "\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=1073741824,r=1;/wAA/w==\x1b\\");
     TestDrawRender(&f, t);
     CHECK(f.pixels[0] == 0xffff0000u);
     TestDrawGraphics(t, 0, 0, "\x1b_Ga=d,d=a,q=2\x1b\\");
-    VtMarkDirtyAll(&t->vt);
+    VtMarkDirtyAll(t->vt);
     TestDrawRender(&f, t);
     CHECK(f.pixels[0] == 0xff000000u);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 
     t = TestDrawTerm(4, 4, 8);
-    t->vt.flags.cursor_visible = 0;
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    CHECK(!DrawFrameInit(&f, 16, 16));
+    t->vt->flags.cursor_visible = 0;
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    CHECK(TestFrameNew(&f, 16, 16));
     TestDrawGraphics(t, 1, 0, "\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=1,r=1;/wAA/w==\x1b\\");
     TestDrawRender(&f, t);
     CHECK(f.pixels[4 * 16] == 0xffff0000u);
-    VtRegionScrollUp(&t->vt, 1);
+    VtRegionScrollUp(t->vt, 1);
     TestDrawRender(&f, t);
     CHECK(f.pixels[0] == 0xffff0000u && f.pixels[4 * 16] == 0xff000000u);
-    VtRegionScrollUp(&t->vt, 1);
+    VtRegionScrollUp(t->vt, 1);
     TestDrawRender(&f, t);
     CHECK(f.pixels[0] == 0xff000000u);
-    VtGrid(&t->vt)->scroll = 2;
-    VtMarkDirtyAll(&t->vt);
+    VtGrid(t->vt)->scroll = 2;
+    VtMarkDirtyAll(t->vt);
     TestDrawRender(&f, t);
     CHECK(f.pixels[4 * 16] == 0xffff0000u && f.pixels[0] == 0xff000000u);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 
     t = TestDrawTerm(4, 4, 16);
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    t->vt.flags.cursor_visible = 0;
-    VtFeedText(&t->vt, STR("AAAABBBBCCCCDDDD"));
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    VtFeedText(t->vt, STR("AAAABBBBCCCCDDDD"));
     {
-        uint8_t *px = TestMalloc(4);
+        kitty_image img = TestImage(1, 1);
 
-        memcpy(px, (uint8_t[]){ 255, 0, 0, 255 }, 4);
-        CHECK(GraphicsKittyStorePlaceImage(&t->vt.kitty, (kitty_image){ .width = 1, .height = 1, .rgba = px }, (kitty_cursor){ .row = 3 }, 0));
+        memcpy(img.rgba, (uint8_t[]){ 255, 0, 0, 255 }, 4);
+        CHECK(GraphicsKittyStorePlaceImage(&t->vt->kitty, img, (kitty_cursor){ .row = 3 }, 0));
     }
-    CHECK(!VtResize(&t->vt, 4, 2));
-    CHECK(t->vt.kitty.placements[0].row == 3 && VtImageBase(&t->vt) == 2);
-    CHECK(!DrawFrameInit(&f, 16, 8));
+    VtResize(t->vt, 4, 2);
+    CHECK(t->vt->kitty.placements[0].row == 3 && VtImageBase(t->vt) == 2);
+    CHECK(TestFrameNew(&f, 16, 8));
     TestDrawRender(&f, t);
     CHECK(f.pixels[4 * f.width] == 0xffff0000u);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 }
 
@@ -6894,30 +7669,30 @@ static void
 TestDrawLines(test_term *t, uint8_t *n, int count, bool text)
 {
     for (int k = 0; k < count; k++) {
-        grid *g = VtGrid(&t->vt);
+        grid *g = VtGrid(t->vt);
 
         g->cursor.row = 5;
         g->cursor.col = 0;
         if (text) {
             for (int c = 0; c < 4; c++) {
-                VtPrintCodepoint(&t->vt, 'A' + (uint8_t)(*n + c) % 26);
+                VtPrintCodepoint(t->vt, 'A' + (uint8_t)(*n + c) % 26);
             }
             (*n)++;
         }
-        VtCarriageReturn(&t->vt);
-        VtIndex(&t->vt);
+        VtCarriageReturn(t->vt);
+        VtIndex(t->vt);
     }
 }
 
 static void
 TestDrawPut(test_term *t, uint16_t row, uint16_t col, uint32_t cp)
 {
-    grid *g = VtGrid(&t->vt);
+    grid *g = VtGrid(t->vt);
 
     g->cursor.row = row;
     g->cursor.col = col;
     g->wrap_pending = false;
-    VtPrintCodepoint(&t->vt, cp);
+    VtPrintCodepoint(t->vt, cp);
 }
 
 static void
@@ -6947,9 +7722,9 @@ TestDrawIncremental(void)
     int compactions = 0;
     selection sel = { 0 };
 
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    t->vt.flags.cursor_visible = 0;
-    CHECK(!DrawFrameInit(&f, 24, 24) && !DrawFrameInit(&fresh, 24, 24));
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    CHECK(TestFrameNew(&f, 24, 24) && TestFrameNew(&fresh, 24, 24));
     for (size_t i = 0; i < sizeof steps / sizeof steps[0]; i++) {
         TestDrawLines(t, &n, steps[i].lines, true);
         if (steps[i].image == 1) {
@@ -6958,19 +7733,19 @@ TestDrawIncremental(void)
             TestDrawGraphics(t, 0, 0, "\x1b_Ga=d,d=a,q=2\x1b\\");
         }
         if (steps[i].lines > 0 && steps[i].lines <= 3 && f.prev_len) {
-            CHECK(DrawScrollDelta(&t->vt, f.prev, f.prev_len, 6, 6) == steps[i].lines);
+            CHECK(DrawScrollDelta(t->vt, f.prev, f.prev_len, 6, 6) == steps[i].lines);
         }
         TestDrawRender(&f, t);
         CHECK(TestDrawFresh(&fresh, &f, t, sel));
     }
-    DrawFrameFree(&f);
-    DrawFrameFree(&fresh);
+    TestFrameDel(&f);
+    TestFrameDel(&fresh);
     TestTermDel(t);
 
     t = TestDrawTerm(6, 6, 32);
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    t->vt.flags.cursor_visible = 0;
-    CHECK(!DrawFrameInit(&f, 24, 24) && !DrawFrameInit(&fresh, 24, 24));
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    CHECK(TestFrameNew(&f, 24, 24) && TestFrameNew(&fresh, 24, 24));
     TestDrawRender(&f, t);
     n = 0;
     for (size_t i = 0; i < sizeof actions / sizeof actions[0]; i++) {
@@ -6978,7 +7753,7 @@ TestDrawIncremental(void)
 
         switch (actions[i].kind) {
         case PLACE:
-            VtGrid(&t->vt)->cursor = (cursor){ actions[i].row, 1 };
+            VtGrid(t->vt)->cursor = (cursor){ actions[i].row, 1 };
             TestDrawGraphics(t, actions[i].row, 1, actions[i].seq);
             break;
         case EDIT:
@@ -7000,41 +7775,41 @@ TestDrawIncremental(void)
         }
         CHECK(TestDrawFresh(&fresh, &f, t, sel));
     }
-    DrawFrameFree(&f);
-    DrawFrameFree(&fresh);
+    TestFrameDel(&f);
+    TestFrameDel(&fresh);
     TestTermDel(t);
 
     t = TestDrawTerm(6, 6, 32);
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    CHECK(!DrawFrameInit(&f, 24, 24) && !DrawFrameInit(&fresh, 24, 24));
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    CHECK(TestFrameNew(&f, 24, 24) && TestFrameNew(&fresh, 24, 24));
     for (uint16_t r = 0; r < 6; r++) {
-        VtGrid(&t->vt)->cursor = (cursor){ r, 0 };
+        VtGrid(t->vt)->cursor = (cursor){ r, 0 };
         for (int c = 0; c < 5; c++) {
-            VtPrintCodepoint(&t->vt, 'a' + (r * 5 + c) % 26);
+            VtPrintCodepoint(t->vt, 'a' + (r * 5 + c) % 26);
         }
     }
     TestDrawGraphics(t, 2, 0, "\x1b_Ga=T,f=32,s=1,v=1,i=4,C=1,c=3,r=1,q=2;/wAA/w==\x1b\\");
-    VtGrid(&t->vt)->cursor = (cursor){ 2, 1 };
-    VtGrid(&t->vt)->wrap_pending = false;
+    VtGrid(t->vt)->cursor = (cursor){ 2, 1 };
+    VtGrid(t->vt)->wrap_pending = false;
     for (int step = 0; step < 3; step++) {
         if (step) {
-            VtRegionScrollUp(&t->vt, 1);
+            VtRegionScrollUp(t->vt, 1);
         }
         TestDrawRender(&f, t);
         CHECK(TestDrawFresh(&fresh, &f, t, sel));
     }
-    DrawFrameFree(&f);
-    DrawFrameFree(&fresh);
+    TestFrameDel(&f);
+    TestFrameDel(&fresh);
     TestTermDel(t);
 
     t = TestDrawTerm(6, 4, 8);
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    t->vt.flags.cursor_visible = 0;
-    t->vt.styles->limit = 8;
-    CHECK(!DrawFrameInit(&f, 24, 16) && !DrawFrameInit(&fresh, 24, 16));
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    t->vt->styles->limit = 8;
+    CHECK(TestFrameNew(&f, 24, 16) && TestFrameNew(&fresh, 24, 16));
     for (int step = 0; step < 300; step++) {
         for (int k = 0; k < 3; k++) {
-            grid *g = VtGrid(&t->vt);
+            grid *g = VtGrid(t->vt);
             uint32_t gen;
 
             g->cursor = (cursor){ (uint16_t)TestRandom(4), (uint16_t)TestRandom(6) };
@@ -7043,77 +7818,77 @@ TestDrawIncremental(void)
             g->pen.attrs = TestRandom(2) ? g->pen.attrs | ATTR_FG_EXPLICIT : g->pen.attrs & ~ATTR_FG_EXPLICIT;
             g->pen.bg = (color){ (uint8_t)TestRandom(4), 0, 0, 255 };
             g->pen.attrs = TestRandom(2) ? g->pen.attrs | ATTR_BG_EXPLICIT : g->pen.attrs & ~ATTR_BG_EXPLICIT;
-            gen = t->vt.styles->gen;
-            VtPrintCodepoint(&t->vt, 'a' + TestRandom(3));
-            compactions += t->vt.styles->gen != gen;
+            gen = t->vt->styles->gen;
+            VtPrintCodepoint(t->vt, 'a' + TestRandom(3));
+            compactions += t->vt->styles->gen != gen;
         }
         if (step % 25 == 24) {
-            VtSetDefaultColor(&t->vt, step % 50 == 24, (color){ 9, 9, (uint8_t)(step % 256), 255 });
+            VtSetDefaultColor(t->vt, step % 50 == 24, (color){ 9, 9, (uint8_t)(step % 256), 255 });
         }
         TestDrawRender(&f, t);
         CHECK(TestDrawFresh(&fresh, &f, t, sel));
     }
     CHECK(compactions > 10);
-    DrawFrameFree(&f);
-    DrawFrameFree(&fresh);
+    TestFrameDel(&f);
+    TestFrameDel(&fresh);
     TestTermDel(t);
 
     t = TestDrawTerm(2, 1, 1);
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    t->vt.flags.cursor_visible = 0;
-    CHECK(!DrawFrameInit(&f, 8, 4) && !DrawFrameInit(&fresh, 8, 4));
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    CHECK(TestFrameNew(&f, 8, 4) && TestFrameNew(&fresh, 8, 4));
     {
-        grid *g = VtGrid(&t->vt);
+        grid *g = VtGrid(t->vt);
         cell first;
 
         g->pen.bg = (color){ 200, 0, 0, 255 };
-        VtPrintCodepoint(&t->vt, 'a');
-        first = GridCellAt(VtGrid(&t->vt), 0, 0);
+        VtPrintCodepoint(t->vt, 'a');
+        first = GridCellAt(VtGrid(t->vt), 0, 0);
         TestDrawRender(&f, t);
         g->cursor.col = 0;
         g->wrap_pending = false;
         g->pen.bg = (color){ 0, 0, 200, 255 };
-        VtPrintCodepoint(&t->vt, 'a');
-        GridStylesCompact(t->vt.styles);
-        CHECK(first.codepoint == GridCellAt(VtGrid(&t->vt), 0, 0).codepoint && first.style == GridCellAt(VtGrid(&t->vt), 0, 0).style);
+        VtPrintCodepoint(t->vt, 'a');
+        GridStylesCompact(t->vt->styles);
+        CHECK(first.codepoint == GridCellAt(VtGrid(t->vt), 0, 0).codepoint && first.style == GridCellAt(VtGrid(t->vt), 0, 0).style);
         TestDrawRender(&f, t);
         TestDrawRender(&fresh, t);
         CHECK(!memcmp(fresh.pixels, f.pixels, sizeof(uint32_t) * 8 * 4));
     }
-    DrawFrameFree(&f);
-    DrawFrameFree(&fresh);
+    TestFrameDel(&f);
+    TestFrameDel(&fresh);
     TestTermDel(t);
 
     t = TestDrawTerm(4, 2, 4);
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    t->vt.flags.cursor_visible = 0;
-    VtFeedText(&t->vt, STR("hello"));
-    CHECK(!DrawFrameInit(&f, 16, 8) && !DrawFrameInit(&fresh, 16, 8));
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    VtFeedText(t->vt, STR("hello"));
+    CHECK(TestFrameNew(&f, 16, 8) && TestFrameNew(&fresh, 16, 8));
     TestDrawRender(&f, t);
     for (int e = 1; e >= 0; e--) {
-        VtSetPrivate(&t->vt, (uint32_t[]){ 5 }, 1, e);
+        VtSetPrivate(t->vt, (uint32_t[]){ 5 }, 1, e);
         TestDrawRender(&f, t);
         DrawFrameInvalidate(&fresh);
         TestDrawRender(&fresh, t);
         CHECK(!memcmp(fresh.pixels, f.pixels, sizeof(uint32_t) * 16 * 8));
     }
-    DrawFrameFree(&f);
-    DrawFrameFree(&fresh);
+    TestFrameDel(&f);
+    TestFrameDel(&fresh);
     TestTermDel(t);
 
     t = TestDrawTerm(4, 4, 16);
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
-    t->vt.flags.cursor_visible = 0;
-    VtFeedText(&t->vt, STR("AAAABBBBCCCCDDDD"));
-    CHECK(!DrawFrameInit(&f, 16, 16) && !DrawFrameInit(&fresh, 16, 16));
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    VtFeedText(t->vt, STR("AAAABBBBCCCCDDDD"));
+    CHECK(TestFrameNew(&f, 16, 16) && TestFrameNew(&fresh, 16, 16));
     DrawSelBegin(&sel, 1, 2);
-    DrawFrame(&f, &t->vt, DrawGlyphsOf(NULL, 8), sel);
-    VtRegionScrollUp(&t->vt, 1);
-    DrawFrame(&f, &t->vt, DrawGlyphsOf(NULL, 8), sel);
-    DrawFrame(&fresh, &t->vt, DrawGlyphsOf(NULL, 8), sel);
+    DrawFrame(&f, t->vt, DrawGlyphsOf(NULL, 8), sel);
+    VtRegionScrollUp(t->vt, 1);
+    DrawFrame(&f, t->vt, DrawGlyphsOf(NULL, 8), sel);
+    DrawFrame(&fresh, t->vt, DrawGlyphsOf(NULL, 8), sel);
     CHECK(!memcmp(fresh.pixels, f.pixels, sizeof(uint32_t) * 16 * 16));
-    DrawFrameFree(&f);
-    DrawFrameFree(&fresh);
+    TestFrameDel(&f);
+    TestFrameDel(&fresh);
     TestTermDel(t);
 }
 
@@ -7125,26 +7900,26 @@ TestDrawPlaceholders(void)
     uint32_t bg;
     frame f;
 
-    t->vt.flags.cursor_visible = 0;
-    VtSetPixelSize(&t->vt, 4, 4, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    VtSetPixelSize(t->vt, 4, 4, 0, 0);
     TestDrawDrain(t, "\x1b_Ga=T,U=1,q=2,f=32,s=2,v=1,i=42,c=2,r=1;/wAA/wAA//8=\x1b\\");
     TestDrawDrain(t, "\x1b_Ga=T,U=1,q=2,f=32,s=2,v=1,i=7,c=1,r=1;/wAA/wAA//8=\x1b\\");
     TestDrawDrain(t, "\x1b[38;5;42m\U0010EEEE\u0305\u0305\U0010EEEE\u0305\u030D\r\n");
     TestDrawDrain(t, "\U0010EEEE\u0305\u0305\U0010EEEE\u0305\r\n");
     TestDrawDrain(t, "\x1b[38;5;7m\U0010EEEE\u0305\u0305\x1b[39m");
-    CHECK(!DrawFrameInit(&f, 16, 12));
-    VtDecodeImagesInBackground(&t->vt);
+    CHECK(TestFrameNew(&f, 16, 12));
+    VtDecodeImagesInBackground(t->vt);
     TestDrawRender(&f, t);
     bg = TestDrawAt(&f, 1, 1);
     CHECK(bg != red && bg != blue);
-    GraphicsKittyStoreFinishDecodes(&t->vt.kitty);
+    TestFinishDecodes(&t->vt->kitty);
     TestDrawRender(&f, t);
     CHECK(TestDrawAt(&f, 1, 1) == red && TestDrawAt(&f, 5, 2) == blue);
     CHECK(TestDrawAt(&f, 3, 5) == red && TestDrawAt(&f, 6, 6) == blue);
     CHECK(TestDrawAt(&f, 1, 8) == bg && TestDrawAt(&f, 1, 9) == red);
     CHECK(TestDrawAt(&f, 3, 10) == blue && TestDrawAt(&f, 1, 11) == bg);
     CHECK(TestDrawAt(&f, 9, 1) == bg);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 }
 
@@ -7155,9 +7930,9 @@ TestDrawText(void)
     frame f;
     uint32_t bg;
 
-    VtSetPixelSize(&t->vt, 4, 8, 0, 0);
-    t->vt.flags.cursor_visible = 0;
-    CHECK(!DrawFrameInit(&f, 48, 24));
+    VtSetPixelSize(t->vt, 4, 8, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    CHECK(TestFrameNew(&f, 48, 24));
     TestDrawDrain(t, "abcdefghijklmnop");
     TestDrawRender(&f, t);
     bg = TestDrawAt(&f, 0, 0);
@@ -7166,34 +7941,34 @@ TestDrawText(void)
     TestDrawRender(&f, t);
     CHECK(TestDrawAt(&f, 0, 6) == bg && TestDrawAt(&f, 16, 6) != bg);
     CHECK(TestDrawAt(&f, 0, 8 + 6) != bg && TestDrawAt(&f, 12, 8 + 6) != bg && TestDrawAt(&f, 16, 8 + 6) == bg);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 
     t = TestDrawTerm(4, 1, 20);
-    VtSetPixelSize(&t->vt, 4, 8, 0, 0);
-    t->vt.flags.cursor_visible = 0;
+    VtSetPixelSize(t->vt, 4, 8, 0, 0);
+    t->vt->flags.cursor_visible = 0;
     TestDrawFeed(t, "\x1b[9m  \x1b[29m  ");
-    CHECK(!DrawFrameInit(&f, 16, 8));
+    CHECK(TestFrameNew(&f, 16, 8));
     TestDrawRender(&f, t);
     bg = TestDrawAt(&f, 0, 0);
     CHECK(TestDrawAt(&f, 0, 4) != bg && TestDrawAt(&f, 7, 4) != bg);
     CHECK(TestDrawAt(&f, 0, 3) == bg && TestDrawAt(&f, 0, 5) == bg && TestDrawAt(&f, 8, 4) == bg);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
 
     if (DEBUG_LIVE) {
         bool found = false;
 
         t = TestDrawTerm(4, 2, 2);
-        VtSetPixelSize(&t->vt, 8, 8, 0, 0);
-        t->vt.debug.overlay = (debug_overlay){ .grid = true, .hud = true, .cursor = true };
-        CHECK(!DrawFrameInit(&f, 32, 16));
+        VtSetPixelSize(t->vt, 8, 8, 0, 0);
+        t->vt->debug.overlay = (debug_overlay){ .grid = true, .hud = true, .cursor = true };
+        CHECK(TestFrameNew(&f, 32, 16));
         TestDrawRender(&f, t);
         for (size_t i = 0; i < 32 * 16; i++) {
             found |= f.pixels[i] == HUD_GRID;
         }
         CHECK(found && f.dirty_full);
-        DrawFrameFree(&f);
+        TestFrameDel(&f);
         TestTermDel(t);
     }
 }
@@ -7201,26 +7976,28 @@ TestDrawText(void)
 static void
 TestDrawFonts(void)
 {
-    fontfile regular;
-    type_context ctx;
+    loaded_font regular;
+    type_context *ctx;
     test_term *t;
     frame f;
     uint32_t bg, ink[2] = { 0, 0 };
 
     if (!TestFontSystem("Consolas", 0, &regular)) {
         printf("skip: Consolas is not installed\n");
+        ArenaRelease(&test_files);
+        ArenaRelease(&test_glyphs);
         return;
     }
-    CHECK(!FontTypeInit(&ctx, (type_options){ 256, 256, 64 }));
-    CHECK(!FontTypeAddFont(&ctx, regular.bytes, regular.len, (face_options){ .index = regular.index }, NULL));
+    CHECK(TestFontsNew(&ctx, (type_options){ 256, 256, 64 }));
+    CHECK(!FontTypeAddFont(ctx, regular.bytes, regular.len, (face_options){ .index = regular.index }, NULL));
     t = TestDrawTerm(4, 1, 1);
-    VtSetPixelSize(&t->vt, 10, 22, 0, 0);
-    t->vt.flags.cursor_visible = 0;
-    CHECK(!DrawFrameInit(&f, 40, 22));
-    VtFeedText(&t->vt, STR("ee\u0301"));
-    CHECK(GridCellIsCluster(VtCell(&t->vt, 0, 1)));
-    DrawFrame(&f, &t->vt, DrawGlyphsOf(&ctx, 16), (selection){ 0 });
-    bg = DrawFramePack(t->vt.scheme.bg);
+    VtSetPixelSize(t->vt, 10, 22, 0, 0);
+    t->vt->flags.cursor_visible = 0;
+    CHECK(TestFrameNew(&f, 40, 22));
+    VtFeedText(t->vt, STR("ee\u0301"));
+    CHECK(GridCellIsCluster(VtCell(t->vt, 0, 1)));
+    DrawFrame(&f, t->vt, DrawGlyphsOf(ctx, 16), (selection){ 0 });
+    bg = ColorPack(t->vt->scheme.bg);
     for (uint32_t c = 0; c < 2; c++) {
         for (uint32_t y = 0; y < 22; y++) {
             for (uint32_t x = 0; x < 10; x++) {
@@ -7229,10 +8006,11 @@ TestDrawFonts(void)
         }
     }
     CHECK(ink[0] > 0 && ink[1] > ink[0]);
-    DrawFrameFree(&f);
+    TestFrameDel(&f);
     TestTermDel(t);
-    FontTypeFree(&ctx);
-    FontFileFree(&regular);
+    TestFontsDel(ctx);
+    ArenaRelease(&test_files);
+    ArenaRelease(&test_glyphs);
 }
 
 typedef struct {
@@ -7464,7 +8242,7 @@ TestInputTextAndPaste(void)
 
     t = TestDrawTerm(10, 3, 4);
     TestDrawFeed(t, "\x1b[?1h\x1b[?2004h\x1b[?1006h\x1b[>1u");
-    modes = InputModesOf(&t->vt);
+    modes = InputModesOf(t->vt);
     CHECK(modes.app_cursor && modes.bracket_paste && modes.mouse_sgr && !modes.mouse_urxvt && modes.kitty == 1);
     CHECK(modes.cols == 10 && modes.rows == 3 && modes.modify_other_keys == VT_DEFAULT_MODIFY_OTHER_KEYS);
     TestTermDel(t);
@@ -7503,10 +8281,9 @@ TestMainSizes(void)
     CHECK(d.cols == 80 && d.rows == 24 && d.px_w == 648 && d.px_h == 392);
     d = MainGridDims(3, 3, &m);
     CHECK(d.cols == 1 && d.rows == 1);
-    d = MainGridDims(1u << 20, 1u << 20, &(main_metrics){ 0 });
+    d = MainGridDims(1u << 20, 1u << 20, &(main_metrics){ .cell_w = 1, .cell_h = 1 });
     CHECK(d.cols == UINT16_MAX && d.px_h == UINT16_MAX);
     CHECK(MainClampCell(-1, 8, 80) == 0 && MainClampCell(17, 8, 80) == 2 && MainClampCell(9999, 8, 80) == 79);
-    CHECK(MainClampCell(5, 8, 0) == 0);
     ConfigDefault(&c);
     c.font_size = 12;
     c.pad_px = 3;
@@ -7537,71 +8314,67 @@ TestMainMouseAt(main_app *a, event_kind kind, int32_t x, int32_t y, uint32_t tim
     MainDispatch(a, &ev);
 }
 
+static bool
+TestSelIs(main_app *a, const char *want)
+{
+    test_term t = { .vt = a->tabs.shown->vt };
+
+    return TestDrawCopyIs(&t, &a->tabs.shown->mouse.sel, want);
+}
+
 static void
 TestMainApp(void)
 {
-    main_app *a = TestCalloc(1, sizeof *a);
+    arena memory = { 0 };
+    main_app *a = ArenaPush(&memory, sizeof *a);
     event ev = { .kind = EVENT_MOUSE_WHEEL };
-    size_t len;
-    char *text;
 
-    if (!a || !(a->tabs.shown = TestCalloc(1, sizeof *a->tabs.shown)) || VtInit(&a->tabs.shown->vt, 8, 2, 8) || DrawFrameInit(&a->frame, 64, 32)) {
-        fprintf(stderr, "TestMainApp failed\n");
-        exit(1);
-    }
+    a->tabs.shown = ArenaPush(&memory, sizeof *a->tabs.shown);
+    a->tabs.shown->vt = VtPlaceInMemory((vt_params){ 8, 2, 8 }, &memory);
+    CHECK(TestFrameNew(&a->frame, 64, 32));
     a->tabs.shown->pty.fd = PLATFORM_HANDLE_INVALID;
     a->window.fb = (framebuffer){ NULL, 128, 64, 128 };
     a->metrics = (main_metrics){ .scale = 1, .size_px = 16, .cell_w = 8, .cell_h = 16, .baseline = 13 };
 
-    test_fail_allocs = true;
-    CHECK(MainSyncGrid(a) == -1);
-    test_fail_allocs = false;
-    CHECK(a->tabs.shown->vt.cols == 8 && a->tabs.shown->vt.rows == 2);
-    CHECK(MainSyncGrid(a) == 0);
-    CHECK(a->tabs.shown->vt.cols == 16 && a->tabs.shown->vt.rows == 4 && a->frame.width == 128 && a->frame.height == 64);
+    MainSyncGrid(a);
+    CHECK(a->tabs.shown->vt->cols == 16 && a->tabs.shown->vt->rows == 4 && a->frame.width == 128 && a->frame.height == 64);
 
-    VtFeedText(&a->tabs.shown->vt, STR("ab_cd ef"));
+    VtFeedText(a->tabs.shown->vt, STR("ab_cd ef"));
     TestMainMouseAt(a, EVENT_MOUSE_DOWN, 2, 2, 1000);
     TestMainMouseAt(a, EVENT_MOUSE_UP, 2, 2, 1010);
     CHECK(!a->tabs.shown->mouse.sel.on);
     TestMainMouseAt(a, EVENT_MOUSE_DOWN, 2, 2, 1100);
     TestMainMouseAt(a, EVENT_MOUSE_UP, 2, 2, 1110);
-    text = DrawSelCopy(&a->tabs.shown->vt, &a->tabs.shown->mouse.sel, &len);
-    CHECK(text && StrEq((str){ text, len }, STR("ab_cd")));
-    TestFree(text);
+    CHECK(TestSelIs(a, "ab_cd"));
     TestMainMouseAt(a, EVENT_MOUSE_DOWN, 10, 2, 5000);
     TestMainMouseAt(a, EVENT_MOUSE_MOVE, 26, 2, 5010);
     TestMainMouseAt(a, EVENT_MOUSE_UP, 26, 2, 5020);
-    text = DrawSelCopy(&a->tabs.shown->vt, &a->tabs.shown->mouse.sel, &len);
-    CHECK(text && StrEq((str){ text, len }, STR("b_c")));
-    TestFree(text);
+    CHECK(TestSelIs(a, "b_c"));
 
-    VtFeedText(&a->tabs.shown->vt, STR("\r\n1\r\n2\r\n3\r\n4\r\n5"));
+    VtFeedText(a->tabs.shown->vt, STR("\r\n1\r\n2\r\n3\r\n4\r\n5"));
     ev.wheel = (mouse_wheel){ .up = true, .steps = 1, .lines = 1 };
     MainDispatch(a, &ev);
-    CHECK(VtScrollOffset(&a->tabs.shown->vt) == 1);
+    CHECK(VtScrollOffset(a->tabs.shown->vt) == 1);
     ev.wheel.lines = 0;
     MainDispatch(a, &ev);
-    CHECK(VtScrollOffset(&a->tabs.shown->vt) == 1);
-    VtViewBottom(&a->tabs.shown->vt);
-    VtFeedText(&a->tabs.shown->vt, STR("\r\n6\r\n7\r\n8"));
+    CHECK(VtScrollOffset(a->tabs.shown->vt) == 1);
+    VtViewBottom(a->tabs.shown->vt);
+    VtFeedText(a->tabs.shown->vt, STR("\r\n6\r\n7\r\n8"));
     ev.wheel.lines = WHEEL_PAGE;
     MainDispatch(a, &ev);
-    CHECK(a->tabs.shown->vt.rows == 4 && VtScrollOffset(&a->tabs.shown->vt) == 4);
+    CHECK(a->tabs.shown->vt->rows == 4 && VtScrollOffset(a->tabs.shown->vt) == 4);
     ev.wheel = (mouse_wheel){ .up = false, .steps = 1, .lines = 3 };
     MainDispatch(a, &ev);
-    CHECK(VtScrollOffset(&a->tabs.shown->vt) == 1);
+    CHECK(VtScrollOffset(a->tabs.shown->vt) == 1);
     ev = (event){ .kind = EVENT_TEXT_INPUT, .text = "x" };
     MainDispatch(a, &ev);
-    CHECK(VtScrollOffset(&a->tabs.shown->vt) == 0 && !a->tabs.shown->mouse.sel.on);
+    CHECK(VtScrollOffset(a->tabs.shown->vt) == 0 && !a->tabs.shown->mouse.sel.on);
     a->running = true;
     MainDispatch(a, &(event){ .kind = EVENT_QUIT });
     CHECK(!a->running);
 
-    DrawFrameFree(&a->frame);
-    VtFree(&a->tabs.shown->vt);
-    TestFree(a->tabs.shown);
-    TestFree(a);
+    TestFrameDel(&a->frame);
+    ArenaRelease(&memory);
 }
 
 static bool
@@ -7683,7 +8456,32 @@ TestTabStrip(void)
     t.width = 300;
     CHECK(TabsRect(&w, (tab_part){ TAB_PART_TAB, 0 }).x1 > TabsRect(&w, (tab_part){ TAB_PART_TAB, 0 }).x0);
     t.count = 0;
-    TabsFree(&t);
+    TabsClose(&t);
+}
+#endif
+
+#if defined(_WIN32)
+/* A second paste must not change the text of one that is still to come. */
+static void
+TestWin32Paste(void)
+{
+    arena memory = { 0 };
+    win32_window *ww = ArenaPush(&memory, sizeof *ww);
+    window w = { .native = ww };
+    event ev;
+
+    ww->owner = &w;
+    Win32Push(ww, (event){ .kind = EVENT_PASTE_REQUEST });
+    Win32Push(ww, (event){ .kind = EVENT_KEY_PRESS });
+    for (int i = 0; i < 2; i++) {
+        CHECK(PlatformWindowPollEvent(&w, &ev) && ev.kind == (i ? EVENT_KEY_PRESS : EVENT_PASTE_REQUEST));
+        CHECK(StrBufSet(&w.paste, i ? STR("two") : STR("one")));
+        Win32PushPaste(ww);
+        CHECK(PlatformWindowPollEvent(&w, &ev) && ev.kind == EVENT_PASTE && StrEq(ev.paste, i ? STR("two") : STR("one")));
+    }
+    CHECK(!ww->len);
+    ArenaRelease(&w.paste.memory);
+    ArenaRelease(&memory);
 }
 #endif
 
@@ -7732,6 +8530,7 @@ TestImagePaste(void)
     HBITMAP bitmap = CreateBitmap(2, 2, 1, 32, pixels);
     WCHAR path[WIN32_FILE_PATH];
     str_buf text = { 0 };
+    arena memory = { 0 };
     char name[1024] = "";
     uint8_t *bytes;
     size_t len = 0;
@@ -7739,13 +8538,13 @@ TestImagePaste(void)
     CHECK(Win32AppendPath(&text, L"C:\\a\\b.png") && StrEq(StrBufView(&text), STR("C:\\a\\b.png")));
     CHECK(Win32AppendPath(&text, L"C:\\Ol\u00e1 1.png"));
     CHECK(StrEq(StrBufView(&text), STR("C:\\a\\b.png \"C:\\Ol\xc3\xa1 1.png\"")));
-    StrBufFree(&text);
+    ArenaRelease(&text.memory);
 
     CHECK(bitmap && Win32SaveBitmap(bitmap, path));
     CHECK(Win32Utf16To8(path, -1, name, sizeof name));
-    bytes = PlatformFileRead(name, 1 << 20, &len);
+    bytes = PlatformFileRead(&memory, name, 1 << 20, &len);
     CHECK(bytes && len > 24 && !memcmp(bytes, magic, sizeof magic) && bytes[19] == 2 && bytes[23] == 2);
-    TestFree(bytes);
+    ArenaRelease(&memory);
     DeleteFileW(path);
     DeleteObject(bitmap);
 }
@@ -7756,10 +8555,11 @@ static bool
 TestFileIs(const char *path, const char *want)
 {
     size_t len = SIZE_MAX;
-    uint8_t *bytes = PlatformFileRead(path, 1 << 20, &len);
+    arena memory = { 0 };
+    uint8_t *bytes = PlatformFileRead(&memory, path, 1 << 20, &len);
     bool ok = bytes ? StrEq((str){ (const char *)bytes, len }, StrCstr(want)) : !len && !*want;
 
-    TestFree(bytes);
+    ArenaRelease(&memory);
     return ok;
 }
 
@@ -8009,9 +8809,11 @@ main(void)
     TestBase64();
     TestFormat();
     TestSixel();
+    TestSixelResize();
     TestKittyParse();
     TestKittyDecode();
-    TestKittyAllocFailures();
+    TestKittyTooLarge();
+    TestKittyMemoryFailures();
     TestKittyLazy();
     TestKittyAsync();
     TestKittyPlacements();
@@ -8041,6 +8843,20 @@ main(void)
     TestVtClusters();
     TestVtBreakTestCells();
     TestVtClusterCompaction();
+    TestArena();
+    TestArenaLimits();
+    TestVtTitles();
+    TestVtCopies();
+    TestTabMemory();
+    TestGridResizeText();
+    TestGridMemory();
+#if !defined(_WIN32)
+    TestFatal();
+    TestLinuxPaste();
+#endif
+    TestHashMap();
+    TestNum();
+    TestColorMix();
     TestGlyphCache();
     TestGlyphAtlas();
     TestFontJunk();
@@ -8053,6 +8869,7 @@ main(void)
 #if defined(_WIN32)
     TestFontCollectionMember();
     TestImagePaste();
+    TestWin32Paste();
     TestShells();
     TestConfigSave();
     TestSettingsWindow();
@@ -8066,6 +8883,7 @@ main(void)
     TestDrawBox();
     TestDrawSelect();
     TestDrawLinks();
+    TestDrawFrameMemory();
     TestDrawPresent();
     TestDrawImageAnchors();
     TestDrawIncremental();
@@ -8089,6 +8907,7 @@ main(void)
     TestWaylandFade();
 #endif
     CHECK(test_allocs == test_frees);
+    CHECK(!TestArenasOpen());
     printf("%d passed, %d failed\n", test_passed, test_failed);
     return test_failed != 0;
 }

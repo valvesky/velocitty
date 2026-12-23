@@ -197,16 +197,13 @@ static const uint16_t draw_hud_font[128] = {
 static int32_t
 DrawBoxDiv(int32_t n, int32_t d)
 {
-    if (d == 0) {
-        return 0;
-    }
     return (n + d / 2) / d;
 }
 
 static int32_t
 DrawBoxStem(int32_t w, int32_t h, bool bold)
 {
-    int32_t mwh = w < h ? w : h;
+    int32_t mwh = MIN(w, h);
     int32_t base = DrawBoxDiv(mwh, 8);
 
     if (base < 1) {
@@ -215,7 +212,7 @@ DrawBoxStem(int32_t w, int32_t h, bool bold)
     if (bold && mwh >= 6) {
         int32_t wide = DrawBoxDiv(3 * base, 2);
 
-        return wide > base + 1 ? wide : base + 1;
+        return MAX(wide, base + 1);
     }
     return base;
 }
@@ -239,14 +236,14 @@ DrawBoxFill(uint32_t *pixels, uint32_t stride, uint32_t height, int32_t x, int32
     if (w <= 0 || h <= 0) {
         return;
     }
-    x0 = x0 > c.x0 ? x0 : c.x0;
-    y0 = y0 > c.y0 ? y0 : c.y0;
-    x1 = x1 < c.x1 ? x1 : c.x1;
-    y1 = y1 < c.y1 ? y1 : c.y1;
-    x0 = x0 > 0 ? x0 : 0;
-    y0 = y0 > 0 ? y0 : 0;
-    x1 = x1 < (int32_t)stride ? x1 : (int32_t)stride;
-    y1 = y1 < (int32_t)height ? y1 : (int32_t)height;
+    x0 = MAX(x0, c.x0);
+    y0 = MAX(y0, c.y0);
+    x1 = MIN(x1, c.x1);
+    y1 = MIN(y1, c.y1);
+    x0 = MAX(x0, 0);
+    y0 = MAX(y0, 0);
+    x1 = MIN(x1, (int32_t)stride);
+    y1 = MIN(y1, (int32_t)height);
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
@@ -299,7 +296,7 @@ DrawBoxPaintScanline(uint32_t *pixels, uint32_t stride, uint32_t height, int32_t
         t = h - s;
         break;
     }
-    DrawBoxFill(pixels, stride, height, x, y + (t > 0 ? t : 0), w, s, fg, c);
+    DrawBoxFill(pixels, stride, height, x, y + MAX(t, 0), w, s, fg, c);
 }
 
 static void
@@ -400,9 +397,7 @@ DrawBoxPaint(uint32_t *pixels, uint32_t stride, uint32_t height, int32_t x, int3
     int32_t wi = (int32_t)w, hi = (int32_t)h;
     uint16_t bd, cat;
 
-    if (w == 0 || h == 0) {
-        return false;
-    }
+    assert(w && h);
     if (cp >= 0x23BA && cp <= 0x23BD) {
         DrawBoxPaintScanline(pixels, stride, height, x, y, wi, hi, fg, c, cp, bold);
         return true;
@@ -460,12 +455,12 @@ DrawHudPut(uint32_t *pixels, uint32_t width, uint32_t height, int32_t x, int32_t
 static void
 DrawHudHline(uint32_t *pixels, uint32_t width, uint32_t height, int32_t x0, int32_t x1, int32_t y, uint32_t color)
 {
-    int32_t last = x1 < (int32_t)width ? x1 : (int32_t)width;
+    int32_t last = MIN(x1, (int32_t)width);
 
     if (y < 0 || x1 <= x0 || (uint32_t)y >= height) {
         return;
     }
-    for (int32_t x = x0 > 0 ? x0 : 0; x < last; x++) {
+    for (int32_t x = MAX(x0, 0); x < last; x++) {
         pixels[(size_t)y * width + (uint32_t)x] = color;
     }
 }
@@ -473,12 +468,12 @@ DrawHudHline(uint32_t *pixels, uint32_t width, uint32_t height, int32_t x0, int3
 static void
 DrawHudVline(uint32_t *pixels, uint32_t width, uint32_t height, int32_t x, int32_t y0, int32_t y1, uint32_t color)
 {
-    int32_t last = y1 < (int32_t)height ? y1 : (int32_t)height;
+    int32_t last = MIN(y1, (int32_t)height);
 
     if (x < 0 || y1 <= y0 || (uint32_t)x >= width) {
         return;
     }
-    for (int32_t y = y0 > 0 ? y0 : 0; y < last; y++) {
+    for (int32_t y = MAX(y0, 0); y < last; y++) {
         pixels[(size_t)y * width + (uint32_t)x] = color;
     }
 }
@@ -498,14 +493,14 @@ DrawHudRect(uint32_t *pixels, uint32_t width, uint32_t height, int32_t x0, int32
 static void
 DrawHudFill(uint32_t *pixels, uint32_t width, uint32_t height, int32_t x0, int32_t y0, int32_t w, int32_t h, uint32_t color)
 {
-    int32_t y1 = y0 + h < (int32_t)height ? y0 + h : (int32_t)height;
-    int32_t x_lo = x0 > 0 ? x0 : 0;
-    int32_t x_hi = x0 + w < (int32_t)width ? x0 + w : (int32_t)width;
+    int32_t y1 = MIN(y0 + h, (int32_t)height);
+    int32_t x_lo = MAX(x0, 0);
+    int32_t x_hi = MIN(x0 + w, (int32_t)width);
 
     if (w <= 0 || h <= 0 || x_hi <= x_lo) {
         return;
     }
-    for (int32_t y = y0 > 0 ? y0 : 0; y < y1; y++) {
+    for (int32_t y = MAX(y0, 0); y < y1; y++) {
         DrawHudHline(pixels, width, height, x_lo, x_hi, y, color);
     }
 }
@@ -622,9 +617,9 @@ DrawSelOverlapsRows(const selection *s, uint16_t start, uint16_t end, uint16_t c
 static sel_point
 DrawSelClampPoint(const vt_state *vt, uint16_t col, uint16_t row)
 {
-    uint16_t cmax = vt->cols ? vt->cols - 1 : 0, rmax = vt->rows ? vt->rows - 1 : 0;
+    uint16_t cmax = vt->cols - 1, rmax = vt->rows - 1;
 
-    return (sel_point){ col < cmax ? col : cmax, row < rmax ? row : rmax };
+    return (sel_point){ col < cmax ? col : cmax, MIN(row, rmax) };
 }
 
 static sel_point
@@ -662,18 +657,16 @@ DrawSelCellAt(uint16_t col, uint16_t row)
 static selection
 DrawSelLineAt(const vt_state *vt, uint16_t row)
 {
-    return (selection){ .on = true, .a = { 0, row }, .b = { vt->cols ? vt->cols - 1 : 0, row } };
+    return (selection){ .on = true, .a = { 0, row }, .b = { vt->cols - 1, row } };
 }
 
 static selection
 DrawSelWordAt(const vt_state *vt, uint16_t col, uint16_t row)
 {
     const cell *line = VtRowCells(vt, row);
-    uint16_t len = vt->cols, c = col < (len ? len - 1 : 0) ? col : (len ? len - 1 : 0), l, r;
+    uint16_t len = vt->cols, c = col, l, r;
 
-    if (len == 0) {
-        return (selection){ .on = true, .a = { 0, row }, .b = { 0, row } };
-    }
+    assert(col < len);
     if (!DrawSelIsWord(GridStylesBase(vt->styles, line[c]))) {
         return DrawSelCellAt(c, row);
     }
@@ -731,24 +724,19 @@ DrawSelDrag(selection *s, const vt_state *vt, uint16_t col, uint16_t row)
 }
 
 static bool
-DrawSelAppendLine(str_buf *out, const vt_state *vt, const cell *line, uint16_t len, uint16_t start, uint16_t stop)
+DrawSelAppendLine(str_buf *out, const vt_state *vt, const cell *line, uint16_t start, uint16_t stop)
 {
-    uint16_t last, first;
     int32_t end;
 
-    if (len == 0 || start > stop) {
-        return true;
-    }
-    last = stop < len - 1 ? stop : len - 1;
-    first = start < last ? start : last;
-    for (end = last; end >= first; end--) {
+    assert(start <= stop && stop < vt->cols);
+    for (end = stop; end >= start; end--) {
         uint32_t cp = line[end].codepoint;
 
         if (cp != 0 && cp != ' ') {
             break;
         }
     }
-    for (int32_t c = first; c <= end; c++) {
+    for (int32_t c = start; c <= end; c++) {
         uint32_t one;
         size_t n;
         const uint32_t *cps;
@@ -769,41 +757,28 @@ DrawSelAppendLine(str_buf *out, const vt_state *vt, const cell *line, uint16_t l
     return true;
 }
 
-static char *
-DrawSelCopy(const vt_state *vt, const selection *s, size_t *len)
+/* What is selected, in out. False if memory runs out. */
+static bool
+DrawSelCopy(const vt_state *vt, const selection *s, str_buf *out)
 {
-    str_buf out = { 0 };
     sel_point lo, hi;
 
-    *len = 0;
-    if (!s->on || vt->cols == 0 || vt->rows == 0) {
-        char *empty = malloc(1);
-
-        if (empty) {
-            empty[0] = 0;
-        }
-        return empty;
+    out->len = 0;
+    if (!s->on) {
+        return true;
     }
     DrawSelBounds(s, vt->cols, &lo, &hi);
-    for (uint16_t row = lo.row; row <= hi.row; row++) {
+    assert(hi.row < vt->rows); /* A resize clears the selection. */
+    for (uint32_t row = lo.row; row <= hi.row; row++) {
         uint16_t start = row == lo.row ? lo.col : 0;
         uint16_t stop = row == hi.row ? hi.col : vt->cols - 1;
 
-        if ((row != lo.row && !StrBufAppendByte(&out, '\n')) ||
-            !DrawSelAppendLine(&out, vt, VtRowCells(vt, row), vt->cols, start, stop)) {
-            StrBufFree(&out);
-            return NULL;
-        }
-        if (row == hi.row) {
-            break;
+        if ((row != lo.row && !StrBufAppendByte(out, '\n')) ||
+            !DrawSelAppendLine(out, vt, VtRowCells(vt, (uint16_t)row), start, stop)) {
+            return false;
         }
     }
-    if (!StrBufAppendByte(&out, 0)) {
-        StrBufFree(&out);
-        return NULL;
-    }
-    *len = out.len - 1;
-    return out.ptr;
+    return true;
 }
 
 static bool
@@ -840,8 +815,8 @@ DrawLinkSetRowSigs(const link_set *set, uint16_t cols, uint32_t *out, uint32_t n
         }
         for (uint32_t r = s.lo / cols; r <= last && r < n; r++) {
             uint32_t r0 = r * cols;
-            uint32_t a = (s.lo > r0 ? s.lo : r0) - r0;
-            uint32_t b = (s.hi < r0 + cols - 1 ? s.hi : r0 + cols - 1) - r0;
+            uint32_t a = MAX(s.lo, r0) - r0;
+            uint32_t b = MIN(s.hi, r0 + cols - 1) - r0;
 
             out[r] = (out[r] * 0x9E3779B1u) ^ (((a << 16) | b) + 1);
         }
@@ -853,11 +828,8 @@ DrawLinkHyperlinkAt(const vt_state *vt, uint16_t col, uint16_t row, str *out)
 {
     uint32_t id;
 
-    if (col >= vt->cols || row >= vt->rows) {
-        return false;
-    }
     id = GridStyleLinkId(VtStyleOf(vt, VtCell(vt, row, col)));
-    return id != 0 && VtHyperlinksGet(&vt->hyperlinks, id, out);
+    return id != 0 && VtHyperlinksGet(vt->hyperlinks, id, out);
 }
 
 static inline __attribute__((always_inline)) uint32_t
@@ -1017,9 +989,6 @@ DrawLinkScan(const vt_state *vt, link_set *out)
     uint16_t rows = vt->rows, r = 0;
 
     out->n = 0;
-    if (vt->cols == 0 || rows == 0) {
-        return;
-    }
     while (r < rows) {
         uint16_t r0 = r;
 
@@ -1047,9 +1016,6 @@ DrawLinkUpdate(const vt_state *vt, const link_set *prev, int32_t scroll, bool *d
         return;
     }
     out->n = 0;
-    if (cols == 0 || rows == 0) {
-        return;
-    }
     for (uint16_t i = 0; i < rows; i++) {
         if (DrawLinkWrapped(vt, i) == old_wraps[i]) {
             continue;
@@ -1076,7 +1042,7 @@ DrawLinkUpdate(const vt_state *vt, const link_set *prev, int32_t scroll, bool *d
             continue;
         }
         if (lo < 0 || hi >= total) {
-            int64_t a = lo < 0 ? 0 : lo, b = hi >= total ? total - 1 : hi;
+            int64_t a = MAX(lo, 0), b = hi >= total ? total - 1 : hi;
 
             dirty[a / cols] = true;
             dirty[b / cols] = true;
@@ -1127,9 +1093,7 @@ DrawLinkFind(const vt_state *vt, uint16_t col, uint16_t row, link_span *out)
     link_set set;
     link_span span;
 
-    if (cols == 0 || rows == 0 || col >= cols || row >= rows) {
-        return false;
-    }
+    assert(col < cols && row < rows);
     while (r0 > 0 && DrawLinkWrapped(vt, r0 - 1)) {
         r0--;
     }
@@ -1199,36 +1163,6 @@ DrawLinkTargetAt(const vt_state *vt, uint16_t col, uint16_t row, char *buf, size
     return DrawLinkFind(vt, col, row, &span) && DrawLinkUrl(vt, span, buf, cap, out);
 }
 
-static uint32_t
-DrawFramePack(color c)
-{
-    return (uint32_t)c.a << 24 | (uint32_t)c.r << 16 | (uint32_t)c.g << 8 | c.b;
-}
-
-static inline __attribute__((always_inline)) uint32_t
-DrawLerpChan(uint32_t t, uint32_t fg, uint32_t bg)
-{
-    return (t * fg + (255 - t) * bg) * 257 >> 16;
-}
-
-static inline __attribute__((always_inline)) uint32_t
-DrawMix(uint32_t bg, uint32_t fg, uint32_t t)
-{
-    return (bg & 0xff000000u) | DrawLerpChan(t, fg >> 16 & 0xff, bg >> 16 & 0xff) << 16 |
-           DrawLerpChan(t, fg >> 8 & 0xff, bg >> 8 & 0xff) << 8 | DrawLerpChan(t, fg & 0xff, bg & 0xff);
-}
-
-static inline __attribute__((always_inline)) simd_u32x8
-DrawMixVec(simd_u32x8 bg, simd_u32x8 fg, simd_u32x8 t)
-{
-    simd_u32x8 u = 255 - t;
-    simd_u32x8 r = (t * (fg >> 16 & 0xff) + u * (bg >> 16 & 0xff)) * 257 >> 16;
-    simd_u32x8 g = (t * (fg >> 8 & 0xff) + u * (bg >> 8 & 0xff)) * 257 >> 16;
-    simd_u32x8 b = (t * (fg & 0xff) + u * (bg & 0xff)) * 257 >> 16;
-
-    return (bg & 0xff000000u) | r << 16 | g << 8 | b;
-}
-
 static glyphs
 DrawGlyphsOf(type_context *fonts, float size_px)
 {
@@ -1241,25 +1175,9 @@ DrawGlyphsOf(type_context *fonts, float size_px)
     return g;
 }
 
-static int
-DrawFrameInit(frame *f, uint32_t width, uint32_t height)
-{
-    *f = (frame){ .width = width, .height = height, .dirty_full = true };
-    f->pixels = malloc((size_t)width * height * sizeof *f->pixels);
-    return f->pixels ? 0 : -1;
-}
-
-static int
-DrawFrameOf(frame *f, const vt_state *vt)
-{
-    return DrawFrameInit(f, (uint32_t)vt->cols * vt->cell_px_w, (uint32_t)vt->rows * vt->cell_px_h);
-}
-
 static void
 DrawFrameForgetPrev(frame *f)
 {
-    free(f->prev);
-    f->prev = NULL;
     f->prev_len = 0;
     f->prev_cols = 0;
     f->prev_rows = 0;
@@ -1269,39 +1187,31 @@ DrawFrameForgetPrev(frame *f)
 }
 
 static void
-DrawFrameFree(frame *f)
-{
-    free(f->prev);
-    free(f->pixels);
-    *f = (frame){ 0 };
-}
-
-static int
 DrawFrameResize(frame *f, uint32_t width, uint32_t height)
 {
-    uint32_t *pixels;
+    size_t size = (size_t)width * height * sizeof *f->pixels;
 
     if (width == f->width && height == f->height) {
-        return 0;
+        return;
     }
-    pixels = realloc(f->pixels, (size_t)width * height * sizeof *pixels);
-    if (!pixels) {
-        return -1;
+    /* What is there stays, to be drawn over, unless it is much too large. */
+    if (size < f->pixels_memory.used / 2) {
+        ArenaRewind(&f->pixels_memory, 0);
     }
-    f->pixels = pixels;
+    ArenaGrow(&f->pixels_memory, size);
+    f->pixels = (uint32_t *)f->pixels_memory.base;
     f->width = width;
     f->height = height;
     DrawFrameForgetPrev(f);
     f->dirty_full = true;
     f->dirty_y = 0;
     f->dirty_h = height;
-    return 0;
 }
 
-static int
+static void
 DrawFrameFit(frame *f, const vt_state *vt)
 {
-    return DrawFrameResize(f, (uint32_t)vt->cols * vt->cell_px_w, (uint32_t)vt->rows * vt->cell_px_h);
+    DrawFrameResize(f, (uint32_t)vt->cols * vt->cell_px_w, (uint32_t)vt->rows * vt->cell_px_h);
 }
 
 static bool
@@ -1351,10 +1261,8 @@ DrawFrameEnsurePrev(frame *f, uint16_t cols, uint16_t rows)
         return false;
     }
     DrawFrameForgetPrev(f);
-    f->prev = malloc(n * sizeof *f->prev);
-    if (!f->prev) {
-        return false;
-    }
+    ArenaRewind(&f->prev_memory, 0);
+    f->prev = ArenaPush(&f->prev_memory, n * sizeof *f->prev);
     f->prev_len = n;
     f->prev_cols = cols;
     f->prev_rows = rows;
@@ -1407,12 +1315,13 @@ DrawPaintColors(const vt_state *vt, style st, bool selected)
 static uint32_t
 DrawPadColor(const vt_state *vt)
 {
-    return DrawFramePack(vt->flags.reverse ? vt->scheme.fg : vt->scheme.bg);
+    return ColorPack(vt->flags.reverse ? vt->scheme.fg : vt->scheme.bg);
 }
 
 static void
 DrawFillRect(frame *f, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_t color)
 {
+    assert(x0 + w <= f->width && y0 + h <= f->height);
     if (w == f->width && x0 == 0) {
         uint32_t *p = f->pixels + (size_t)y0 * f->width;
         size_t n = (size_t)h * f->width;
@@ -1434,6 +1343,7 @@ DrawFillRect(frame *f, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint32_
 static void
 DrawInvertRect(frame *f, uint32_t x0, uint32_t y0, uint32_t w, uint32_t h)
 {
+    assert(x0 + w <= f->width && y0 + h <= f->height);
     for (uint32_t y = 0; y < h; y++) {
         uint32_t *p = f->pixels + (size_t)(y0 + y) * f->width + x0;
 
@@ -1450,16 +1360,15 @@ DrawPaintCursor(frame *f, uint16_t col, uint16_t row, uint32_t cell_w, uint32_t 
 
     switch (style) {
     case CURSOR_STYLE_UNDERLINE: {
-        uint32_t h = cell_h < 2 ? cell_h : 2;
+        uint32_t h = MIN(cell_h, 2);
 
-        h = h ? h : 1;
         DrawInvertRect(f, x0, y0 + cell_h - h, cell_w, h);
         break;
     }
     case CURSOR_STYLE_BAR: {
-        uint32_t w = cell_w < 2 ? cell_w : 2;
+        uint32_t w = MIN(cell_w, 2);
 
-        DrawInvertRect(f, x0, y0, w ? w : 1, cell_h);
+        DrawInvertRect(f, x0, y0, w, cell_h);
         break;
     }
     default:
@@ -1478,8 +1387,8 @@ DrawMarkDirtyStrip(frame *f, uint16_t row, uint32_t cell_h)
         f->dirty_h = cell_h;
         return;
     }
-    y1 = f->dirty_y + f->dirty_h > y + cell_h ? f->dirty_y + f->dirty_h : y + cell_h;
-    y0 = f->dirty_y < y ? f->dirty_y : y;
+    y1 = MAX(f->dirty_y + f->dirty_h, y + cell_h);
+    y0 = MIN(f->dirty_y, y);
     f->dirty_y = y0;
     f->dirty_h = y1 - y0;
 }
@@ -1492,11 +1401,9 @@ DrawRunUniformBg(const vt_state *vt, uint16_t start, uint16_t end, uint32_t *out
     style_id id;
     uint32_t bg;
 
-    if (start >= end || vt->cols == 0) {
-        return false;
-    }
+    assert(start < end);
     id = VtRowCells(vt, start)[0].style;
-    bg = DrawFramePack(DrawEffectiveBg(GridStylesGet(st, id), rev));
+    bg = ColorPack(DrawEffectiveBg(GridStylesGet(st, id), rev));
     for (uint16_t r = start; r < end; r++) {
         const cell *line = VtRowCells(vt, r);
 
@@ -1504,7 +1411,7 @@ DrawRunUniformBg(const vt_state *vt, uint16_t start, uint16_t end, uint32_t *out
             if (line[c].style == id) {
                 continue;
             }
-            if (DrawFramePack(DrawEffectiveBg(GridStylesOf(st, line[c]), rev)) != bg) {
+            if (ColorPack(DrawEffectiveBg(GridStylesOf(st, line[c]), rev)) != bg) {
                 return false;
             }
             id = line[c].style;
@@ -1523,7 +1430,7 @@ DrawPaintBg(frame *f, const vt_state *vt, const cell *line, uint16_t row, uint32
 
     while (c < cols) {
         bool in_sel = DrawSelContains(sel, c, row, cols);
-        uint32_t bg = DrawFramePack(DrawPaintColors(vt, GridStylesOf(st, line[c]), in_sel).bg);
+        uint32_t bg = ColorPack(DrawPaintColors(vt, GridStylesOf(st, line[c]), in_sel).bg);
         uint16_t n = 1;
 
         for (; c + n < cols; n++) {
@@ -1532,7 +1439,7 @@ DrawPaintBg(frame *f, const vt_state *vt, const cell *line, uint16_t row, uint32
             if (line[c + n].style == line[c].style && next_sel == in_sel) {
                 continue;
             }
-            if (DrawFramePack(DrawPaintColors(vt, GridStylesOf(st, line[c + n]), next_sel).bg) != bg) {
+            if (ColorPack(DrawPaintColors(vt, GridStylesOf(st, line[c + n]), next_sel).bg) != bg) {
                 break;
             }
         }
@@ -1640,12 +1547,9 @@ DrawScrollDelta(const vt_state *vt, const cell *prev, size_t prev_len, uint16_t 
 static void
 DrawShiftPixels(frame *f, uint32_t px_rows, draw_shift dir)
 {
-    size_t strip = (size_t)px_rows * f->width, len = (size_t)f->width * f->height, n;
+    size_t strip = (size_t)px_rows * f->width, len = (size_t)f->width * f->height, n = len - strip;
 
-    if (strip == 0 || len <= strip) {
-        return;
-    }
-    n = len - strip;
+    assert(strip < len);
     if (dir == DRAW_SHIFT_UP) {
         memmove(f->pixels, f->pixels + strip, n * sizeof *f->pixels);
     } else {
@@ -1656,12 +1560,9 @@ DrawShiftPixels(frame *f, uint32_t px_rows, draw_shift dir)
 static void
 DrawShiftPrev(frame *f, uint16_t cols, uint16_t rows, uint16_t k, draw_shift dir)
 {
-    size_t off = (size_t)cols * k, n;
+    size_t off = (size_t)cols * k, n = (size_t)cols * (rows - k);
 
-    if (k >= rows) {
-        return;
-    }
-    n = (size_t)cols * (rows - k);
+    assert(k < rows);
     if (dir == DRAW_SHIFT_UP) {
         memmove(f->prev, f->prev + off, n * sizeof *f->prev);
     } else {
@@ -1691,7 +1592,7 @@ static void
 DrawImageRows(const vt_state *vt, uint16_t rows, bool *out)
 {
     const kitty_store *store = &vt->kitty;
-    int64_t base = VtImageBase(vt), lim = rows < DRAW_MAX_ROWS ? rows : DRAW_MAX_ROWS;
+    int64_t base = VtImageBase(vt), lim = MIN(rows, DRAW_MAX_ROWS);
 
     for (size_t i = 0; i < store->placements_len; i++) {
         const kitty_placement *p = &store->placements[i];
@@ -1701,9 +1602,9 @@ DrawImageRows(const vt_state *vt, uint16_t rows, bool *out)
             continue;
         }
         r0 = p->row - base;
-        r0 = r0 > 0 ? r0 : 0;
+        r0 = MAX(r0, 0);
         r1 = GraphicsKittyPlacementEnd(p) - base;
-        r1 = r1 < lim ? r1 : lim;
+        r1 = MIN(r1, lim);
         for (int64_t r = r0; r < r1; r++) {
             out[r] = true;
         }
@@ -1723,13 +1624,6 @@ DrawImageRows(const vt_state *vt, uint16_t rows, bool *out)
     }
 }
 
-static inline uint64_t
-DrawHashMix(uint64_t h, uint64_t v)
-{
-    h = (h ^ v) * 0x9E3779B97F4A7C15ull;
-    return h ^ h >> 29;
-}
-
 static uint64_t
 DrawImageSignature(const vt_state *vt, uint8_t which, uint32_t cell_w, uint32_t cell_h)
 {
@@ -1746,34 +1640,34 @@ DrawImageSignature(const vt_state *vt, uint8_t which, uint32_t cell_w, uint32_t 
             continue;
         }
         any = true;
-        h = DrawHashMix(h, p->image_id);
-        h = DrawHashMix(h, (uint64_t)p->row);
-        h = DrawHashMix(h, (uint64_t)(uint32_t)p->col);
-        h = DrawHashMix(h, (uint64_t)p->src_x << 32 | p->src_y);
-        h = DrawHashMix(h, (uint64_t)p->src_w << 32 | p->src_h);
+        h = NumHash(h, p->image_id);
+        h = NumHash(h, (uint64_t)p->row);
+        h = NumHash(h, (uint64_t)(uint32_t)p->col);
+        h = NumHash(h, (uint64_t)p->src.x << 32 | p->src.y);
+        h = NumHash(h, (uint64_t)p->src.w << 32 | p->src.h);
         img = GraphicsKittyStoreFind(store, p->image_id);
         if (!img) {
             continue;
         }
         GraphicsKittyPlacementPixelSize(p, img, cell_w, cell_h, &w, &ht);
-        h = DrawHashMix(h, img->serial);
-        h = DrawHashMix(h, img->rgba ? (uint64_t)img->width * img->height * 4 : 0);
-        h = DrawHashMix(h, w);
-        h = DrawHashMix(h, ht);
+        h = NumHash(h, img->serial);
+        h = NumHash(h, img->rgba ? (uint64_t)img->width * img->height * 4 : 0);
+        h = NumHash(h, w);
+        h = NumHash(h, ht);
     }
     for (size_t i = 0; i < store->virtuals_len; i++) {
-        const kitty_virtual *v = &store->virtuals[i];
+        const kitty_placement *v = &store->virtuals[i];
         const kitty_image *img;
 
         any = true;
-        h = DrawHashMix(h, (uint64_t)v->image_id << 32 | v->place_id);
-        h = DrawHashMix(h, (uint64_t)v->columns << 32 | v->rows);
+        h = NumHash(h, (uint64_t)v->image_id << 32 | v->place_id);
+        h = NumHash(h, (uint64_t)v->size.cols << 32 | v->size.rows);
         img = GraphicsKittyStoreFind(store, v->image_id);
         if (!img) {
             continue;
         }
-        h = DrawHashMix(h, img->serial);
-        h = DrawHashMix(h, img->rgba ? (uint64_t)img->width * img->height * 4 : 0);
+        h = NumHash(h, img->serial);
+        h = NumHash(h, img->rgba ? (uint64_t)img->width * img->height * 4 : 0);
     }
     return any ? h | 1 : 0;
 }
@@ -1810,12 +1704,12 @@ DrawBlitRgba(frame *f, const uint8_t *rgba, uint32_t stride_w, uint32_t src_x, u
     if (src_w == 0 || src_h == 0 || dest_w == 0 || dest_h == 0) {
         return;
     }
-    x0 = (int64_t)clip_x0 > dest_x ? (int64_t)clip_x0 : dest_x;
-    y0 = (int64_t)clip_y0 > dest_y ? (int64_t)clip_y0 : dest_y;
+    x0 = MAX((int64_t)clip_x0, dest_x);
+    y0 = MAX((int64_t)clip_y0, dest_y);
     ex = (__int128)dest_x + dest_w;
     ey = (__int128)dest_y + dest_h;
-    x1 = (int64_t)(ex < (f->width < clip_x1 ? f->width : clip_x1) ? ex : (f->width < clip_x1 ? f->width : clip_x1));
-    y1 = (int64_t)(ey < (f->height < clip_y1 ? f->height : clip_y1) ? ey : (f->height < clip_y1 ? f->height : clip_y1));
+    x1 = (int64_t)MIN(ex, MIN(f->width, clip_x1));
+    y1 = (int64_t)MIN(ey, MIN(f->height, clip_y1));
     if (x0 >= x1 || y0 >= y1) {
         return;
     }
@@ -1836,8 +1730,8 @@ DrawBlitRgba(frame *f, const uint8_t *rgba, uint32_t stride_w, uint32_t src_x, u
             if (a == 0) {
                 continue;
             }
-            c = 0xff000000u | (uint32_t)s[0] << 16 | (uint32_t)s[1] << 8 | s[2];
-            dst[px] = a == 255 ? c : DrawMix(dst[px], c, a);
+            c = ColorPackBytes(s) | 0xff000000u;
+            dst[px] = a == 255 ? c : ColorMix(dst[px], c, a);
         }
     }
 }
@@ -1897,18 +1791,18 @@ DrawPlaceholder(frame *f, const vt_state *vt, draw_placeholder ph, uint32_t x0, 
 {
     const kitty_store *store = &vt->kitty;
     const kitty_image *img;
-    kitty_virtual v;
+    const kitty_placement *v = GraphicsKittyStoreVirtual(store, ph.image);
     kitty_span box;
     uint64_t box_w, box_h, dest_w, dest_h;
     int64_t dx, dy, cy0, cy1;
 
-    if (!GraphicsKittyStoreVirtualFor(store, ph.image, 0, &v) || !(img = GraphicsKittyStoreFind(store, ph.image))) {
+    if (!v || !(img = GraphicsKittyStoreFind(store, ph.image))) {
         return;
     }
     if (img->width == 0 || img->height == 0 || !img->rgba) {
         return;
     }
-    box = GraphicsKittyVirtualCells(&v, img, cell_w, cell_h);
+    box = GraphicsKittyPlacementSpan(v, img, cell_w, cell_h);
     if (ph.row >= box.rows || ph.col >= box.cols) {
         return;
     }
@@ -1925,9 +1819,9 @@ DrawPlaceholder(frame *f, const vt_state *vt, draw_placeholder ph, uint32_t x0, 
     }
     dx = (int64_t)x0 - (int64_t)ph.col * cell_w + (int64_t)((box_w - dest_w) / 2);
     dy = (int64_t)y0 - (int64_t)ph.row * cell_h + (int64_t)((box_h - dest_h) / 2);
-    cy0 = cl.y0 > (int64_t)y0 ? cl.y0 : (int64_t)y0;
-    cy1 = cl.y1 < (int64_t)y0 + cell_h ? cl.y1 : (int64_t)y0 + cell_h;
-    cy1 = cy1 > cy0 ? cy1 : cy0;
+    cy0 = MAX(cl.y0, (int64_t)y0);
+    cy1 = MIN(cl.y1, (int64_t)y0 + cell_h);
+    cy1 = MAX(cy1, cy0);
     DrawBlitRgba(f, img->rgba, img->width, 0, 0, img->width, img->height, dx, dy, dest_w, dest_h, x0, x0 + cell_w, (uint32_t)cy0,
                  (uint32_t)cy1);
 }
@@ -1984,7 +1878,7 @@ DrawStrikethrough(frame *f, uint32_t x0, uint32_t y0, uint32_t cell_w, uint32_t 
     float m = roundf(baseline * 0.62f);
     uint32_t mid = m > 0 ? (uint32_t)m : 0;
     uint32_t a = mid > thick / 2 ? mid - thick / 2 : 0, b = cell_h > thick ? cell_h - thick : 0;
-    uint32_t top = a < b ? a : b;
+    uint32_t top = MIN(a, b);
 
     for (uint32_t t = 0; t < thick; t++) {
         uint32_t *row = f->pixels + (size_t)(y0 + top + t) * f->width + x0;
@@ -2003,10 +1897,10 @@ DrawGlyphRect(const glyph *g, int32_t ox, int32_t oy, clip c, draw_glyph_rect *r
     if (g->width == 0 || g->height == 0) {
         return false;
     }
-    x0 = ox > c.x0 ? ox : c.x0;
-    y0 = oy > c.y0 ? oy : c.y0;
-    x1 = ox + g->width < c.x1 ? ox + g->width : c.x1;
-    y1 = oy + g->height < c.y1 ? oy + g->height : c.y1;
+    x0 = MAX(ox, c.x0);
+    y0 = MAX(oy, c.y0);
+    x1 = MIN(ox + g->width, c.x1);
+    y1 = MIN(oy + g->height, c.y1);
     if (x0 >= x1 || y0 >= y1) {
         return false;
     }
@@ -2023,6 +1917,7 @@ DrawBlitColorGlyph(frame *f, const glyph *g, const uint32_t *atlas, uint32_t atl
     if (!DrawGlyphRect(g, ox, oy, c, &r)) {
         return;
     }
+    assert(r.ax + r.w <= atlas_w);
     for (uint32_t row = 0; row < r.h; row++) {
         const uint32_t *src = atlas + (size_t)(r.ay + row) * atlas_w + r.ax;
         uint32_t *dst = f->pixels + (size_t)(r.y + row) * f->width + r.x;
@@ -2033,7 +1928,7 @@ DrawBlitColorGlyph(frame *f, const glyph *g, const uint32_t *atlas, uint32_t atl
             if (a == 0) {
                 continue;
             }
-            dst[col] = a == 255 ? px | 0xff000000u : DrawMix(dst[col], px | 0xff000000u, a);
+            dst[col] = a == 255 ? px | 0xff000000u : ColorMix(dst[col], px | 0xff000000u, a);
         }
     }
 }
@@ -2057,7 +1952,7 @@ DrawBlitCover8(uint32_t *dst, const uint8_t *src, simd_u32x8 fg_v, simd_u32x8 bg
     memcpy(&c8, &bits, 8);
     t = __builtin_convertvector(c8, simd_u32x8);
     memcpy(&dest, dst, sizeof dest);
-    out = DrawMixVec(bg_v, fg_v, t);
+    out = ColorMixVec(bg_v, fg_v, t);
     full = (simd_u32x8)(t == 255);
     zero = (simd_u32x8)(t == 0);
     out = (out & ~full) | (fg_v & full);
@@ -2074,6 +1969,7 @@ DrawBlitGlyph(frame *f, const glyph *g, const uint8_t *atlas, uint32_t atlas_w, 
     if (!DrawGlyphRect(g, ox, oy, c, &r)) {
         return;
     }
+    assert(r.ax + r.w <= atlas_w);
     for (uint32_t row = 0; row < r.h; row++) {
         const uint8_t *src = atlas + (size_t)(r.ay + row) * atlas_w + r.ax;
         uint32_t *dst = f->pixels + (size_t)(r.y + row) * f->width + r.x;
@@ -2088,7 +1984,7 @@ DrawBlitGlyph(frame *f, const glyph *g, const uint8_t *atlas, uint32_t atlas_w, 
             if (cover == 0) {
                 continue;
             }
-            dst[col] = cover == 255 ? fg : DrawMix(bg, fg, cover);
+            dst[col] = cover == 255 ? fg : ColorMix(bg, fg, cover);
         }
     }
 }
@@ -2100,9 +1996,9 @@ DrawBlitAt(frame *f, type_context *ctx, const glyph *g, float x, uint32_t y0, fl
     int32_t oy = (int32_t)roundf((float)y0 + baseline - g->bearing_y);
 
     if (g->color) {
-        DrawBlitColorGlyph(f, g, (const uint32_t *)ctx->color_atlas.pixels, ctx->color_atlas.width, ox, oy, c);
+        DrawBlitColorGlyph(f, g, (const uint32_t *)ctx->color_atlas->pixels, ctx->color_atlas->width, ox, oy, c);
     } else {
-        DrawBlitGlyph(f, g, ctx->atlas.pixels, ctx->atlas.width, ox, oy, fg, bg, c);
+        DrawBlitGlyph(f, g, ctx->atlas->pixels, ctx->atlas->width, ox, oy, fg, bg, c);
     }
 }
 
@@ -2148,8 +2044,8 @@ DrawMarkOverlap(const glyph *g, float origin, float x0, float x1)
 {
     float lo = origin + g->bearing_x, hi = lo + g->width;
 
-    lo = lo > x0 ? lo : x0;
-    hi = hi < x1 ? hi : x1;
+    lo = MAX(lo, x0);
+    hi = MIN(hi, x1);
     return hi > lo ? hi - lo : 0;
 }
 
@@ -2274,8 +2170,8 @@ DrawBlitLine(frame *f, const vt_state *vt, const cell *line, uint16_t row, uint3
             continue;
         }
         painted = DrawPaintColors(vt, st, DrawSelContains(sel, col, row, cols));
-        fg = DrawFramePack(painted.fg);
-        bg = DrawFramePack(painted.bg);
+        fg = ColorPack(painted.fg);
+        bg = ColorPack(painted.bg);
         if (GridCellIsCluster(ce)) {
             uint32_t one;
             size_t n;
@@ -2299,7 +2195,7 @@ DrawBlitLine(frame *f, const vt_state *vt, const cell *line, uint16_t row, uint3
         }
         in_link = li < links->n && links->spans[li].lo <= idx;
         if ((GridAttrsUnderline(st.attrs) != UNDERLINE_NONE || (st.attrs & ATTR_LINK) || in_link) && full_h) {
-            uint32_t ul = st.attrs & ATTR_UL_COLOR ? DrawFramePack((color){ st.ul.r, st.ul.g, st.ul.b, 255 }) : fg;
+            uint32_t ul = st.attrs & ATTR_UL_COLOR ? ColorPack((color){ st.ul.r, st.ul.g, st.ul.b, 255 }) : fg;
 
             DrawUnderline(f, x0, y0, cell_w, cell_h, ul, GridAttrsUnderline(st.attrs));
         }
@@ -2331,7 +2227,7 @@ DrawDebugOverlay(frame *f, const vt_state *vt, uint32_t cell_w, uint32_t cell_h,
     const grid *g = VtGridConst(vt);
     uint32_t w = f->width, h = f->height, *pix = f->pixels;
     uint16_t cols = vt->cols, rows = vt->rows, dirty_n = 0;
-    int32_t cw = (int32_t)cell_w, ch = (int32_t)cell_h, bar = cw < 2 ? (cw > 1 ? cw : 1) : 2;
+    int32_t cw = (int32_t)cell_w, ch = (int32_t)cell_h, bar = MIN(cw, 2);
 
     for (uint16_t r = 0; r < rows; r++) {
         int32_t y0 = (int32_t)r * ch, y1 = y0 + ch;
@@ -2412,6 +2308,7 @@ DrawFramePaint(frame *f, const vt_state *vt, glyphs gl, const selection *sel)
     link_set links;
     draw_run runs[256];
 
+    assert(f->width == cols * cell_w && f->height == rows * cell_h);
     if (f->prev_styles != vt->styles || f->prev_gen != vt->styles->gen || f->prev_reverse != vt->flags.reverse) {
         f->prev_rows = 0;
         f->prev_styles = vt->styles;
@@ -2435,15 +2332,13 @@ DrawFramePaint(frame *f, const vt_state *vt, glyphs gl, const selection *sel)
     if (img_sig != 0) {
         uint32_t a = (uint32_t)(scroll < 0 ? -scroll : scroll);
 
-        exposed = (uint16_t)(a < rows ? a : rows);
+        exposed = (uint16_t)MIN(a, rows);
     }
     exposed_lo = scroll > 0 ? rows - exposed : 0;
     exposed_hi = scroll > 0 ? rows : exposed;
     if (scroll != 0 && f->prev_cursor_on) {
         cursor pc = f->prev_cursor;
 
-        pc.row = pc.row < rows ? pc.row : rows - 1;
-        pc.col = pc.col < cols ? pc.col : cols - 1;
         DrawPaintCursor(f, pc.col, pc.row, cell_w, cell_h, f->prev_cursor_style);
         erased_row = (int32_t)pc.row - scroll;
     }
@@ -2481,7 +2376,7 @@ DrawFramePaint(frame *f, const vt_state *vt, glyphs gl, const selection *sel)
     } else {
         DrawLinkScan(vt, &links);
     }
-    DrawLinkSetRowSigs(&links, cols, link_rows, rows < DRAW_MAX_ROWS ? rows : DRAW_MAX_ROWS);
+    DrawLinkSetRowSigs(&links, cols, link_rows, MIN(rows, DRAW_MAX_ROWS));
     overlay_on = DEBUG_LIVE && VtDebugOverlayAny(vt->debug.overlay);
     paint_all = rows > DRAW_MAX_ROWS || overlay_on;
     if (!paint_all) {
@@ -2578,7 +2473,7 @@ DrawPresentOrigin(present_target t, const frame *f)
     uint32_t oy = t.height > f->height ? (t.height - f->height) / 2 : 0;
     uint32_t w = t.width > ox ? t.width - ox : 0, h = t.height > oy ? t.height - oy : 0;
 
-    return (present_origin){ ox, oy, w < f->width ? w : f->width, h < f->height ? h : f->height };
+    return (present_origin){ ox, oy, MIN(w, f->width), MIN(h, f->height) };
 }
 
 static void
@@ -2627,7 +2522,7 @@ DrawPresenterUpdate(presenter *p, present_target dst, const frame *f, uint32_t b
     }
     o = DrawPresentOrigin(dst, f);
     rows = o.h > dy ? o.h - dy : 0;
-    rows = dh < rows ? dh : rows;
+    rows = MIN(dh, rows);
     for (uint32_t y = 0; y < rows; y++) {
         memcpy(dst.pixels + (size_t)(dy + y + o.y) * dst.stride + o.x, f->pixels + (size_t)(dy + y) * f->width, (size_t)o.w * sizeof *f->pixels);
     }

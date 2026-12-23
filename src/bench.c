@@ -112,12 +112,12 @@ typedef struct {
 
 /* A terminal and what it draws to. */
 typedef struct {
-    ring       ring;
-    vt_state   vt;
+    ring       *ring;
+    arena      memory;
+    vt_state   *vt;
     frame      frame;
     presenter  presenter;
     uint32_t  *pixels;
-    bool       drawn;
 } bench_term;
 
 typedef enum {
@@ -168,7 +168,7 @@ static void BenchGenEscape(bench_gen *g);
 static void BenchGenKitty(bench_gen *g);
 static void BenchGenSixel(bench_gen *g);
 static void BenchGenTui(bench_gen *g);
-static str BenchGenerate(const bench_workload *w, size_t bytes);
+static str_buf BenchGenerate(const bench_workload *w, size_t bytes);
 
 static bench_stats BenchStatsOf(const double *values, int n);
 static bool BenchHasCycles(const bench_row *r);
@@ -407,7 +407,7 @@ static void
 BenchPutImage(bench_gen *g, const char *control, const uint8_t *data, size_t len)
 {
     for (size_t at = 0; at < len; at += 3072) {
-        size_t n = len - at < 3072 ? len - at : 3072;
+        size_t n = MIN(len - at, 3072);
         int more = at + n < len;
 
         if (at) {
@@ -476,7 +476,7 @@ BenchPng(bench_gen *g, uint32_t side, size_t *len)
     *p++ = 0x78;
     *p++ = 0x01;
     for (size_t at = 0; at < raw_len;) {
-        size_t n = raw_len - at < 65535 ? raw_len - at : 65535;
+        size_t n = MIN(raw_len - at, 65535);
 
         *p++ = at + n == raw_len;
         *p++ = (uint8_t)n;
@@ -699,7 +699,7 @@ BenchGenTui(bench_gen *g)
 }
 
 /* Whole units, so a little over `bytes`. */
-static str
+static str_buf
 BenchGenerate(const bench_workload *w, size_t bytes)
 {
     bench_gen g = { .rng = 0x9E3779B97F4A7C15ull };
@@ -708,7 +708,7 @@ BenchGenerate(const bench_workload *w, size_t bytes)
         w->unit(&g);
         g.n++;
     }
-    return StrBufView(&g.out);
+    return g.out;
 }
 
 static int
@@ -836,10 +836,10 @@ BenchPrint(const bench_row *r, const char *extra)
 
         if (!strcmp(b->name, r->name)) {
             double change = cost.median / b->median - 1;
-            double noise = 2 * (cost.spread > b->spread ? cost.spread : b->spread);
+            double noise = 2 * MAX(cost.spread, b->spread);
 
             printf("  %+6.1f%%", change * 100);
-            if (fabs(change) >= (noise > BENCH_MIN_CHANGE ? noise : BENCH_MIN_CHANGE)) {
+            if (fabs(change) >= MAX(noise, BENCH_MIN_CHANGE)) {
                 printf(change < 0 ? " FASTER" : " SLOWER");
             }
             break;
@@ -931,8 +931,8 @@ BenchSourceRead(void *ctx, char *dest, size_t cap)
     if (!n) {
         return PTY_WOULD_BLOCK;
     }
-    n = n < cap ? n : cap;
-    n = n < BENCH_PIECE ? n : BENCH_PIECE;
+    n = MIN(n, cap);
+    n = MIN(n, BENCH_PIECE);
     if (s->span) {
         BenchPause(s->span);
     }
@@ -972,31 +972,42 @@ BenchSettle(vt_state *vt)
     VtTakeHostRequests(vt);
 }
 
+static ring *
+BenchRing(void)
+{
+    ring_params params = { .capacity = RING_DEFAULT_CAPACITY };
+
+    return RingPlaceInMemory(params, PlatformMirrorMap(RingMemory(params), params.capacity));
+}
+
 static void
 BenchTermInit(bench_term *t, bool draws)
 {
     uint32_t w = bench_opt.cols * bench_cell_w, h = bench_opt.rows * bench_cell_h;
 
-    if (RingCreate(&t->ring, RING_DEFAULT_CAPACITY) || VtInit(&t->vt, bench_opt.cols, bench_opt.rows, VT_DEFAULT_SCROLLBACK)) {
+    t->ring = BenchRing();
+    if (!t->ring) {
         BenchDie("cannot create a terminal");
     }
-    VtSetPixelSize(&t->vt, bench_cell_w, bench_cell_h, w, h);
-    if (draws && DrawFrameOf(&t->frame, &t->vt)) {
-        BenchDie("cannot create a frame");
+    t->memory = (arena){ 0 };
+    t->vt = VtPlaceInMemory((vt_params){ bench_opt.cols, bench_opt.rows, VT_DEFAULT_SCROLLBACK }, &t->memory);
+    VtSetPixelSize(t->vt, bench_cell_w, bench_cell_h, w, h);
+    t->frame = (frame){ 0 };
+    if (draws) {
+        DrawFrameFit(&t->frame, t->vt);
     }
-    t->drawn = draws;
     t->pixels = draws ? BenchAlloc((size_t)w * h * sizeof *t->pixels) : NULL;
 }
 
 static void
 BenchTermFree(bench_term *t)
 {
-    if (t->drawn) {
-        DrawFrameFree(&t->frame);
-    }
+    ArenaRelease(&t->frame.pixels_memory);
+    ArenaRelease(&t->frame.prev_memory);
     free(t->pixels);
-    VtFree(&t->vt);
-    RingDestroy(&t->ring);
+    GraphicsKittyStoreRelease(&t->vt->kitty);
+    RingRelease(t->ring);
+    ArenaRelease(&t->memory);
 }
 
 static void
@@ -1011,21 +1022,18 @@ BenchTermPresent(bench_term *t)
 static type_context *
 BenchFonts(void)
 {
-    static type_context fonts;
-    static config defaults;
-    static bool loaded;
+    static main_app app;
     cell_metrics cell;
 
-    if (!loaded) {
-        ConfigDefault(&defaults);
-        if (MainLoadFonts(&fonts, &defaults) || !FontTypeCellMetrics(&fonts, BENCH_SIZE_PX, &cell)) {
+    if (!app.fonts) {
+        ConfigDefault(&app.config);
+        if (!MainLoadFonts(&app) || !FontTypeCellMetrics(app.fonts, BENCH_SIZE_PX, &cell)) {
             BenchDie("cannot load the default font");
         }
         bench_cell_w = cell.w;
         bench_cell_h = cell.h;
-        loaded = true;
     }
-    return &fonts;
+    return app.fonts;
 }
 
 /* Runs go around the workloads, so a slow moment of the computer is spread
@@ -1035,7 +1043,7 @@ BenchParseWith(const char *section, bool exact)
 {
     enum { N = sizeof bench_workloads / sizeof *bench_workloads };
     bench_row *rows[N] = { 0 };
-    str data[N];
+    str_buf data[N];
     int loops[N];
     bench_term *terms = BenchAlloc(N * sizeof *terms);
 
@@ -1047,7 +1055,7 @@ BenchParseWith(const char *section, bool exact)
             data[i] = BenchGenerate(w, bench_opt.bytes);
             rows[i]->bytes = (double)data[i].len;
             BenchTermInit(&terms[i], false);
-            terms[i].ring.exact = exact;
+            terms[i].ring->exact = exact;
         }
     }
     for (int run = -1; run < bench_opt.runs; run++) {
@@ -1059,12 +1067,12 @@ BenchParseWith(const char *section, bool exact)
                 continue;
             }
             for (int k = 0; k < n; k++) {
-                bench_source s = { data[i].ptr, data[i].len, 0, &span };
+                bench_source s = { StrBufView(&data[i]).ptr, data[i].len, 0, &span };
 
                 BenchBegin(&span);
-                BenchFeed(&terms[i].ring, &terms[i].vt, &s);
+                BenchFeed(terms[i].ring, terms[i].vt, &s);
                 BenchEnd(&span);
-                BenchSettle(&terms[i].vt);
+                BenchSettle(terms[i].vt);
             }
             if (run < 0) {
                 loops[i] = 1 + (int)(BENCH_MIN_NS / (span.ns / n + 1));
@@ -1077,7 +1085,7 @@ BenchParseWith(const char *section, bool exact)
         if (rows[i]) {
             BenchPrint(rows[i], "");
             BenchTermFree(&terms[i]);
-            free((char *)data[i].ptr);
+            ArenaRelease(&data[i].memory);
         }
     }
     free(terms);
@@ -1106,7 +1114,7 @@ BenchFrame(void)
         double stage[3] = { 0 }, all;
         char extra[96];
         bench_term *t;
-        str data;
+        str_buf data;
 
         if (!row) {
             continue;
@@ -1119,15 +1127,15 @@ BenchFrame(void)
             size_t frames = 0;
 
             for (size_t at = 0; frames < BENCH_FRAMES; at += BENCH_BURST, frames++) {
-                bench_source s = { data.ptr + at, BENCH_BURST, 0, &span };
+                bench_source s = { StrBufView(&data).ptr + at, BENCH_BURST, 0, &span };
                 uint64_t t0, t1, t2, t3;
 
                 BenchBegin(&span);
                 t0 = BenchTicks();
-                BenchFeed(&t->ring, &t->vt, &s);
+                BenchFeed(t->ring, t->vt, &s);
                 t1 = BenchTicks();
-                BenchSettle(&t->vt);
-                DrawFrame(&t->frame, &t->vt, g, (selection){ 0 });
+                BenchSettle(t->vt);
+                DrawFrame(&t->frame, t->vt, g, (selection){ 0 });
                 t2 = BenchTicks();
                 BenchTermPresent(t);
                 t3 = BenchTicks();
@@ -1145,7 +1153,7 @@ BenchFrame(void)
         BenchPrint(row, extra);
         BenchTermFree(t);
         free(t);
-        free((char *)data.ptr);
+        ArenaRelease(&data.memory);
     }
 }
 
@@ -1159,20 +1167,20 @@ BenchDrawCase(bench_term *t, bench_draw what)
     bench_span span = { 0 };
 
     /* From the same screen every time, with the cursor out of the way. */
-    VtResize(&t->vt, cols, rows);
-    DrawFrameFit(&t->frame, &t->vt);
-    VtFeedText(&t->vt, STR("\x1b[0m\x1b[H\x1b[2J\x1b[?25l"));
+    VtResize(t->vt, cols, rows);
+    DrawFrameFit(&t->frame, t->vt);
+    VtFeedText(t->vt, STR("\x1b[0m\x1b[H\x1b[2J\x1b[?25l"));
     for (uint32_t i = 0; i < (uint32_t)cols * rows; i++) {
         if (i % 13 == 0) {
-            VtSetFgIndex(&t->vt, 1 + i / 13 % 14);
+            VtSetFgIndex(t->vt, 1 + i / 13 % 14);
         }
-        VtPrintCodepoint(&t->vt, '!' + i % 94);
+        VtPrintCodepoint(t->vt, '!' + i % 94);
     }
     if (what == BENCH_DRAW_CURSOR) {
-        VtFeedText(&t->vt, STR("\x1b[?25h"));
+        VtFeedText(t->vt, STR("\x1b[?25h"));
     }
     DrawFrameInvalidate(&t->frame);
-    DrawFrame(&t->frame, &t->vt, g, sel);
+    DrawFrame(&t->frame, t->vt, g, sel);
 
     for (uint32_t i = 0; i < BENCH_DRAWS; i++) {
         uint32_t cp = i % 2 ? '#' : '@';
@@ -1182,36 +1190,36 @@ BenchDrawCase(bench_term *t, bench_draw what)
             DrawFrameInvalidate(&t->frame);
             break;
         case BENCH_DRAW_CELL:
-            VtCup(&t->vt, rows / 2 + 1, 1);
-            VtPrintCodepoint(&t->vt, cp);
+            VtCup(t->vt, rows / 2 + 1, 1);
+            VtPrintCodepoint(t->vt, cp);
             break;
         case BENCH_DRAW_LINE:
-            VtCup(&t->vt, rows / 2 + 1, 1);
+            VtCup(t->vt, rows / 2 + 1, 1);
             for (uint16_t c = 0; c < cols; c++) {
-                VtPrintCodepoint(&t->vt, cp);
+                VtPrintCodepoint(t->vt, cp);
             }
             break;
         case BENCH_DRAW_CURSOR:
-            VtCup(&t->vt, rows / 2 + 1, (uint16_t)(1 + i % cols));
+            VtCup(t->vt, rows / 2 + 1, (uint16_t)(1 + i % cols));
             break;
         case BENCH_DRAW_SELECTION:
             DrawSelBegin(&sel, 0, rows / 2);
             DrawSelExtend(&sel, (uint16_t)(1 + i % (cols - 1u)), rows / 2 + 1);
             break;
         case BENCH_DRAW_SCROLL:
-            VtCup(&t->vt, rows, 1);
-            VtIndex(&t->vt);
-            VtPrintCodepoint(&t->vt, cp);
+            VtCup(t->vt, rows, 1);
+            VtIndex(t->vt);
+            VtPrintCodepoint(t->vt, cp);
             break;
         default:
             break;
         }
         BenchBegin(&span);
         if (what == BENCH_DRAW_RESIZE) {
-            VtResize(&t->vt, (uint16_t)(cols - 1 + i % 2), rows);
-            DrawFrameFit(&t->frame, &t->vt);
+            VtResize(t->vt, (uint16_t)(cols - 1 + i % 2), rows);
+            DrawFrameFit(&t->frame, t->vt);
         }
-        DrawFrame(&t->frame, &t->vt, g, sel);
+        DrawFrame(&t->frame, t->vt, g, sel);
         BenchEnd(&span);
     }
     return span;
@@ -1543,8 +1551,9 @@ static int
 BenchTerminalStream(void)
 {
     static char buf[BENCH_PIECE];
-    static ring r;
-    static vt_state vt;
+    arena memory = { 0 };
+    vt_state *vt;
+    ring *r = BenchRing();
     FILE *f;
     size_t n;
 
@@ -1559,22 +1568,23 @@ BenchTerminalStream(void)
     _setmode(_fileno(f), _O_BINARY);
 #endif
     setvbuf(f, NULL, _IONBF, 0);
-    if (RingCreate(&r, RING_DEFAULT_CAPACITY) || VtInit(&vt, bench_opt.cols, bench_opt.rows, VT_DEFAULT_SCROLLBACK)) {
+    if (!r) {
         BenchDie("cannot create a terminal");
     }
-    r.exact = !bench_opt.drop;
+    vt = VtPlaceInMemory((vt_params){ bench_opt.cols, bench_opt.rows, VT_DEFAULT_SCROLLBACK }, &memory);
+    r->exact = !bench_opt.drop;
     while ((n = fread(buf, 1, sizeof buf, f))) {
         bench_source s = { buf, n, 0, NULL };
-        ring_sink sink = VtSink(&vt);
+        ring_sink sink = VtSink(vt);
 
         while (s.pos < s.len) {
-            RingReadSource(&r, (ring_source){ &s, BenchSourceRead, BenchSourceWait }, (ring_read_options){ .hz = RING_UNPACED_HZ }, &sink);
+            RingReadSource(r, (ring_source){ &s, BenchSourceRead, BenchSourceWait }, (ring_read_options){ .hz = RING_UNPACED_HZ }, &sink);
         }
     }
     if (ferror(f)) {
         BenchDie("cannot read %s", bench_opt.data);
     }
-    RingDrain(&r, VtSink(&vt), DRAIN_FRAME);
+    RingDrain(r, VtSink(vt), DRAIN_FRAME);
     return 0;
 }
 
@@ -1583,7 +1593,7 @@ BenchWriteWorkload(const char *name)
 {
     for (size_t i = 0; name && i < sizeof bench_workloads / sizeof *bench_workloads; i++) {
         if (!strcmp(name, bench_workloads[i].name)) {
-            str data = BenchGenerate(&bench_workloads[i], bench_opt.bytes);
+            str_buf data = BenchGenerate(&bench_workloads[i], bench_opt.bytes);
             FILE *f = bench_opt.out ? fopen(bench_opt.out, "wb") : stdout;
 
             if (!f) {
@@ -1592,7 +1602,7 @@ BenchWriteWorkload(const char *name)
 #if defined(_WIN32)
             _setmode(_fileno(f), _O_BINARY);
 #endif
-            if (fwrite(data.ptr, 1, data.len, f) != data.len || fclose(f)) {
+            if (fwrite(StrBufView(&data).ptr, 1, data.len, f) != data.len || fclose(f)) {
                 BenchDie("cannot write the workload");
             }
             return 0;

@@ -132,7 +132,10 @@ typedef struct {
     float         baseline;
 } glyphs;
 
+/* Empty while zeroed: DrawFrameFit gives it its size. */
 typedef struct {
+    arena          pixels_memory;
+    arena          prev_memory;
     uint32_t       width;
     uint32_t       height;
     uint32_t      *pixels;
@@ -219,7 +222,7 @@ static selection DrawSelSpanAt(const vt_state *vt, uint16_t col, uint16_t row, s
 static selection DrawSelWordAt(const vt_state *vt, uint16_t col, uint16_t row);
 static selection DrawSelLineAt(const vt_state *vt, uint16_t row);
 static selection DrawSelCellAt(uint16_t col, uint16_t row);
-static char *DrawSelCopy(const vt_state *vt, const selection *s, size_t *len);
+static bool DrawSelCopy(const vt_state *vt, const selection *s, str_buf *out);
 static bool DrawLinkSpanContains(link_span s, uint32_t i);
 static bool DrawLinkSetAt(const link_set *set, uint32_t i, link_span *out);
 static void DrawLinkSetRowSigs(const link_set *set, uint16_t cols, uint32_t *out, uint32_t n);
@@ -230,11 +233,8 @@ static bool DrawLinkTargetAt(const vt_state *vt, uint16_t col, uint16_t row, cha
 static bool DrawLinkUrl(const vt_state *vt, link_span span, char *buf, size_t cap, str *out);
 static bool DrawLinkText(const vt_state *vt, link_span span, char *buf, size_t cap, str *out);
 static glyphs DrawGlyphsOf(type_context *fonts, float size_px);
-static int DrawFrameOf(frame *f, const vt_state *vt);
-static int DrawFrameInit(frame *f, uint32_t width, uint32_t height);
-static void DrawFrameFree(frame *f);
-static int DrawFrameFit(frame *f, const vt_state *vt);
-static int DrawFrameResize(frame *f, uint32_t width, uint32_t height);
+static void DrawFrameFit(frame *f, const vt_state *vt);
+static void DrawFrameResize(frame *f, uint32_t width, uint32_t height);
 static bool DrawFrameDamaged(const frame *f);
 static bool DrawFrameDamage(const frame *f, uint32_t *y, uint32_t *h);
 static void DrawFrameInvalidate(frame *f);

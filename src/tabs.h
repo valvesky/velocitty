@@ -14,6 +14,7 @@ and look similar to Windows Terminal.
 
 #define TAB_TITLE_MAX        256
 #define TAB_BACKGROUND_BYTES (1u << 20)
+#define TAB_PTY_RESERVE      ((size_t)1 << 30) /* of addresses */
 
 #define TABS_HEIGHT       40
 #define TABS_MAXIMIZED    32
@@ -61,26 +62,28 @@ typedef struct {
 } tab_options;
 
 typedef struct {
-    char     *file;
-    uint32_t *pixels;
-    int32_t   size;
+    const char *file;
+    uint32_t   *pixels;
 } tab_icon;
 
 typedef struct {
+    arena            memory; /* for all of this, but the ring and images */
     pty              pty;
-    ring             ring;
-    vt_state         vt;
+    ring            *ring;
+    vt_state        *vt; /* NULL until TabsAdd. */
     tab_mouse        mouse;
     tab_shell        shell;
     char             title[TAB_TITLE_MAX];
     size_t           budget; /* Bytes a tab in the background may still read this frame. */
     bool             closing;
     tab_options      how;
-    platform_thread *opening; /* Has the pty until TabOpened. */
+    platform_thread  opening; /* Has the pty until TabOpened. */
     window          *window;  /* For the thread below. */
-    platform_thread *naming;  /* Has the shell and the icon until TabNamed. */
+    platform_thread  naming;  /* Has the shell and the icon until TabNamed. */
     bool             named;   /* The thread is done. */
-    tab_icon         icon;
+    uint32_t        *icon;
+    int32_t          icon_size;
+    bool             has_icon;
     bool             failed;
 } tab;
 
@@ -118,6 +121,8 @@ typedef struct tabs {
     int32_t   drag_x;
     tab_icon  icons[TABS_MAX_ICONS];
     int       icons_len;
+    arena     icons_memory;
+    arena     pixels_memory; /* for the mask too */
     uint32_t *pixels;
     uint8_t  *mask;
     size_t    pixels_len;
@@ -129,7 +134,7 @@ static int TabOpened(tab *t);
 static int TabRetry(tab *t, const char *const *cmd);
 static void TabName(window *w, tab *t);
 static bool TabNamed(window *w, tab *t, bool wait);
-static void TabFree(tab *t);
+static void TabClose(tab *t);
 static void TabSetTitle(tab *t, str title);
 static void TabMouseReset(tab_mouse *m);
 static void TabFlushReply(tab *t);
@@ -141,7 +146,7 @@ static tab *TabsAt(const tabs *t, int at);
 static void TabsMove(tabs *t, int from, int to);
 static tab *TabsSurvivor(const tabs *t);
 static void TabsSweep(window *w);
-static void TabsFree(tabs *t);
+static void TabsClose(tabs *t);
 
 #if PLATFORM_HAS_TABS
 static int32_t TabsHeight(const window *w);

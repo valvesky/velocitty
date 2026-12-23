@@ -1,6 +1,8 @@
 #include "csi.h"
 #include "vt.h"
 
+#include <assert.h>
+
 static const uint8_t csi_char_map[256] = {
     ['0' ... '9'] = CSI_CHAR_DIGIT,
     [';'] = CSI_CHAR_SEMI,
@@ -19,6 +21,7 @@ CsiSeqValue(const csi_seq *s, size_t i)
 static inline const uint32_t *
 CsiSeqSubs(const csi_seq *s, csi_param p, size_t *len)
 {
+    assert((size_t)p.sub_off + p.sub_len <= s->subs_len);
     *len = p.sub_len;
     return s->subs + p.sub_off;
 }
@@ -48,12 +51,6 @@ CsiParam(const csi_param *params, size_t len, size_t idx, uint32_t def)
         return def;
     }
     return params[idx].value;
-}
-
-static inline uint16_t
-CsiSat16(uint32_t v)
-{
-    return (uint16_t)(v < 65535 ? v : 65535);
 }
 
 static uint32_t
@@ -111,6 +108,7 @@ CsiScanTo(str rest, csi_param *params, uint32_t *subs)
     bool bad = false;
     size_t i = 2;
 
+    assert(rest.len >= 2 && b[1] == '[');
     while (i < rest.len) {
         uint8_t c = b[i++];
 
@@ -195,21 +193,19 @@ CsiParse(str seq, csi_bufs *bufs)
 static size_t
 CsiCopyParams(const csi_param *params, size_t len, uint32_t *out)
 {
-    size_t n = len < CSI_MAX_PARAMS ? len : CSI_MAX_PARAMS;
-
-    for (size_t i = 0; i < n; i++) {
+    assert(len <= CSI_MAX_PARAMS);
+    for (size_t i = 0; i < len; i++) {
         out[i] = params[i].value;
     }
-    return n;
+    return len;
 }
 
 static void
 CsiRespondCursor(vt_state *vt)
 {
     unsigned row = VtCursorReportRow(vt);
-    unsigned col = VtGrid(vt)->cursor.col;
+    unsigned col = VtGrid(vt)->cursor.col + 1u;
 
-    col = (col < (unsigned)vt->cols - 1 ? col : (unsigned)vt->cols - 1) + 1;
     VtRespondFmt(vt, "\x1b[%u;%uR", row, col);
 }
 
@@ -279,7 +275,7 @@ CsiApplyColor(vt_state *vt, int target, bool indexed, uint32_t idx, uint32_t r, 
         }
         c = VtColorIndex(vt, idx);
     } else {
-        c = (color){ (uint8_t)(r < 255 ? r : 255), (uint8_t)(g < 255 ? g : 255), (uint8_t)(b < 255 ? b : 255), 255 };
+        c = (color){ (uint8_t)MIN(r, 255), (uint8_t)MIN(g, 255), (uint8_t)MIN(b, 255), 255 };
         if (target == 0) {
             VtSetPenColor(vt, PEN_FG, &c);
             return;
@@ -398,8 +394,8 @@ CsiApplyAnsi(const csi_seq *s, vt_state *vt)
 {
     const csi_param *params = s->params;
     size_t len = s->params_len;
-    uint16_t p0 = CsiSat16(CsiSeqValue(s, 0));
-    uint16_t n1 = CsiSat16(CsiParam(params, len, 0, 1));
+    uint16_t p0 = NumSat16(CsiSeqValue(s, 0));
+    uint16_t n1 = NumSat16(CsiParam(params, len, 0, 1));
     uint32_t buf[CSI_MAX_PARAMS];
 
     switch (s->final) {
@@ -426,7 +422,7 @@ CsiApplyAnsi(const csi_seq *s, vt_state *vt)
     case 'F': VtCuu(vt, n1); VtCarriageReturn(vt); break;
     case 'g': VtTabClear(vt, p0); break;
     case '`': case 'G': VtSetCol(vt, (uint16_t)(n1 - 1)); break;
-    case 'f': case 'H': VtCup(vt, n1, CsiSat16(CsiParam(params, len, 1, 1))); break;
+    case 'f': case 'H': VtCup(vt, n1, NumSat16(CsiParam(params, len, 1, 1))); break;
     case 'J': VtEd(vt, p0); break;
     case 'K': VtEl(vt, p0); break;
     case 'L': VtIl(vt, n1); VtCarriageReturn(vt); break;
@@ -440,7 +436,7 @@ CsiApplyAnsi(const csi_seq *s, vt_state *vt)
     case 'Z': VtTabBack(vt, n1); break;
     case 'h': VtSetMode(vt, buf, CsiCopyParams(params, len, buf), true); break;
     case 'l': VtSetMode(vt, buf, CsiCopyParams(params, len, buf), false); break;
-    case 'r': VtDecstbm(vt, p0, CsiSat16(CsiSeqValue(s, 1))); break;
+    case 'r': VtDecstbm(vt, p0, NumSat16(CsiSeqValue(s, 1))); break;
     case 's': VtSaveCursor(vt); break;
     case 'u': VtRestoreCursor(vt); break;
     case 't': CsiWindowOp(s, vt); break;
@@ -500,7 +496,7 @@ CsiApplyDollar(const csi_seq *s, vt_state *vt)
 {
     const csi_param *params = s->params;
     size_t len = s->params_len;
-    size_t skip = len < 4 ? len : 4;
+    size_t skip = MIN(len, 4);
     uint32_t buf[CSI_MAX_PARAMS];
 
     switch (s->final) {

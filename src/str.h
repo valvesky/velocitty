@@ -7,6 +7,8 @@
 
 #include <stb_sprintf.h>
 
+#include "allocators.h"
+
 #define STR(literal)        ((str){ (literal), sizeof(literal) - 1 })
 #define STR_NPOS            SIZE_MAX
 #define STR_SPACE           " \t\r\n"
@@ -16,10 +18,10 @@ typedef struct {
     size_t      len;
 } str;
 
+/* Text that grows, at the base of its memory. */
 typedef struct {
-    char  *ptr;
+    arena  memory;
     size_t len;
-    size_t cap;
 } str_buf;
 
 static str Str(const char *ptr, size_t len);
@@ -53,9 +55,7 @@ static bool StrParseDigits(str s, uint64_t max, uint64_t *out);
 static bool StrParseFloat(str s, float *out);
 static uint64_t StrHash(str s);
 static bool StrToCstr(str s, char *buf, size_t cap);
-static char *StrDup(str s);
 
-static void StrBufFree(str_buf *b);
 static void StrBufClear(str_buf *b);
 static bool StrBufReserve(str_buf *b, size_t extra);
 static char *StrBufExtend(str_buf *b, size_t n);
@@ -64,6 +64,5 @@ static bool StrBufAppendByte(str_buf *b, char c);
 static bool StrBufAppendFmt(str_buf *b, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 static bool StrBufAppendFmtV(str_buf *b, const char *fmt, va_list ap);
 static bool StrBufSet(str_buf *b, str s);
-static bool StrBufAdopt(str_buf *b, char *ptr, size_t len);
 
 static str StrBufView(const str_buf *b);

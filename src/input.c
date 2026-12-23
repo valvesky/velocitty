@@ -121,7 +121,7 @@ InputChar(key_mod mods, uint8_t m, uint8_t mok, uint32_t cp, char buf[INPUT_BUF]
 {
     /* What Ctrl makes of the digits 2 to 8, as on a VT220. */
     static const char digits[] = { 0x00, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x7f };
-    uint32_t n = InputUnicodeOf(cp), n16 = n < 0xffff ? n : 0xffff;
+    uint32_t n = InputUnicodeOf(cp), n16 = MIN(n, 0xffff);
     char c;
 
     if (n == 0) {
@@ -236,6 +236,7 @@ InputKey(key_code code, key_mod mods, input_modes modes, uint32_t cp, char buf[I
     bool kitty = modes.kitty != 0 &&
                  ((modes.kitty & KITTY_KEYS_ALL_KEYS) || ((modes.kitty & KITTY_KEYS_DISAMBIGUATE) && (code == KEY_ESCAPE || m > 1)));
 
+    assert(code <= KEY_UNKNOWN);
     if (kitty) {
         return InputKitty(code, m, cp, buf);
     }
@@ -348,11 +349,12 @@ InputMouseCell(int32_t px, uint32_t cell, uint16_t max_cells)
 {
     uint32_t c;
 
-    if (cell == 0 || px < 0) {
+    assert(cell && max_cells);
+    if (px < 0) {
         return 1;
     }
     c = (uint32_t)px / cell + 1;
-    return (uint16_t)(c < max_cells ? c : max_cells);
+    return (uint16_t)MIN(c, max_cells);
 }
 
 static str
@@ -367,7 +369,7 @@ InputMouse(input_modes modes, mouse_report r, uint32_t ox, uint32_t oy, uint32_t
 
     btn += (r.mods.shift ? 4 : 0) + (r.mods.alt ? 8 : 0) + (r.mods.ctrl ? 16 : 0) + (r.motion ? 32 : 0);
     if (modes.mouse_pixels) {
-        return InputFmt(buf, "\x1b[<%u;%d;%d%c", btn, rel_x + 1 > 1 ? rel_x + 1 : 1, rel_y + 1 > 1 ? rel_y + 1 : 1, final);
+        return InputFmt(buf, "\x1b[<%u;%d;%d%c", btn, MAX(rel_x + 1, 1), MAX(rel_y + 1, 1), final);
     }
     col = InputMouseCell(rel_x, cell_w, modes.cols);
     row = InputMouseCell(rel_y, cell_h, modes.rows);
@@ -381,7 +383,7 @@ InputMouse(input_modes modes, mouse_report r, uint32_t ox, uint32_t oy, uint32_t
         return (str){ "", 0 };
     }
     btn = active ? btn : 3;
-    return InputBytes(buf, (char[]){ 0x1b, '[', 'M', (char)(btn + 32 < 255 ? btn + 32 : 255), (char)(col + 32), (char)(row + 32) }, 6);
+    return InputBytes(buf, (char[]){ 0x1b, '[', 'M', (char)MIN(btn + 32, 255), (char)(col + 32), (char)(row + 32) }, 6);
 }
 
 static void

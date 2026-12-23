@@ -85,9 +85,7 @@ static Atom x11_targets;
 static Atom x11_text;
 static Atom x11_incr;
 static Atom x11_paste_prop;
-static str_buf x11_paste;
 static bool x11_paste_incr;
-static bool x11_paste_latin;
 
 static bool
 X11Load(void)
@@ -162,7 +160,6 @@ X11Quit(void)
     }
     x11_im = NULL;
     x11_display = NULL;
-    StrBufFree(&x11_paste);
     x11_paste_incr = false;
 }
 
@@ -201,27 +198,18 @@ X11Resize(window *w, uint32_t width, uint32_t height)
     x11_window *xw = w->native;
     framebuffer *fb = &w->fb;
     int screen = DefaultScreen(x11_display);
-    uint32_t *pixels;
     XImage *image;
 
     if (!width || !height || (width == fb->width && height == fb->height)) {
         return false;
     }
-    pixels = realloc(fb->pixels, (size_t)width * height * sizeof *pixels);
-    if (!pixels) {
-        return false;
-    }
-    memset(pixels, 0, (size_t)width * height * sizeof *pixels);
-    fb->pixels = pixels;
-    fb->width = width;
-    fb->height = height;
-    fb->stride = width;
+    LinuxResizeFb(w, width, height);
     if (xw->image) {
         xw->image->data = NULL;
         XDestroyImage(xw->image);
     }
     image = x11.XCreateImage(x11_display, DefaultVisual(x11_display, screen), (unsigned)DefaultDepth(x11_display, screen),
-                             ZPixmap, 0, (char *)pixels, width, height, 32, (int)(width * sizeof *pixels));
+                             ZPixmap, 0, (char *)fb->pixels, width, height, 32, (int)(width * sizeof *fb->pixels));
     xw->image = image;
     return image != NULL;
 }
@@ -277,12 +265,9 @@ X11WindowOpen(window *w, const char *title, const char *class_name, uint32_t wid
     long mask = KeyPressMask | ButtonPressMask | ButtonReleaseMask | PointerMotionMask | StructureNotifyMask |
                 FocusChangeMask | ExposureMask | PropertyChangeMask;
     int screen = DefaultScreen(x11_display);
-    x11_window *xw = calloc(1, sizeof *xw);
+    x11_window *xw = ArenaPush(&w->memory, sizeof *xw);
     unsigned long pid = (unsigned long)getpid();
 
-    if (!xw) {
-        return -1;
-    }
     w->native = xw;
     xw->window = x11.XCreateSimpleWindow(x11_display, RootWindow(x11_display, screen), 0, 0, width, height, 0,
                                          BlackPixel(x11_display, screen), BlackPixel(x11_display, screen));
@@ -339,7 +324,6 @@ X11WindowClose(window *w)
         x11.XDestroyWindow(x11_display, xw->window);
     }
     x11.XFlush(x11_display);
-    free(xw);
     w->native = NULL;
 }
 
@@ -378,6 +362,7 @@ static void
 X11Key(x11_window *xw, XKeyEvent *key)
 {
     char buf[256], *text = buf;
+    arena scratch = { 0 };
     KeySym sym = NoSymbol;
     Status status = XLookupBoth;
     key_mod m = X11Mods(key->state);
@@ -385,7 +370,7 @@ X11Key(x11_window *xw, XKeyEvent *key)
 
     if (xw->ic) {
         n = x11.Xutf8LookupString(xw->ic, key, buf, sizeof buf, &sym, &status);
-        if (status == XBufferOverflow && n > 0 && (unsigned)n <= X11_TEXT_MAX && (text = malloc((size_t)n))) {
+        if (status == XBufferOverflow && n > 0 && (unsigned)n <= X11_TEXT_MAX && (text = ArenaTryPush(&scratch, (size_t)n))) {
             n = x11.Xutf8LookupString(xw->ic, key, text, n, &sym, &status);
         }
         if (status == XLookupNone || status == XBufferOverflow) {
@@ -416,9 +401,7 @@ X11Key(x11_window *xw, XKeyEvent *key)
     if (n >= 0 && (n || sym != NoSymbol)) {
         LinuxKeyPress(&xw->q, (uint32_t)sym, m, text, (size_t)n);
     }
-    if (text != buf) {
-        free(text);
-    }
+    ArenaRelease(&scratch);
 }
 
 static void
@@ -455,7 +438,6 @@ X11WindowOwnClip(window *w, clipboard which)
 static void
 X11WindowRequestPaste(window *w, clipboard from)
 {
-    x11_paste_latin = false;
     x11_paste_incr = false;
     x11.XConvertSelection(x11_display, X11Selection(from), x11_utf8, x11_paste_prop, ((x11_window *)w->native)->window,
                           CurrentTime);
@@ -495,27 +477,18 @@ X11AnswerSelection(const XSelectionRequestEvent *req)
     x11.XFlush(x11_display);
 }
 
-static void
-X11FinishPaste(window *w, bool latin)
+/* Latin-1 becomes UTF-8. */
+static bool
+X11AppendPaste(str_buf *out, str s, bool latin)
 {
-    size_t n = 0;
-    char *text = malloc(2 * x11_paste.len + 1);
+    bool ok = latin || StrBufAppend(out, s);
 
-    if (text) {
-        for (size_t i = 0; i < x11_paste.len; i++) {
-            uint8_t c = (uint8_t)x11_paste.ptr[i];
+    for (size_t i = 0; latin && ok && i < s.len; i++) {
+        char buf[4];
 
-            if (!latin || c < 0x80) {
-                text[n++] = (char)c;
-            } else {
-                text[n++] = (char)(0xC0 | c >> 6);
-                text[n++] = (char)(0x80 | (c & 0x3F));
-            }
-        }
-        text[n] = 0;
-        LinuxPushPaste(w, &((x11_window *)w->native)->q, text, n);
+        ok = StrBufAppend(out, (str){ buf, UnicodeUtf8Encode((uint8_t)s.ptr[i], buf) });
     }
-    StrBufFree(&x11_paste);
+    return ok;
 }
 
 /* Read the paste property: all of the text, or with INCR its next piece
@@ -532,20 +505,15 @@ X11ReadPaste(window *w)
                                      &type, &format, &n, &left, &data) == Success;
 
     if (ok && type == x11_incr && !x11_paste_incr) {
-        StrBufClear(&x11_paste);
         x11_paste_incr = true;
     } else if (ok && format == 8 && !left && (type == x11_utf8 || type == x11_text || type == XA_STRING) &&
-               x11_paste.len + n <= LINUX_CLIP_MAX && StrBufAppend(&x11_paste, (str){ (const char *)data, n })) {
-        if (n) {
-            x11_paste_latin = type == XA_STRING;
-        }
+               w->paste.len + n <= LINUX_CLIP_MAX && X11AppendPaste(&w->paste, (str){ (const char *)data, n }, type == XA_STRING)) {
         if (!x11_paste_incr || !n) {
             x11_paste_incr = false;
-            X11FinishPaste(w, x11_paste_latin);
+            LinuxPushPaste(w, &xw->q);
         }
     } else {
         x11_paste_incr = false;
-        StrBufFree(&x11_paste);
     }
     if (data) {
         x11.XFree(data);
@@ -558,7 +526,7 @@ static void
 X11SelectionArrived(window *w, const XSelectionEvent *sel)
 {
     if (sel->property != None) {
-        StrBufClear(&x11_paste);
+        StrBufClear(&w->paste);
         X11ReadPaste(w);
     } else if (sel->target == x11_utf8) {
         x11.XConvertSelection(x11_display, sel->selection, XA_STRING, x11_paste_prop, sel->requestor, CurrentTime);

@@ -3,22 +3,10 @@
 #define STB_TRUETYPE_IMPLEMENTATION
 #include <stb_truetype.h>
 
+#include <assert.h>
 #include <limits.h>
 #include <math.h>
-#include <stdlib.h>
 #include <string.h>
-
-static inline __attribute__((always_inline)) uint16_t
-FontBe16(const uint8_t *p)
-{
-    return (uint16_t)(p[0] << 8 | p[1]);
-}
-
-static inline __attribute__((always_inline)) uint32_t
-FontBe32(const uint8_t *p)
-{
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
-}
 
 static inline bool
 FontSfntReadU16(sfnt_table t, size_t at, uint16_t *out)
@@ -26,19 +14,7 @@ FontSfntReadU16(sfnt_table t, size_t at, uint16_t *out)
     if (at > t.len || t.len - at < 2) {
         return false;
     }
-    *out = FontBe16(t.ptr + at);
-    return true;
-}
-
-static inline bool
-FontSfntReadI16(sfnt_table t, size_t at, int16_t *out)
-{
-    uint16_t v;
-
-    if (!FontSfntReadU16(t, at, &v)) {
-        return false;
-    }
-    *out = (int16_t)v;
+    *out = NumBe16(t.ptr + at);
     return true;
 }
 
@@ -48,14 +24,8 @@ FontSfntReadU32(sfnt_table t, size_t at, uint32_t *out)
     if (at > t.len || t.len - at < 4) {
         return false;
     }
-    *out = FontBe32(t.ptr + at);
+    *out = NumBe32(t.ptr + at);
     return true;
-}
-
-static int16_t
-FontClampI16(int64_t v)
-{
-    return (int16_t)(v > INT16_MAX ? INT16_MAX : v < INT16_MIN ? INT16_MIN : v);
 }
 
 static int16_t
@@ -69,13 +39,13 @@ FontSignedPixel(float v)
 static bool
 FontSfntFindTable(const uint8_t *bytes, size_t len, size_t offset, const char tag[4], sfnt_table *out)
 {
-    sfnt_table all = { bytes, len };
     uint16_t n;
     size_t off = offset + 12;
 
-    if (offset > len || len - offset < 12 || !FontSfntReadU16(all, offset + 4, &n)) {
+    if (offset > len || len - offset < 12) {
         return false;
     }
+    n = NumBe16(bytes + offset + 4);
     for (uint16_t i = 0; i < n; i++, off += 16) {
         uint32_t to, tl;
 
@@ -85,8 +55,8 @@ FontSfntFindTable(const uint8_t *bytes, size_t len, size_t offset, const char ta
         if (memcmp(bytes + off, tag, 4)) {
             continue;
         }
-        to = FontBe32(bytes + off + 8);
-        tl = FontBe32(bytes + off + 12);
+        to = NumBe32(bytes + off + 8);
+        tl = NumBe32(bytes + off + 12);
         if (to > len || tl > len - to) {
             return false;
         }
@@ -102,7 +72,11 @@ FontSfntCmapFmt4(sfnt_table t, uint32_t cp)
     uint16_t seg_x2, c16 = (uint16_t)cp;
     size_t seg_count, start_at, delta_at, range_at;
 
-    if (cp > 0xFFFF || t.len < 16 || !FontSfntReadU16(t, 6, &seg_x2) || seg_x2 < 2 || seg_x2 % 2) {
+    if (cp > 0xFFFF || t.len < 16) {
+        return 0;
+    }
+    seg_x2 = NumBe16(t.ptr + 6);
+    if (seg_x2 < 2 || seg_x2 % 2) {
         return 0;
     }
     seg_count = seg_x2 / 2;
@@ -113,26 +87,24 @@ FontSfntCmapFmt4(sfnt_table t, uint32_t cp)
         return 0;
     }
     for (size_t s = 0; s < seg_count; s++) {
-        uint16_t end, start, range, g;
-        int16_t delta;
+        uint16_t end = NumBe16(t.ptr + 14 + s * 2), start, delta, range, g;
 
-        if (!FontSfntReadU16(t, 14 + s * 2, &end)) {
-            return 0;
-        }
         if (c16 > end) {
             continue;
         }
-        if (!FontSfntReadU16(t, start_at + s * 2, &start) || c16 < start || !FontSfntReadI16(t, delta_at + s * 2, &delta) ||
-            !FontSfntReadU16(t, range_at + s * 2, &range)) {
+        start = NumBe16(t.ptr + start_at + s * 2);
+        if (c16 < start) {
             return 0;
         }
+        delta = NumBe16(t.ptr + delta_at + s * 2);
+        range = NumBe16(t.ptr + range_at + s * 2);
         if (!range) {
-            return (uint16_t)(c16 + (uint16_t)delta);
+            return (uint16_t)(c16 + delta);
         }
         if (!FontSfntReadU16(t, range_at + s * 2 + range + (size_t)(c16 - start) * 2, &g) || !g) {
             return 0;
         }
-        return (uint16_t)(g + (uint16_t)delta);
+        return (uint16_t)(g + delta);
     }
     return 0;
 }
@@ -142,21 +114,25 @@ FontSfntCmapFmt12(sfnt_table t, uint32_t cp)
 {
     uint32_t n, lo = 0, hi;
 
-    if (t.len < 16 || !FontSfntReadU32(t, 12, &n) || n > (t.len - 16) / 12) {
+    if (t.len < 16) {
+        return 0;
+    }
+    n = NumBe32(t.ptr + 12);
+    if (n > (t.len - 16) / 12) {
         return 0;
     }
     hi = n;
     while (lo < hi) {
         uint32_t mid = lo + (hi - lo) / 2;
         const uint8_t *rec = t.ptr + 16 + (size_t)mid * 12;
-        uint32_t start = FontBe32(rec), end = FontBe32(rec + 4), gid;
+        uint32_t start = NumBe32(rec), end = NumBe32(rec + 4), gid;
 
         if (cp < start) {
             hi = mid;
         } else if (cp > end) {
             lo = mid + 1;
         } else {
-            gid = FontBe32(rec + 8);
+            gid = NumBe32(rec + 8);
             if (gid > 0xFFFF || cp - start > 0xFFFF - gid) {
                 return 0;
             }
@@ -171,9 +147,10 @@ FontSfntCmapLookup(sfnt_table cmap, uint32_t cp)
 {
     uint16_t nsub, best = 0;
 
-    if (cmap.len < 4 || !FontSfntReadU16(cmap, 2, &nsub)) {
+    if (cmap.len < 4) {
         return 0;
     }
+    nsub = NumBe16(cmap.ptr + 2);
     for (uint16_t i = 0; i < nsub; i++) {
         size_t rec = 4 + (size_t)i * 8;
         uint16_t plat, enc, fmt, g;
@@ -183,9 +160,9 @@ FontSfntCmapLookup(sfnt_table cmap, uint32_t cp)
         if (rec + 8 > cmap.len) {
             break;
         }
-        plat = FontBe16(cmap.ptr + rec);
-        enc = FontBe16(cmap.ptr + rec + 2);
-        off = FontBe32(cmap.ptr + rec + 4);
+        plat = NumBe16(cmap.ptr + rec);
+        enc = NumBe16(cmap.ptr + rec + 2);
+        off = NumBe32(cmap.ptr + rec + 4);
         if (off >= cmap.len || !FontSfntReadU16(cmap, off, &fmt)) {
             continue;
         }
@@ -212,13 +189,13 @@ FontSfntDownsampleRgba(const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *ds
     for (uint32_t y = 0; y < dh; y++) {
         uint32_t y0 = (uint32_t)((uint64_t)y * sh / dh), y1 = (uint32_t)((uint64_t)(y + 1) * sh / dh);
 
-        y1 = y1 > y0 + 1 ? y1 : y0 + 1;
+        y1 = MAX(y1, y0 + 1);
         for (uint32_t x = 0; x < dw; x++) {
             uint32_t x0 = (uint32_t)((uint64_t)x * sw / dw), x1 = (uint32_t)((uint64_t)(x + 1) * sw / dw);
             uint32_t sum[4] = { 0 }, n = 0;
             uint8_t *o = dst + ((size_t)y * dw + x) * 4;
 
-            x1 = x1 > x0 + 1 ? x1 : x0 + 1;
+            x1 = MAX(x1, x0 + 1);
             for (uint32_t sy = y0; sy < y1; sy++) {
                 for (uint32_t sx = x0; sx < x1; sx++) {
                     const uint8_t *p = src + ((size_t)sy * sw + sx) * 4;
@@ -231,26 +208,24 @@ FontSfntDownsampleRgba(const uint8_t *src, uint32_t sw, uint32_t sh, uint8_t *ds
                 }
             }
             for (int k = 0; k < 4; k++) {
-                o[k] = (uint8_t)(n ? sum[k] / n : 0);
+                o[k] = (uint8_t)(sum[k] / n);
             }
         }
     }
 }
 
 static int
-FontSfntScaleRgba(const uint8_t *src, uint32_t sw, uint32_t sh, float scale, rgba_image *out)
+FontSfntScaleRgba(const uint8_t *src, uint32_t sw, uint32_t sh, float scale, arena *a, rgba_image *out)
 {
     float fw = roundf((float)sw * scale), fh = roundf((float)sh * scale);
     uint32_t dw, dh;
 
-    fw = fw < 1 ? 1 : fw > FONT_MAX_COLOR_SIDE ? FONT_MAX_COLOR_SIDE : fw;
-    fh = fh < 1 ? 1 : fh > FONT_MAX_COLOR_SIDE ? FONT_MAX_COLOR_SIDE : fh;
+    assert(sw && sh);
+    fw = CLAMP(fw, 1, FONT_MAX_COLOR_SIDE);
+    fh = CLAMP(fh, 1, FONT_MAX_COLOR_SIDE);
     dw = (uint32_t)fw;
     dh = (uint32_t)fh;
-    out->pixels = malloc((size_t)dw * dh * 4);
-    if (!out->pixels) {
-        return FONT_OUT_OF_MEMORY;
-    }
+    out->pixels = ArenaPush(a, (size_t)dw * dh * 4);
     FontSfntDownsampleRgba(src, sw, sh, out->pixels, dw, dh);
     out->width = (uint16_t)dw;
     out->height = (uint16_t)dh;
@@ -268,12 +243,12 @@ FontHMetricsParse(const uint8_t *bytes, size_t len, size_t offset, hmetrics *out
         return false;
     }
     *out = (hmetrics){
-        .units_per_em = FontBe16(head.ptr + 18),
-        .ascender = (int16_t)FontBe16(hhea.ptr + 4),
-        .descender = (int16_t)FontBe16(hhea.ptr + 6),
-        .line_gap = (int16_t)FontBe16(hhea.ptr + 8),
-        .num_glyphs = FontBe16(maxp.ptr + 4),
-        .num_h_metrics = FontBe16(hhea.ptr + 34),
+        .units_per_em = NumBe16(head.ptr + 18),
+        .ascender = (int16_t)NumBe16(hhea.ptr + 4),
+        .descender = (int16_t)NumBe16(hhea.ptr + 6),
+        .line_gap = (int16_t)NumBe16(hhea.ptr + 8),
+        .num_glyphs = NumBe16(maxp.ptr + 4),
+        .num_h_metrics = NumBe16(hhea.ptr + 34),
         .hmtx = hmtx,
     };
     return out->units_per_em && out->num_h_metrics && hmtx.len / 4 >= out->num_h_metrics;
@@ -284,7 +259,8 @@ FontHMetricsAdvance(const hmetrics *m, uint16_t gid)
 {
     uint16_t at = gid < m->num_h_metrics - 1 ? gid : (uint16_t)(m->num_h_metrics - 1);
 
-    return FontBe16(m->hmtx.ptr + (size_t)at * 4);
+    assert(m->num_h_metrics);
+    return NumBe16(m->hmtx.ptr + (size_t)at * 4);
 }
 
 static bool
@@ -299,7 +275,7 @@ FontCbdtParse(const uint8_t *bytes, size_t len, size_t offset, cbdt_font *out)
         !FontSfntFindTable(bytes, len, offset, "cmap", &cmap) || cblc.len < 56) {
         return false;
     }
-    nsizes = FontBe32(cblc.ptr + 4);
+    nsizes = NumBe32(cblc.ptr + 4);
     if (!nsizes) {
         return false;
     }
@@ -314,8 +290,8 @@ FontCbdtParse(const uint8_t *bytes, size_t len, size_t offset, cbdt_font *out)
         }
     }
     rec = 8 + (size_t)best_i * 48;
-    index_array_off = FontBe32(cblc.ptr + rec);
-    nsub = FontBe32(cblc.ptr + rec + 8);
+    index_array_off = NumBe32(cblc.ptr + rec);
+    nsub = NumBe32(cblc.ptr + rec + 8);
     if (!best_ppem || !nsub) {
         return false;
     }
@@ -324,8 +300,8 @@ FontCbdtParse(const uint8_t *bytes, size_t len, size_t offset, cbdt_font *out)
         .cblc = cblc,
         .cbdt = cbdt,
         .ppem = best_ppem,
-        .strike_start = FontBe16(cblc.ptr + rec + 40),
-        .strike_end = FontBe16(cblc.ptr + rec + 42),
+        .strike_start = NumBe16(cblc.ptr + rec + 40),
+        .strike_end = NumBe16(cblc.ptr + rec + 42),
         .index_array_off = index_array_off,
         .index_subtables = nsub,
     };
@@ -356,29 +332,29 @@ FontCbdtSpan(const cbdt_font *f, uint16_t gid, sfnt_table *out)
         if (arr + 8 > cblc.len) {
             return false;
         }
-        first = FontBe16(cblc.ptr + arr);
-        last = FontBe16(cblc.ptr + arr + 2);
-        add = FontBe32(cblc.ptr + arr + 4);
+        first = NumBe16(cblc.ptr + arr);
+        last = NumBe16(cblc.ptr + arr + 2);
+        add = NumBe32(cblc.ptr + arr + 4);
         if (gid < first || gid > last) {
             continue;
         }
         st = base + add;
-        if (st + 8 > cblc.len || FontBe16(cblc.ptr + st) != 1 || FontBe16(cblc.ptr + st + 2) != 17) {
+        if (st + 8 > cblc.len || NumBe16(cblc.ptr + st) != 1 || NumBe16(cblc.ptr + st + 2) != 17) {
             return false;
         }
-        image_off = FontBe32(cblc.ptr + st + 4);
+        image_off = NumBe32(cblc.ptr + st + 4);
         o1_at = st + 8 + (uint64_t)(gid - first) * 4;
         if (o1_at + 8 > cblc.len) {
             return false;
         }
-        o1 = FontBe32(cblc.ptr + o1_at);
-        o2 = FontBe32(cblc.ptr + o1_at + 4);
+        o1 = NumBe32(cblc.ptr + o1_at);
+        o2 = NumBe32(cblc.ptr + o1_at + 4);
         if (o2 <= o1) {
             return false;
         }
         start = (uint64_t)image_off + o1;
         end = (uint64_t)image_off + o2;
-        if (end > f->cbdt.len || start >= end) {
+        if (end > f->cbdt.len) {
             return false;
         }
         *out = (sfnt_table){ f->cbdt.ptr + start, (size_t)(end - start) };
@@ -396,11 +372,11 @@ FontCbdtHasBitmap(const cbdt_font *f, uint16_t gid)
 }
 
 static int
-FontCbdtRasterize(const cbdt_font *f, uint16_t gid, float size_px, glyph_bitmap *out)
+FontCbdtRasterize(const cbdt_font *f, uint16_t gid, float size_px, arena *a, glyph_bitmap *out)
 {
     sfnt_table span;
     uint32_t data_len;
-    bitmap decoded;
+    bitmap decoded = { 0 };
     rgba_image scaled;
     float scale, adv_src, advance;
     int rc;
@@ -408,17 +384,16 @@ FontCbdtRasterize(const cbdt_font *f, uint16_t gid, float size_px, glyph_bitmap 
     if (!FontCbdtSpan(f, gid, &span) || span.len < 9) {
         return FONT_GLYPH_NOT_FOUND;
     }
-    data_len = FontBe32(span.ptr + 5);
+    data_len = NumBe32(span.ptr + 5);
     if (9 + (uint64_t)data_len > span.len || data_len < 8 || memcmp(span.ptr + 9, "\x89PNG", 4)) {
         return FONT_GLYPH_NOT_FOUND;
     }
-    if (!GraphicsImageDecode((str){ (const char *)span.ptr + 9, data_len }, &decoded)) {
-        return FONT_GLYPH_NOT_FOUND;
-    }
     scale = size_px / (float)f->ppem;
-    rc = FontSfntScaleRgba(decoded.rgba, decoded.width, decoded.height, scale, &scaled);
+    rc = GraphicsImageDecode((str){ (const char *)span.ptr + 9, data_len }, a, &decoded)
+             ? FontSfntScaleRgba(decoded.rgba, decoded.width, decoded.height, scale, a, &scaled)
+             : FONT_GLYPH_NOT_FOUND;
+    ArenaRelease(&decoded.memory);
     adv_src = span.ptr[4] ? (float)span.ptr[4] : span.ptr[1] ? (float)span.ptr[1] : (float)decoded.width;
-    GraphicsBitmapFree(&decoded);
     if (rc) {
         return rc;
     }
@@ -428,7 +403,7 @@ FontCbdtRasterize(const cbdt_font *f, uint16_t gid, float size_px, glyph_bitmap 
         .height = scaled.height,
         .bearing_x = FontSignedPixel((float)(int8_t)span.ptr[2] * scale),
         .bearing_y = FontSignedPixel((float)(int8_t)span.ptr[3] * scale),
-        .advance = advance < 1 ? 1 : advance > 65535 ? 65535 : advance,
+        .advance = CLAMP(advance, 1, 65535),
         .pixels = scaled.pixels,
         .color = true,
     };
@@ -441,22 +416,22 @@ FontSbixStrike(const sbix_font *f, size_t index, sfnt_table *out)
     uint32_t start, other;
     size_t end = f->sbix.len, header_len = 4 + ((size_t)f->metrics.num_glyphs + 1) * 4;
 
-    if (index >= f->num_strikes || !FontSfntReadU32(f->sbix, 8 + index * 4, &start)) {
-        return false;
-    }
+    assert(index < f->num_strikes);
+    start = NumBe32(f->sbix.ptr + 8 + index * 4);
     for (size_t i = 0; i < f->num_strikes; i++) {
         if (i == index) {
             continue;
         }
-        if (!FontSfntReadU32(f->sbix, 8 + i * 4, &other) || other == start) {
+        other = NumBe32(f->sbix.ptr + 8 + i * 4);
+        if (other == start) {
             return false;
         }
         if (other > start && other < end) {
             end = other;
         }
     }
-    if (start < 8 + (size_t)f->num_strikes * 4 || start > end || end > f->sbix.len || end - start < header_len ||
-        !FontBe16(f->sbix.ptr + start)) {
+    if (start < 8 + (size_t)f->num_strikes * 4 || start > end || end - start < header_len ||
+        !NumBe16(f->sbix.ptr + start)) {
         return false;
     }
     *out = (sfnt_table){ f->sbix.ptr + start, end - start };
@@ -471,11 +446,11 @@ FontSbixParse(const uint8_t *bytes, size_t len, size_t offset, hmetrics metrics,
     uint32_t count;
 
     if (!FontSfntFindTable(bytes, len, offset, "sbix", &sbix) || !FontSfntFindTable(bytes, len, offset, "cmap", &cmap) ||
-        sbix.len < 8 || FontBe16(sbix.ptr) != 1) {
+        sbix.len < 8 || NumBe16(sbix.ptr) != 1) {
         return false;
     }
-    flags = FontBe16(sbix.ptr + 2);
-    count = FontBe32(sbix.ptr + 4);
+    flags = NumBe16(sbix.ptr + 2);
+    count = NumBe32(sbix.ptr + 4);
     if (!(flags & 1) || (flags & ~3u) || !count || count > FONT_SBIX_MAX_STRIKES || count > (sbix.len - 8) / 4) {
         return false;
     }
@@ -508,22 +483,25 @@ FontSbixImage(const sbix_font *f, sfnt_table data, uint16_t gid, sbix_image *out
         const uint8_t *rec;
         sfnt_table png;
 
-        if (current >= f->metrics.num_glyphs || !FontSfntReadU32(data, 4 + (size_t)current * 4, &start) ||
-            !FontSfntReadU32(data, 8 + (size_t)current * 4, &end) || start < header || start > end || end > data.len ||
-            end - start < 8) {
+        if (current >= f->metrics.num_glyphs) {
+            return false;
+        }
+        start = NumBe32(data.ptr + 4 + (size_t)current * 4);
+        end = NumBe32(data.ptr + 8 + (size_t)current * 4);
+        if (start < header || start > end || end > data.len || end - start < 8) {
             return false;
         }
         rec = data.ptr + start;
         if (!have_origin) {
-            out->x = (int16_t)FontBe16(rec);
-            out->y = (int16_t)FontBe16(rec + 2);
+            out->x = (int16_t)NumBe16(rec);
+            out->y = (int16_t)NumBe16(rec + 2);
             have_origin = true;
         }
         if (!memcmp(rec + 4, "dupe", 4)) {
             if (end - start != 10) {
                 return false;
             }
-            current = FontBe16(rec + 8);
+            current = NumBe16(rec + 8);
             continue;
         }
         if (memcmp(rec + 4, "png ", 4)) {
@@ -534,13 +512,13 @@ FontSbixImage(const sbix_font *f, sfnt_table data, uint16_t gid, sbix_image *out
             memcmp(png.ptr + 12, "IHDR", 4)) {
             return false;
         }
-        width = FontBe32(png.ptr + 16);
-        height = FontBe32(png.ptr + 20);
+        width = NumBe32(png.ptr + 16);
+        height = NumBe32(png.ptr + 20);
         if (!width || !height || width > IMAGE_MAX_DIMENSION || height > IMAGE_MAX_DIMENSION) {
             return false;
         }
         out->png = png;
-        out->ppem = FontBe16(data.ptr);
+        out->ppem = NumBe16(data.ptr);
         return true;
     }
     return false;
@@ -572,18 +550,16 @@ FontSbixBetter(uint16_t candidate, uint16_t current, float size)
 }
 
 static int
-FontSbixRasterize(const sbix_font *f, uint16_t gid, float size_px, glyph_bitmap *out)
+FontSbixRasterize(const sbix_font *f, uint16_t gid, float size_px, arena *a, glyph_bitmap *out)
 {
     sbix_image selected, img;
     bool have = false;
-    bitmap decoded;
+    bitmap decoded = { 0 };
     rgba_image scaled;
     float scale, em_scale, advance;
     int rc;
 
-    if (!isfinite(size_px) || size_px <= 0) {
-        return FONT_INVALID;
-    }
+    assert(isfinite(size_px) && size_px > 0);
     for (size_t i = 0; i < f->num_strikes; i++) {
         sfnt_table strike;
 
@@ -595,13 +571,15 @@ FontSbixRasterize(const sbix_font *f, uint16_t gid, float size_px, glyph_bitmap 
             have = true;
         }
     }
-    if (!have || !GraphicsImageDecode((str){ (const char *)selected.png.ptr, selected.png.len }, &decoded)) {
+    if (!have) {
         return FONT_GLYPH_NOT_FOUND;
     }
     scale = size_px / (float)selected.ppem;
-    rc = FontSfntScaleRgba(decoded.rgba, decoded.width, decoded.height, scale, &scaled);
+    rc = GraphicsImageDecode((str){ (const char *)selected.png.ptr, selected.png.len }, a, &decoded)
+             ? FontSfntScaleRgba(decoded.rgba, decoded.width, decoded.height, scale, a, &scaled)
+             : FONT_GLYPH_NOT_FOUND;
+    ArenaRelease(&decoded.memory);
     if (rc) {
-        GraphicsBitmapFree(&decoded);
         return rc;
     }
     em_scale = size_px / (float)f->metrics.units_per_em;
@@ -611,11 +589,10 @@ FontSbixRasterize(const sbix_font *f, uint16_t gid, float size_px, glyph_bitmap 
         .height = scaled.height,
         .bearing_x = FontSignedPixel((float)selected.x * scale),
         .bearing_y = FontSignedPixel(((float)selected.y + (float)decoded.height) * scale),
-        .advance = advance > 65535 ? 65535 : advance,
+        .advance = MIN(advance, 65535),
         .pixels = scaled.pixels,
         .color = true,
     };
-    GraphicsBitmapFree(&decoded);
     return FONT_OK;
 }
 
@@ -656,14 +633,14 @@ FontColrLayers(const colr_font *f, uint16_t gid, colr_layers *out)
     while (lo < hi) {
         size_t mid = lo + (hi - lo) / 2;
         const uint8_t *rec = f->base_records.ptr + mid * 6;
-        uint16_t g = FontBe16(rec);
+        uint16_t g = NumBe16(rec);
 
         if (gid < g) {
             hi = mid;
         } else if (gid > g) {
             lo = mid + 1;
         } else {
-            size_t first = FontBe16(rec + 2), n = FontBe16(rec + 4);
+            size_t first = NumBe16(rec + 2), n = NumBe16(rec + 4);
 
             if (!n || first + n > f->layer_records.len / 4) {
                 return false;
@@ -684,8 +661,9 @@ FontColrLayerCount(const colr_layers *l)
 static inline void
 FontColrLayer(const colr_layers *l, size_t i, uint16_t *glyph_id, uint16_t *palette_index)
 {
-    *glyph_id = FontBe16(l->records.ptr + i * 4);
-    *palette_index = FontBe16(l->records.ptr + i * 4 + 2);
+    assert(i < FontColrLayerCount(l));
+    *glyph_id = NumBe16(l->records.ptr + i * 4);
+    *palette_index = NumBe16(l->records.ptr + i * 4 + 2);
 }
 
 static void
@@ -708,6 +686,7 @@ FontColrColor(const colr_layers *l, uint16_t palette_index, const uint8_t fg[4],
 static void
 FontColrComposite(uint8_t *dst, size_t dw, const uint8_t *cover, size_t w, size_t h, size_t x, size_t y, const uint8_t rgba[4])
 {
+    assert(x + w <= dw);
     for (size_t row = 0; row < h; row++) {
         for (size_t col = 0; col < w; col++) {
             uint32_t sa = (uint32_t)cover[row * w + col] * rgba[3] / 255, da, out_a;
@@ -725,7 +704,7 @@ FontColrComposite(uint8_t *dst, size_t dw, const uint8_t *cover, size_t w, size_
             for (int ch = 0; ch < 3; ch++) {
                 uint32_t v = ((uint32_t)rgba[ch] * sa + (uint32_t)d[ch] * da * (255 - sa) / 255) / out_a;
 
-                d[ch] = (uint8_t)(v > 255 ? 255 : v);
+                d[ch] = (uint8_t)MIN(v, 255);
             }
             d[3] = (uint8_t)out_a;
         }
@@ -742,29 +721,29 @@ FontCollectionOffset(const uint8_t *bytes, size_t len, uint32_t index, size_t *o
         return false;
     }
     if (!memcmp(bytes, "ttcf", 4)) {
-        uint32_t version = FontBe32(bytes + 4), count = FontBe32(bytes + 8);
+        uint32_t version = NumBe32(bytes + 4), count = NumBe32(bytes + 8);
 
         if ((version != 0x00010000 && version != 0x00020000) || index >= count || count > (len - 12) / 4) {
             return false;
         }
-        offset = FontBe32(bytes + 12 + (size_t)index * 4);
+        offset = NumBe32(bytes + 12 + (size_t)index * 4);
         if (offset > len - 12) {
             return false;
         }
     } else if (index) {
         return false;
     }
-    switch (FontBe32(bytes + offset)) {
+    switch (NumBe32(bytes + offset)) {
     case 0x00010000: case 0x31000000: case 0x74797031: case 0x4f54544f: case 0x74727565: break;
     default: return false;
     }
-    tables = FontBe16(bytes + offset + 4);
+    tables = NumBe16(bytes + offset + 4);
     if (tables > (len - offset - 12) / 16) {
         return false;
     }
     for (size_t t = 0; t < tables; t++) {
         const uint8_t *entry = bytes + offset + 12 + t * 16;
-        uint32_t start = FontBe32(entry + 8), n = FontBe32(entry + 12);
+        uint32_t start = NumBe32(entry + 8), n = NumBe32(entry + 12);
 
         if (start > len || n > len - start) {
             return false;
@@ -789,7 +768,7 @@ FontOpen(font *f, const uint8_t *bytes, size_t len, uint32_t index)
     if (!FontHMetricsParse(bytes, len, offset, &f->hmetrics)) {
         return FONT_INVALID;
     }
-    f->outline = offset <= len - 12 && stbtt_InitFont(&f->info, bytes, (int)offset) != 0;
+    f->outline = stbtt_InitFont(&f->info, bytes, (int)offset) != 0;
     f->has_cbdt = FontCbdtParse(bytes, len, offset, &f->cbdt);
     f->has_sbix = FontSbixParse(bytes, len, offset, f->hmetrics, &f->sbix);
     f->has_colr = f->outline && FontColrParse(bytes, len, offset, &f->colr);
@@ -878,13 +857,13 @@ FontGlyphBox(const font *f, uint16_t gid, float scale, font_box *out)
 }
 
 static int
-FontRasterizeLayers(const font *f, const colr_layers *layers, float size_px, float advance, glyph_bitmap *out)
+FontRasterizeLayers(const font *f, const colr_layers *layers, float size_px, float advance, arena *a, glyph_bitmap *out)
 {
     static const uint8_t neutral[4] = { 0xC0, 0xC0, 0xC0, 0xFF };
     float scale = stbtt_ScaleForMappingEmToPixels(&f->info, size_px);
     int32_t ux0 = INT32_MAX, uy0 = INT32_MAX, ux1 = INT32_MIN, uy1 = INT32_MIN;
-    size_t n = FontColrLayerCount(layers), cover_cap = 0;
-    uint8_t *pixels, *cover = NULL;
+    size_t n = FontColrLayerCount(layers), largest = 0;
+    uint8_t *pixels, *cover;
     uint16_t w, h;
 
     for (size_t i = 0; i < n; i++) {
@@ -895,10 +874,11 @@ FontRasterizeLayers(const font *f, const colr_layers *layers, float size_px, flo
         if (FontGlyphBox(f, g, scale, &b)) {
             continue;
         }
-        ux0 = b.x0 < ux0 ? b.x0 : ux0;
-        uy0 = b.y0 < uy0 ? b.y0 : uy0;
-        ux1 = b.x0 + b.w > ux1 ? b.x0 + b.w : ux1;
-        uy1 = b.y0 + b.h > uy1 ? b.y0 + b.h : uy1;
+        ux0 = MIN(b.x0, ux0);
+        uy0 = MIN(b.y0, uy0);
+        ux1 = MAX(b.x0 + b.w, ux1);
+        uy1 = MAX(b.y0 + b.h, uy1);
+        largest = MAX((size_t)b.w * b.h, largest);
     }
     if (ux1 <= ux0 || uy1 <= uy0) {
         return FONT_GLYPH_NOT_FOUND;
@@ -908,8 +888,9 @@ FontRasterizeLayers(const font *f, const colr_layers *layers, float size_px, flo
     }
     w = (uint16_t)(ux1 - ux0);
     h = (uint16_t)(uy1 - uy0);
-    pixels = calloc((size_t)w * h, 4);
-    if (!pixels) {
+    pixels = ArenaTryPush(a, (size_t)w * h * 4);
+    cover = ArenaTryPush(a, largest);
+    if (!pixels || !cover) {
         return FONT_OUT_OF_MEMORY;
     }
     for (size_t i = 0; i < n; i++) {
@@ -925,26 +906,14 @@ FontRasterizeLayers(const font *f, const colr_layers *layers, float size_px, flo
         if (!rgba[3]) {
             continue;
         }
-        if ((size_t)b.w * b.h > cover_cap) {
-            uint8_t *grown = realloc(cover, (size_t)b.w * b.h);
-
-            if (!grown) {
-                free(cover);
-                free(pixels);
-                return FONT_OUT_OF_MEMORY;
-            }
-            cover = grown;
-            cover_cap = (size_t)b.w * b.h;
-        }
         stbtt_MakeGlyphBitmap(&f->info, cover, b.w, b.h, b.w, scale, scale, g);
         FontColrComposite(pixels, w, cover, b.w, b.h, (size_t)(b.x0 - ux0), (size_t)(b.y0 - uy0), rgba);
     }
-    free(cover);
     *out = (glyph_bitmap){
         .width = w,
         .height = h,
-        .bearing_x = FontClampI16(ux0),
-        .bearing_y = FontClampI16(-(int64_t)uy0),
+        .bearing_x = NumSatI16(ux0),
+        .bearing_y = NumSatI16(-(int64_t)uy0),
         .advance = advance,
         .pixels = pixels,
         .color = true,
@@ -954,7 +923,7 @@ FontRasterizeLayers(const font *f, const colr_layers *layers, float size_px, flo
 
 static int
 FontRasterizeInto(const font *f, uint16_t gid, float size_px, uint8_t *dst, size_t stride, uint16_t max_w, uint16_t max_h,
-                  glyph_bitmap *out)
+                  arena *a, glyph_bitmap *out)
 {
     uint16_t adv;
     float advance, scale;
@@ -962,7 +931,7 @@ FontRasterizeInto(const font *f, uint16_t gid, float size_px, uint8_t *dst, size
     colr_layers layers;
     int rc;
 
-    if (f->has_sbix && (rc = FontSbixRasterize(&f->sbix, gid, size_px, out)) != FONT_GLYPH_NOT_FOUND) {
+    if (f->has_sbix && (rc = FontSbixRasterize(&f->sbix, gid, size_px, a, out)) != FONT_GLYPH_NOT_FOUND) {
         if (!rc && f->outline) {
             int x = 0, y = 0, x1 = 0, y1 = 0;
             float unit = FontUnitPixels(f, size_px);
@@ -970,12 +939,12 @@ FontRasterizeInto(const font *f, uint16_t gid, float size_px, uint8_t *dst, size
             if (stbtt_IsGlyphEmpty(&f->info, gid) || !stbtt_GetGlyphBox(&f->info, gid, &x, &y, &x1, &y1)) {
                 x = y = 0;
             }
-            out->bearing_x = FontClampI16((int64_t)out->bearing_x + FontSignedPixel((float)x * unit));
-            out->bearing_y = FontClampI16((int64_t)out->bearing_y + FontSignedPixel((float)y * unit));
+            out->bearing_x = NumSatI16((int64_t)out->bearing_x + FontSignedPixel((float)x * unit));
+            out->bearing_y = NumSatI16((int64_t)out->bearing_y + FontSignedPixel((float)y * unit));
         }
         return rc;
     }
-    if (f->has_cbdt && (rc = FontCbdtRasterize(&f->cbdt, gid, size_px, out)) != FONT_GLYPH_NOT_FOUND) {
+    if (f->has_cbdt && (rc = FontCbdtRasterize(&f->cbdt, gid, size_px, a, out)) != FONT_GLYPH_NOT_FOUND) {
         return rc;
     }
     if ((rc = FontAdvanceWidth(f, gid, &adv))) {
@@ -987,22 +956,23 @@ FontRasterizeInto(const font *f, uint16_t gid, float size_px, uint8_t *dst, size
         return FONT_OK;
     }
     if (f->has_colr && FontColrLayers(&f->colr, gid, &layers) &&
-        (rc = FontRasterizeLayers(f, &layers, size_px, advance, out)) != FONT_GLYPH_NOT_FOUND) {
+        (rc = FontRasterizeLayers(f, &layers, size_px, advance, a, out)) != FONT_GLYPH_NOT_FOUND) {
         return rc;
     }
     scale = stbtt_ScaleForMappingEmToPixels(&f->info, size_px);
     if ((rc = FontGlyphBox(f, gid, scale, &box))) {
         return rc == FONT_GLYPH_NOT_FOUND ? FONT_OK : rc;
     }
-    out->bearing_x = FontClampI16(box.x0);
-    out->bearing_y = FontClampI16(-(int64_t)box.y0);
+    out->bearing_x = NumSatI16(box.x0);
+    out->bearing_y = NumSatI16(-(int64_t)box.y0);
     if (dst) {
-        out->width = box.w < max_w ? box.w : max_w;
-        out->height = box.h < max_h ? box.h : max_h;
+        assert(stride >= max_w);
+        out->width = MIN(box.w, max_w);
+        out->height = MIN(box.h, max_h);
         stbtt_MakeGlyphBitmap(&f->info, dst, out->width, out->height, (int)stride, scale, scale, gid);
         return FONT_OK;
     }
-    out->pixels = malloc((size_t)box.w * box.h);
+    out->pixels = ArenaTryPush(a, (size_t)box.w * box.h);
     if (!out->pixels) {
         return FONT_OUT_OF_MEMORY;
     }
@@ -1012,10 +982,11 @@ FontRasterizeInto(const font *f, uint16_t gid, float size_px, uint8_t *dst, size
     return FONT_OK;
 }
 
+/* The pixels are in a, with what it took to make them. */
 static int
-FontRasterize(const font *f, uint16_t gid, float size_px, glyph_bitmap *out)
+FontRasterize(const font *f, uint16_t gid, float size_px, arena *a, glyph_bitmap *out)
 {
-    return FontRasterizeInto(f, gid, size_px, NULL, 0, 0, 0, out);
+    return FontRasterizeInto(f, gid, size_px, NULL, 0, 0, 0, a, out);
 }
 
 static bool
@@ -1041,86 +1012,34 @@ FontTypeClearMemo(type_context *t)
     }
 }
 
-static void
-FontTypeResetGlyphCaches(type_context *t)
+static type_context *
+FontTypePlaceInMemory(type_options options, arena *memory)
 {
-    GlyphCacheReset(&t->cache, t->cache.capacity);
-    GlyphCacheReset(&t->color_cache, t->color_cache.capacity);
-    memset(t->fixed_set, 0, sizeof t->fixed_set);
-}
+    type_context *t = ArenaPush(memory, sizeof *t);
 
-static int
-FontTypeInit(type_context *t, type_options options)
-{
-    memset(t, 0, sizeof *t);
-    if (!options.atlas_width || !options.atlas_height || !options.cache_capacity) {
-        return FONT_INVALID;
-    }
+    assert(options.atlas_width && options.atlas_height && options.cache_capacity);
+    t->faces_memory = ArenaSplit(memory, TYPE_LIST_RESERVE);
+    t->lazy_memory = ArenaSplit(memory, TYPE_LIST_RESERVE);
+    t->files = ArenaSplit(memory, TYPE_FILES_RESERVE);
+    t->glyphs = ArenaSplit(memory, TYPE_GLYPHS_RESERVE);
+    t->scratch = ArenaSplit(memory, TYPE_GLYPHS_RESERVE);
+    t->faces = (face *)t->faces_memory.base;
+    t->lazy_fonts = (lazy_font *)t->lazy_memory.base;
     t->options = options;
     t->bold = t->italic = t->bold_italic = -1;
-    GlyphAtlasInit(&t->atlas, 1);
-    GlyphAtlasInit(&t->color_atlas, 4);
-    t->cache_glyphs = malloc(((size_t)options.cache_capacity + 1) * sizeof *t->cache_glyphs);
-    t->color_glyphs = malloc(((size_t)options.cache_capacity + 1) * sizeof *t->color_glyphs);
-    if (!t->cache_glyphs || !t->color_glyphs || GlyphCacheInit(&t->cache, options.cache_capacity) ||
-        GlyphCacheInit(&t->color_cache, options.cache_capacity)) {
-        FontTypeFree(t);
-        return FONT_OUT_OF_MEMORY;
-    }
-    GlyphCacheReset(&t->cache, 0);
-    GlyphCacheReset(&t->color_cache, 0);
     FontTypeClearMemo(t);
-    return FONT_OK;
-}
-
-static void
-FontTypeReleaseLoaded(loaded_font *l)
-{
-    if (l->release) {
-        l->release(l->bytes, l->len);
-    } else {
-        free(l->bytes);
-    }
-}
-
-static void
-FontTypeFreeFonts(type_context *t)
-{
-    for (size_t i = 0; i < t->lazy_len; i++) {
-        free(t->lazy_fonts[i].name);
-    }
-    for (size_t i = 0; i < t->owned_len; i++) {
-        FontTypeReleaseLoaded(&t->owned_fonts[i]);
-    }
-    t->lazy_len = 0;
-    t->owned_len = 0;
-}
-
-static void
-FontTypeFree(type_context *t)
-{
-    FontTypeFreeFonts(t);
-    free(t->faces);
-    free(t->lazy_fonts);
-    free(t->owned_fonts);
-    free(t->cache_glyphs);
-    free(t->color_glyphs);
-    GlyphCacheFree(&t->cache);
-    GlyphCacheFree(&t->color_cache);
-    GlyphAtlasFree(&t->atlas);
-    GlyphAtlasFree(&t->color_atlas);
-    memset(t, 0, sizeof *t);
+    return t;
 }
 
 static void
 FontTypeClearFonts(type_context *t)
 {
     t->faces_len = 0;
-    FontTypeFreeFonts(t);
+    t->lazy_len = 0;
+    ArenaRewind(&t->files, 0);
     t->has_primary = false;
     FontTypeClearMemo(t);
     t->bold = t->italic = t->bold_italic = -1;
-    FontTypeResetGlyphCaches(t);
     t->ascii_size = 0;
 }
 
@@ -1158,16 +1077,7 @@ FontTypeAddFont(type_context *t, const uint8_t *bytes, size_t len, face_options 
     if (rc) {
         return rc;
     }
-    if (t->faces_len == t->faces_cap) {
-        size_t cap = t->faces_cap ? t->faces_cap * 2 : 8;
-        face *p = realloc(t->faces, cap * sizeof *p);
-
-        if (!p) {
-            return FONT_OUT_OF_MEMORY;
-        }
-        t->faces = p;
-        t->faces_cap = cap;
-    }
+    ArenaGrow(&t->faces_memory, (t->faces_len + 1) * sizeof f);
     t->faces[t->faces_len++] = f;
     if (!t->has_primary) {
         t->has_primary = true;
@@ -1181,112 +1091,59 @@ FontTypeAddFont(type_context *t, const uint8_t *bytes, size_t len, face_options 
     return FONT_OK;
 }
 
-static int
-FontTypeAddOwnedFont(type_context *t, loaded_font loaded, face_options options, font_id *out)
-{
-    int rc;
-
-    if (t->owned_len == t->owned_cap) {
-        size_t cap = t->owned_cap ? t->owned_cap * 2 : 8;
-        loaded_font *p = realloc(t->owned_fonts, cap * sizeof *p);
-
-        if (!p) {
-            FontTypeReleaseLoaded(&loaded);
-            return FONT_OUT_OF_MEMORY;
-        }
-        t->owned_fonts = p;
-        t->owned_cap = cap;
-    }
-    options.index = loaded.index;
-    rc = FontTypeAddFont(t, loaded.bytes, loaded.len, options, out);
-    if (rc) {
-        FontTypeReleaseLoaded(&loaded);
-        return rc;
-    }
-    t->owned_fonts[t->owned_len++] = loaded;
-    return FONT_OK;
-}
-
-static int
+static void
 FontTypeAddLazyFont(type_context *t, str name, face_options options, bool exact, font_loader loader)
 {
     lazy_font lf = { .options = options, .exact = exact, .loader = loader };
 
+    if (!StrToCstr(name, lf.name, sizeof lf.name)) {
+        return; /* No font has such a name. */
+    }
     for (size_t i = 0; i < t->lazy_len; i++) {
         const lazy_font *l = &t->lazy_fonts[i];
 
-        if (StrEqNoCase((str){ l->name, l->name_len }, name) && l->options.style == options.style && l->exact == exact) {
-            return FONT_OK;
+        if (StrEqNoCase(StrCstr(l->name), name) && l->options.style == options.style && l->exact == exact) {
+            return;
         }
     }
-    if (t->lazy_len == t->lazy_cap) {
-        size_t cap = t->lazy_cap ? t->lazy_cap * 2 : 16;
-        lazy_font *p = realloc(t->lazy_fonts, cap * sizeof *p);
-
-        if (!p) {
-            return FONT_OUT_OF_MEMORY;
-        }
-        t->lazy_fonts = p;
-        t->lazy_cap = cap;
-    }
-    lf.name = StrDup(name);
-    if (!lf.name) {
-        return FONT_OUT_OF_MEMORY;
-    }
-    lf.name_len = name.len;
+    ArenaGrow(&t->lazy_memory, (t->lazy_len + 1) * sizeof lf);
     t->lazy_fonts[t->lazy_len++] = lf;
     FontTypeClearMemo(t);
-    return FONT_OK;
 }
 
-static int
-FontTypeLoadLazy(type_context *t, size_t index, bool *found, font_id *out)
+/* The font, loaded if it was not, or false. */
+static bool
+FontTypeLoadLazy(type_context *t, size_t index, font_id *out)
 {
     lazy_font *c = &t->lazy_fonts[index];
     loaded_font loaded = { 0 };
     face_options options = c->options;
-    int rc;
+    size_t before = t->files.used;
 
-    *found = false;
+    assert(index < t->lazy_len);
     if (c->attempted) {
-        *found = c->has_id;
         *out = c->id;
-        return FONT_OK;
-    }
-    rc = c->loader((str){ c->name, c->name_len }, options.style, c->exact, &loaded);
-    if (rc == FONT_OUT_OF_MEMORY) {
-        return rc;
+        return c->has_id;
     }
     c->attempted = true;
-    if (rc) {
-        return FONT_OK;
-    }
-    for (size_t i = 0; i < t->faces_len; i++) {
+    c->has_id = !c->loader(StrCstr(c->name), options.style, c->exact, &t->files, &loaded);
+    for (size_t i = 0; c->has_id && i < t->faces_len; i++) {
         const font *f = &t->faces[i].font;
 
         if (f->index == loaded.index && f->len == loaded.len && (f->bytes == loaded.bytes || !memcmp(f->bytes, loaded.bytes, loaded.len))) {
-            FontTypeReleaseLoaded(&loaded);
+            ArenaRewind(&t->files, before);
             FontTypeSelectStyleFace(t, t->faces[i].id, options.style);
-            c->has_id = true;
-            c->id = t->faces[i].id;
-            *found = true;
-            *out = c->id;
-            return FONT_OK;
+            *out = c->id = t->faces[i].id;
+            return true;
         }
     }
-    rc = FontTypeAddOwnedFont(t, loaded, options, out);
-    if (rc == FONT_OUT_OF_MEMORY) {
-        c->attempted = false;
-        return rc;
+    options.index = loaded.index;
+    c->has_id = c->has_id && !FontTypeAddFont(t, loaded.bytes, loaded.len, options, &c->id);
+    if (!c->has_id) {
+        ArenaRewind(&t->files, before);
     }
-    if (rc) {
-        return FONT_OK;
-    }
-    c = &t->lazy_fonts[index];
-    c->has_id = true;
-    c->id = *out;
-    *found = true;
-    return FONT_OK;
+    *out = c->id;
+    return c->has_id;
 }
 
 static size_t
@@ -1305,32 +1162,27 @@ FontTypeStyleFallbacks(font_style style, font_style out[3])
     return 0;
 }
 
-static int
+static void
 FontTypeLoadStyle(type_context *t, font_style style)
 {
     font_style wants[3];
     size_t n = FontTypeStyleFallbacks(style, wants);
 
     for (size_t k = 0; k < n; k++) {
-        int32_t *slot = FontTypeStyleSlot(t, wants[k]);
+        const int32_t *slot = FontTypeStyleSlot(t, wants[k]);
 
-        if (*slot >= 0) {
-            return FONT_OK;
-        }
-        for (size_t i = 0; i < t->lazy_len; i++) {
-            bool found;
+        assert(slot);
+        for (size_t i = 0; *slot < 0 && i < t->lazy_len; i++) {
             font_id id;
-            int rc;
 
-            if (t->lazy_fonts[i].options.style == wants[k] && (rc = FontTypeLoadLazy(t, i, &found, &id))) {
-                return rc;
+            if (t->lazy_fonts[i].options.style == wants[k]) {
+                FontTypeLoadLazy(t, i, &id);
             }
         }
         if (*slot >= 0) {
-            return FONT_OK;
+            return;
         }
     }
-    return FONT_OK;
 }
 
 static bool
@@ -1357,48 +1209,34 @@ FontTypeDrawableGlyph(const type_context *t, font_id id, uint32_t cp)
     uint16_t g = FontGlyphIndex(f, cp);
     bool space = cp == 0x20 || cp == 0xA0 || (cp >= 0x2000 && cp <= 0x200A) || cp == 0x202F || cp == 0x205F || cp == 0x3000;
 
+    assert(id < t->faces_len);
     return g && (space || FontHasDrawable(f, g)) ? g : 0;
 }
 
-static int
+static void
 FontTypeResolve(type_context *t, uint32_t cp, font_style style, font_id *id, uint16_t *gid)
 {
-    font_id styled;
-    int rc;
-
-    if (!t->has_primary) {
-        return FONT_INVALID;
+    assert(t->has_primary);
+    FontTypeLoadStyle(t, style);
+    if (FontTypeStyleFace(t, style, id) && (*gid = FontTypeDrawableGlyph(t, *id, cp))) {
+        return;
     }
-    if ((rc = FontTypeLoadStyle(t, style))) {
-        return rc;
-    }
-    if (FontTypeStyleFace(t, style, &styled) && (*gid = FontTypeDrawableGlyph(t, styled, cp))) {
-        *id = styled;
-        return FONT_OK;
-    }
-    if ((*gid = FontTypeDrawableGlyph(t, t->primary, cp))) {
-        *id = t->primary;
-        return FONT_OK;
+    *id = t->primary;
+    if ((*gid = FontTypeDrawableGlyph(t, *id, cp))) {
+        return;
     }
     for (size_t i = 0; i < t->lazy_len; i++) {
         const lazy_font *l = &t->lazy_fonts[i];
-        bool found;
-        font_id lid;
 
         if (l->options.style || (l->options.emoji_only && !UnicodeEastAsianIsEmoji(cp))) {
             continue;
         }
-        if ((rc = FontTypeLoadLazy(t, i, &found, &lid))) {
-            return rc;
-        }
-        if (found && (*gid = FontTypeDrawableGlyph(t, lid, cp))) {
-            *id = lid;
-            return FONT_OK;
+        if (FontTypeLoadLazy(t, i, id) && (*gid = FontTypeDrawableGlyph(t, *id, cp))) {
+            return;
         }
     }
     *id = t->primary;
     *gid = 0;
-    return FONT_OK;
 }
 
 static inline uint32_t
@@ -1407,23 +1245,19 @@ FontTypeStyleFlags(font_style style)
     return style & (FONT_STYLE_BOLD | FONT_STYLE_ITALIC);
 }
 
-static int
+static void
 FontTypeResolveMemo(type_context *t, uint32_t cp, font_style style, font_id *id, uint16_t *gid)
 {
     uint32_t key = cp | FontTypeStyleFlags(style) << 21;
     type_memo *e = &t->resolve_memo[(key * 0x9E3779B1u) >> 20];
-    int rc;
 
-    if (e->key == key) {
-        *id = e->id;
-        *gid = e->gid;
-        return FONT_OK;
+    if (e->key != key) {
+        FontTypeResolve(t, cp, style, id, gid);
+        *e = (type_memo){ key, *id, *gid }; /* What it loaded may have cleared the memo. */
+        return;
     }
-    if ((rc = FontTypeResolve(t, cp, style, id, gid))) {
-        return rc;
-    }
-    *e = (type_memo){ key, *id, *gid };
-    return FONT_OK;
+    *id = e->id;
+    *gid = e->gid;
 }
 
 static inline uint64_t
@@ -1439,38 +1273,52 @@ FontTypeLayout(type_context *t, uint16_t size_u)
     font_metrics m = FontMetrics(primary, size_u);
     uint16_t gid = FontGlyphIndex(primary, 'M'), adv;
     float cell_w = ceilf((float)size_u * 0.6f), line = ceilf(m.ascender - m.descender + m.line_gap);
-    uint32_t margin = (size_u + 1u) / 2, tile_w, tile_h, area, fit, mono, color;
-    uint64_t budget = (uint64_t)t->options.atlas_width * t->options.atlas_height;
+    uint32_t margin = (size_u + 1u) / 2, tile_w, tile_h, fit;
+    glyph_cache_params mono, color;
+    glyph_atlas_params atlas;
+    uint64_t budget = (uint64_t)t->options.atlas_width * t->options.atlas_height, area;
 
     if (gid && !FontAdvanceWidth(primary, gid, &adv)) {
         cell_w = ceilf((float)adv * FontUnitPixels(primary, size_u));
     }
-    tile_w = 2 * (uint32_t)(cell_w < 1 ? 1 : cell_w) + margin;
-    tile_h = (uint32_t)(line < 1 ? 1 : line) + margin;
-    area = tile_w * tile_h;
+    tile_w = 2 * (uint32_t)MAX(cell_w, 1) + margin;
+    tile_h = (uint32_t)MAX(line, 1) + margin;
+    area = (uint64_t)tile_w * tile_h;
     fit = budget / area > TYPE_FIXED_N ? (uint32_t)(budget / area - TYPE_FIXED_N) : 0;
-    mono = fit < TYPE_MIN_MONO_TILES ? TYPE_MIN_MONO_TILES : fit;
-    mono = mono < t->options.cache_capacity ? mono : t->options.cache_capacity;
-    color = fit < TYPE_MIN_COLOR_TILES ? TYPE_MIN_COLOR_TILES : fit;
-    color = color < t->options.cache_capacity ? color : t->options.cache_capacity;
-    if (!GlyphAtlasLayout(&t->atlas, tile_w, tile_h, TYPE_FIXED_N + mono)) {
-        return FONT_OUT_OF_MEMORY;
+    mono.capacity = MAX(fit, TYPE_MIN_MONO_TILES);
+    mono.capacity = MIN(mono.capacity, t->options.cache_capacity);
+    color.capacity = MAX(fit, TYPE_MIN_COLOR_TILES);
+    color.capacity = MIN(color.capacity, t->options.cache_capacity);
+    atlas = (glyph_atlas_params){ .pixel_size = 1, .tile_w = tile_w, .tile_h = tile_h, .tiles = TYPE_FIXED_N + mono.capacity };
+    if (GlyphAtlasMemory(atlas) == SIZE_MAX) {
+        return FONT_INVALID;
     }
-    t->color_atlas.tile_count = 0;
-    GlyphCacheReset(&t->cache, mono);
-    GlyphCacheReset(&t->color_cache, color);
+    ArenaRewind(&t->glyphs, 0);
+    t->cache = GlyphCachePlaceInMemory(mono, ArenaPush(&t->glyphs, GlyphCacheMemory(mono)));
+    t->color_cache = GlyphCachePlaceInMemory(color, ArenaPush(&t->glyphs, GlyphCacheMemory(color)));
+    t->cache_glyphs = ArenaPush(&t->glyphs, (mono.capacity + 1) * sizeof *t->cache_glyphs);
+    t->color_glyphs = ArenaPush(&t->glyphs, (color.capacity + 1) * sizeof *t->color_glyphs);
+    t->atlas = GlyphAtlasPlaceInMemory(atlas, ArenaPush(&t->glyphs, GlyphAtlasMemory(atlas)));
+    t->color_atlas = NULL;
     return FONT_OK;
 }
 
 static bool
 FontTypeColorReady(type_context *t)
 {
-    glyph_atlas *c = &t->color_atlas;
+    glyph_atlas_params params = {
+        .pixel_size = 4,
+        .tile_w = t->atlas->tile_w,
+        .tile_h = t->atlas->tile_h,
+        .tiles = TYPE_FIXED_N + t->color_cache->capacity,
+    };
 
-    if (c->tile_count && c->tile_w == t->atlas.tile_w && c->tile_h == t->atlas.tile_h) {
-        return true;
+    size_t size = GlyphAtlasMemory(params);
+
+    if (!t->color_atlas && size != SIZE_MAX) {
+        t->color_atlas = GlyphAtlasPlaceInMemory(params, ArenaPush(&t->glyphs, size));
     }
-    return GlyphAtlasLayout(c, t->atlas.tile_w, t->atlas.tile_h, TYPE_FIXED_N + t->color_cache.capacity);
+    return t->color_atlas != NULL;
 }
 
 static glyph
@@ -1488,8 +1336,8 @@ FontTypeGlyphOf(font_id id, uint16_t gid, const glyph_bitmap *b, const glyph_atl
 
     if (b->width && b->height) {
         GlyphAtlasTile(a, tile, &x, &y);
-        g.width = (uint16_t)(b->width < a->tile_w ? b->width : a->tile_w);
-        g.height = (uint16_t)(b->height < a->tile_h ? b->height : a->tile_h);
+        g.width = (uint16_t)MIN(b->width, a->tile_w);
+        g.height = (uint16_t)MIN(b->height, a->tile_h);
         g.atlas_x = (uint16_t)x;
         g.atlas_y = (uint16_t)y;
     }
@@ -1505,50 +1353,44 @@ FontTypeRasterizeAt(type_context *t, font_id id, uint16_t gid, uint16_t size_u, 
     uint32_t slot, tile;
     int rc;
 
+    assert(id < t->faces_len && fixed < TYPE_FIXED_N);
     t->stats.misses++;
     if (!FontIsColorGlyph(f, gid)) {
-        slot = fixed >= 0 ? 0 : GlyphCacheInsert(&t->cache, key);
+        slot = fixed >= 0 ? 0 : GlyphCacheInsert(t->cache, key);
         tile = fixed >= 0 ? (uint32_t)fixed : TYPE_FIXED_N + slot - 1;
-        rc = FontRasterizeInto(f, gid, size_u, GlyphAtlasTilePixels(&t->atlas, tile), t->atlas.width,
-                               (uint16_t)t->atlas.tile_w, (uint16_t)t->atlas.tile_h, &b);
+        rc = FontRasterizeInto(f, gid, size_u, GlyphAtlasTilePixels(t->atlas, tile), t->atlas->width,
+                               (uint16_t)t->atlas->tile_w, (uint16_t)t->atlas->tile_h, &t->scratch, &b);
         if (rc) {
             return rc;
         }
-        if (b.pixels) {
-            GlyphAtlasStore(&t->atlas, tile, b.pixels, b.width, b.width < t->atlas.tile_w ? b.width : t->atlas.tile_w,
-                            b.height < t->atlas.tile_h ? b.height : t->atlas.tile_h);
-            free(b.pixels);
-        }
-        *out = FontTypeGlyphOf(id, gid, &b, &t->atlas, tile);
+        assert(!b.pixels); /* It is in the atlas already. */
+        *out = FontTypeGlyphOf(id, gid, &b, t->atlas, tile);
         if (fixed < 0) {
             t->cache_glyphs[slot] = *out;
         }
         return FONT_OK;
     }
-    if ((rc = FontRasterize(f, gid, size_u, &b))) {
-        return rc;
+    rc = FontRasterize(f, gid, size_u, &t->scratch, &b);
+    if (!rc && b.color && !FontTypeColorReady(t)) {
+        rc = FONT_OUT_OF_MEMORY;
     }
-    if (b.color && !FontTypeColorReady(t)) {
-        free(b.pixels);
-        return FONT_OUT_OF_MEMORY;
-    }
-    {
-        glyph_cache *cache = b.color ? &t->color_cache : &t->cache;
-        glyph_atlas *atlas = b.color ? &t->color_atlas : &t->atlas;
+    if (!rc) {
+        glyph_cache *cache = b.color ? t->color_cache : t->cache;
+        glyph_atlas *atlas = b.color ? t->color_atlas : t->atlas;
 
         slot = fixed >= 0 ? 0 : GlyphCacheInsert(cache, key);
         tile = fixed >= 0 ? (uint32_t)fixed : TYPE_FIXED_N + slot - 1;
         if (b.pixels) {
-            GlyphAtlasStore(atlas, tile, b.pixels, b.width, b.width < atlas->tile_w ? b.width : atlas->tile_w,
+            GlyphAtlasStore(atlas, tile, b.pixels, b.width, MIN(b.width, atlas->tile_w),
                             b.height < atlas->tile_h ? b.height : atlas->tile_h);
-            free(b.pixels);
         }
         *out = FontTypeGlyphOf(id, gid, &b, atlas, tile);
         if (fixed < 0) {
             (b.color ? t->color_glyphs : t->cache_glyphs)[slot] = *out;
         }
     }
-    return FONT_OK;
+    ArenaRewind(&t->scratch, 0);
+    return rc;
 }
 
 static int
@@ -1568,9 +1410,11 @@ FontTypeRasterizeFixed(type_context *t, uint32_t cp, int slot)
 {
     font_id id;
     uint16_t gid;
-    int rc = FontTypeResolve(t, cp, 0, &id, &gid);
+    int rc;
 
-    if (!rc && !(rc = FontTypeRasterizeAt(t, id, gid, t->ascii_size, 0, slot, &t->fixed[slot]))) {
+    assert(slot >= 0 && slot < TYPE_FIXED_N);
+    FontTypeResolve(t, cp, 0, &id, &gid);
+    if (!(rc = FontTypeRasterizeAt(t, id, gid, t->ascii_size, 0, slot, &t->fixed[slot]))) {
         t->fixed_set[slot] = true;
     }
     return rc;
@@ -1581,9 +1425,7 @@ FontTypeWarmAscii(type_context *t)
 {
     int rc;
 
-    if (!t->has_primary || !t->ascii_size) {
-        return FONT_OK;
-    }
+    assert(t->has_primary && t->ascii_size);
     for (uint32_t cp = TYPE_ASCII_LO; cp <= TYPE_ASCII_HI; cp++) {
         if (!t->fixed_set[cp - TYPE_ASCII_LO] && (rc = FontTypeRasterizeFixed(t, cp, (int)(cp - TYPE_ASCII_LO)))) {
             return rc;
@@ -1592,19 +1434,12 @@ FontTypeWarmAscii(type_context *t)
     return FONT_OK;
 }
 
-static void
-FontTypeClearAtlas(type_context *t)
-{
-    FontTypeResetGlyphCaches(t);
-    FontTypeWarmAscii(t);
-}
-
 static inline uint16_t
 FontTypeSize(float size_px)
 {
     float r = roundf(size_px);
 
-    return (uint16_t)(r < 1 ? 1 : r > UINT16_MAX ? UINT16_MAX : r);
+    return (uint16_t)CLAMP(r, 1, UINT16_MAX);
 }
 
 static int
@@ -1627,16 +1462,25 @@ FontTypeEnsureSize(type_context *t, uint16_t size_u)
     return FontTypeWarmAscii(t);
 }
 
+static void
+FontTypeClearAtlas(type_context *t)
+{
+    uint16_t size_u = t->ascii_size;
+
+    t->ascii_size = 0;
+    FontTypeEnsureSize(t, size_u);
+}
+
 static inline bool
 FontTypeCached(type_context *t, uint64_t key, glyph *out)
 {
-    uint32_t slot = GlyphCacheLookup(&t->cache, key);
+    uint32_t slot = GlyphCacheLookup(t->cache, key);
 
     if (slot) {
         *out = t->cache_glyphs[slot];
         return true;
     }
-    slot = GlyphCacheLookup(&t->color_cache, key);
+    slot = GlyphCacheLookup(t->color_cache, key);
     if (slot) {
         *out = t->color_glyphs[slot];
         return true;
@@ -1663,7 +1507,8 @@ FontTypePeekGlyph(type_context *t, uint32_t cp, float size_px, font_style style,
         *out = t->fixed[fixed];
         return t->fixed_set[fixed];
     }
-    return !FontTypeResolveMemo(t, cp, style, &id, &gid) && FontTypeCached(t, FontTypeCacheKey(id, gid, size_u, style), out);
+    FontTypeResolveMemo(t, cp, style, &id, &gid);
+    return FontTypeCached(t, FontTypeCacheKey(id, gid, size_u, style), out);
 }
 
 static int
@@ -1692,9 +1537,7 @@ FontTypeGlyph(type_context *t, uint32_t cp, float size_px, font_style style, gly
         *out = t->fixed[fixed];
         return FONT_OK;
     }
-    if ((rc = FontTypeResolveMemo(t, cp, style, &id, &gid))) {
-        return rc;
-    }
+    FontTypeResolveMemo(t, cp, style, &id, &gid);
     key = FontTypeCacheKey(id, gid, size_u, style);
     if (FontTypeCached(t, key, out)) {
         t->stats.hits++;
@@ -1718,7 +1561,6 @@ FontTypeEmojiGlyphFor(type_context *t, uint32_t cp, float size_px, glyph *out)
         return false;
     }
     for (size_t i = 0; i < t->lazy_len; i++) {
-        bool found;
         font_id id;
         uint16_t gid;
         uint64_t key;
@@ -1726,10 +1568,7 @@ FontTypeEmojiGlyphFor(type_context *t, uint32_t cp, float size_px, glyph *out)
         if (!t->lazy_fonts[i].options.emoji_only) {
             continue;
         }
-        if (FontTypeLoadLazy(t, i, &found, &id)) {
-            return false;
-        }
-        if (!found || !(gid = FontTypeDrawableGlyph(t, id, cp))) {
+        if (!FontTypeLoadLazy(t, i, &id) || !(gid = FontTypeDrawableGlyph(t, id, cp))) {
             continue;
         }
         key = FontTypeCacheKey(id, gid, size_u, 0);
@@ -1768,37 +1607,30 @@ FontTypeCellMetrics(type_context *t, float size_px, cell_metrics *out)
     return true;
 }
 
-static void
-FontFileFree(fontfile *f)
-{
-    free(f->bytes);
-    *f = (fontfile){ 0 };
-}
-
 static int
-FontFileRead(str path, fontfile *out)
+FontFileRead(str path, arena *files, loaded_font *out)
 {
     char z[SPAWN_PATH_MAX];
 
-    *out = (fontfile){ 0 };
+    *out = (loaded_font){ 0 };
     if (!StrToCstr(path, z, sizeof z)) {
         return FONT_INVALID;
     }
-    out->bytes = PlatformFileRead(z, FONTFILE_MAX_BYTES, &out->len);
+    out->bytes = PlatformFileRead(files, z, FONTFILE_MAX_BYTES, &out->len);
     return out->bytes ? FONT_OK : FONT_NOT_FOUND;
 }
 
 static int
-FontFileNative(const str *family, font_style style, bool exact, fontfile *out)
+FontFileNative(const str *family, font_style style, bool exact, arena *files, loaded_font *out)
 {
-    char name[256];
+    char name[TYPE_NAME_MAX];
 
-    *out = (fontfile){ 0 };
+    *out = (loaded_font){ 0 };
     if (family && !StrToCstr(*family, name, sizeof name)) {
         return FONT_INVALID;
     }
-    out->bytes = PlatformFontLoad(family ? name : NULL, style & FONT_STYLE_BOLD, style & FONT_STYLE_ITALIC, exact,
-                                  FONTFILE_MAX_BYTES, &out->len, &out->index);
+    out->bytes = PlatformFontLoad(files, family ? name : NULL, style & FONT_STYLE_BOLD, style & FONT_STYLE_ITALIC,
+                                  exact, FONTFILE_MAX_BYTES, &out->len, &out->index);
     return out->bytes ? FONT_OK : FONT_NOT_FOUND;
 }
 
@@ -1830,17 +1662,11 @@ FontSourceFallbacks(size_t *len)
 }
 
 static int
-FontSourceLoadFamily(str family, font_style style, bool exact, loaded_font *out)
+FontSourceLoadFamily(str family, font_style style, bool exact, arena *files, loaded_font *out)
 {
     bool system = !exact && StrEq(family, STR(FONTSOURCE_DEFAULT_FAMILY));
-    fontfile file;
-    int rc = FontFileNative(system ? NULL : &family, style, exact, &file);
 
-    if (rc) {
-        return rc;
-    }
-    *out = (loaded_font){ .bytes = file.bytes, .len = file.len, .index = file.index };
-    return FONT_OK;
+    return FontFileNative(system ? NULL : &family, style, exact, files, out);
 }
 
 static int
@@ -1854,38 +1680,24 @@ FontSourceBind(type_context *t, font_request request)
     int rc;
 
     FontTypeClearFonts(t);
-    if (request.file) {
-        fontfile file;
-
-        if ((rc = FontFileRead(*request.file, &file))) {
-            return rc;
-        }
-        primary = (loaded_font){ .bytes = file.bytes, .len = file.len };
-    } else if ((rc = FontSourceLoadFamily(family, 0, false, &primary))) {
-        return rc;
-    }
-    if ((rc = FontTypeAddOwnedFont(t, primary, (face_options){ 0 }, NULL))) {
+    rc = request.file ? FontFileRead(*request.file, &t->files, &primary)
+                      : FontSourceLoadFamily(family, 0, false, &t->files, &primary);
+    if (rc || (rc = FontTypeAddFont(t, primary.bytes, primary.len, (face_options){ .index = primary.index }, NULL))) {
         return rc;
     }
     if (!request.file) {
         for (size_t i = 0; i < 3; i++) {
-            if ((rc = FontTypeAddLazyFont(t, family, (face_options){ .style = styles[i] }, false, FontSourceLoadFamily))) {
-                return rc;
-            }
+            FontTypeAddLazyFont(t, family, (face_options){ .style = styles[i] }, false, FontSourceLoadFamily);
         }
     }
     for (size_t i = 0; i < request.fallbacks_len; i++) {
-        if ((rc = FontTypeAddLazyFont(t, request.fallbacks[i], (face_options){ 0 }, true, FontSourceLoadFamily))) {
-            return rc;
-        }
+        FontTypeAddLazyFont(t, request.fallbacks[i], (face_options){ 0 }, true, FontSourceLoadFamily);
     }
     builtin = FontSourceFallbacks(&builtin_len);
     for (size_t i = 0; i < builtin_len; i++) {
         face_options o = { .emoji_only = builtin[i].emoji_only };
 
-        if ((rc = FontTypeAddLazyFont(t, StrCstr(builtin[i].name), o, true, FontSourceLoadFamily))) {
-            return rc;
-        }
+        FontTypeAddLazyFont(t, StrCstr(builtin[i].name), o, true, FontSourceLoadFamily);
     }
     return FONT_OK;
 }

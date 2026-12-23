@@ -1,5 +1,6 @@
 #include "platform.h"
 
+#include <assert.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -114,6 +115,18 @@ LinuxQueuePush(linux_queue *q, event ev)
     q->len++;
 }
 
+/* Before all that is queued. */
+static void
+LinuxQueuePushFront(linux_queue *q, event ev)
+{
+    if (q->len == LINUX_QUEUE) {
+        return;
+    }
+    q->head = (q->head + LINUX_QUEUE - 1) % LINUX_QUEUE;
+    q->e[q->head] = ev;
+    q->len++;
+}
+
 static bool
 LinuxQueuePop(linux_queue *q, event *ev)
 {
@@ -135,7 +148,7 @@ LinuxQueueText(linux_queue *q, const char *text, size_t n)
         return;
     }
     while (n) {
-        size_t take = n < sizeof ev.text - 1 ? n : sizeof ev.text - 1;
+        size_t take = MIN(n, sizeof ev.text - 1);
 
         while (take < n && take && ((uint8_t)text[take] & 0xC0) == 0x80) {
             take--;
@@ -249,19 +262,19 @@ LinuxSleepMs(int ms)
 /* What this process put on the clipboard and the primary selection. */
 static str_buf linux_clip[2];
 
-/* Hand pasted text (malloc'd, taken over) to the window. */
+/* The text pasted is next, so that no other paste can replace it before, and what was
+   typed after stays after. */
 static void
-LinuxPushPaste(window *w, linux_queue *q, char *text, size_t len)
+LinuxPushPaste(window *w, linux_queue *q)
 {
-    event ev;
+    LinuxQueuePushFront(q, (event){ .kind = EVENT_PASTE, .paste = StrBufView(&w->paste) });
+}
 
-    free(w->paste);
-    w->paste = text;
-    w->paste_len = len;
-    memset(&ev, 0, sizeof ev);
-    ev.kind = EVENT_PASTE;
-    ev.paste = (str){ text, len };
-    LinuxQueuePush(q, ev);
+static void
+LinuxResizeFb(window *w, uint32_t width, uint32_t height)
+{
+    ArenaRewind(&w->fb_memory, 0);
+    w->fb = (framebuffer){ ArenaPush(&w->fb_memory, (size_t)width * height * sizeof *w->fb.pixels), width, height, width };
 }
 
 #include "platform_linux_x11.c"
@@ -306,8 +319,9 @@ PlatformQuit(void)
         X11Quit();
     }
     linux_kind = LINUX_BACKEND_NONE;
-    StrBufFree(&linux_clip[CLIPBOARD_CLIPBOARD]);
-    StrBufFree(&linux_clip[CLIPBOARD_PRIMARY]);
+    ArenaRelease(&linux_clip[CLIPBOARD_CLIPBOARD].memory);
+    ArenaRelease(&linux_clip[CLIPBOARD_PRIMARY].memory);
+    memset(linux_clip, 0, sizeof linux_clip);
 }
 
 static uint64_t
@@ -320,14 +334,15 @@ PlatformTime(void)
 }
 
 static uint8_t *
-PlatformMirrorMap(size_t size)
+PlatformMirrorMap(size_t size, size_t mirrored)
 {
     long page = sysconf(_SC_PAGESIZE);
     uint8_t *base;
     void *lo, *hi;
     int fd;
 
-    if (!size || size % LINUX_MIRROR_GRAIN || (page > 0 && size % (size_t)page)) {
+    if (!mirrored || mirrored > size || (size | mirrored) % LINUX_MIRROR_GRAIN ||
+        (page > 0 && (size | mirrored) % (size_t)page)) {
         return NULL;
     }
     fd = (int)syscall(SYS_memfd_create, "velocitty-ring", LINUX_MFD_CLOEXEC);
@@ -338,34 +353,61 @@ PlatformMirrorMap(size_t size)
         close(fd);
         return NULL;
     }
-    base = mmap(NULL, 2 * size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    base = mmap(NULL, size + mirrored, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) {
         close(fd);
         return NULL;
     }
     lo = mmap(base, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
-    hi = mmap(base + size, size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, 0);
+    hi = mmap(base + size, mirrored, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd, (off_t)(size - mirrored));
     close(fd);
     if (lo == MAP_FAILED || hi == MAP_FAILED) {
-        munmap(base, 2 * size);
+        munmap(base, size + mirrored);
         return NULL;
     }
     return base;
 }
 
 static void
-PlatformMirrorUnmap(uint8_t *p, size_t size)
+PlatformMirrorUnmap(uint8_t *p, size_t size, size_t mirrored)
 {
-    if (p) {
-        munmap(p, 2 * size);
+    munmap(p, size + mirrored);
+}
+
+static void
+PlatformFatal(const char *why)
+{
+    PlatformDiagnosticsReport("%s", why);
+    _exit(1);
+}
+
+static uint8_t *
+PlatformMemoryReserve(size_t size)
+{
+    void *p = mmap(NULL, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static bool
+PlatformMemoryCommit(uint8_t *p, size_t size)
+{
+    return !mprotect(p, size, PROT_READ | PROT_WRITE);
+}
+
+static void
+PlatformMemoryDecommit(uint8_t *p, size_t size)
+{
+    if (size && mmap(p, size, PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+        PlatformFatal("out of memory");
     }
 }
 
-struct platform_thread {
-    pthread_t handle;
-    void (*fn)(void *arg);
-    void *arg;
-};
+static void
+PlatformMemoryRelease(uint8_t *p, size_t size)
+{
+    munmap(p, size);
+}
 
 static void *
 LinuxThreadMain(void *param)
@@ -376,28 +418,28 @@ LinuxThreadMain(void *param)
     return NULL;
 }
 
-static platform_thread *
-PlatformThreadStart(void (*fn)(void *arg), void *arg)
+static bool
+PlatformThreadStart(platform_thread *t, void (*fn)(void *arg), void *arg)
 {
-    platform_thread *t = malloc(sizeof *t);
+    pthread_t handle;
 
-    if (!t) {
-        return NULL;
+    assert(!t->fn);
+    *t = (platform_thread){ .fn = fn, .arg = arg };
+    if (pthread_create(&handle, NULL, LinuxThreadMain, t)) {
+        t->fn = NULL;
+        return false;
     }
-    t->fn = fn;
-    t->arg = arg;
-    if (pthread_create(&t->handle, NULL, LinuxThreadMain, t)) {
-        free(t);
-        return NULL;
-    }
-    return t;
+    t->handle = (void *)handle;
+    return true;
 }
 
 static void
 PlatformThreadJoin(platform_thread *t)
 {
-    pthread_join(t->handle, NULL);
-    free(t);
+    if (t->fn) {
+        pthread_join((pthread_t)t->handle, NULL);
+        *t = (platform_thread){ 0 };
+    }
 }
 
 static void
@@ -407,40 +449,31 @@ PlatformThreadYield(void)
 }
 
 static uint8_t *
-LinuxReadRegular(int fd, size_t max, size_t *len)
+LinuxReadRegular(arena *a, int fd, size_t max, size_t *len)
 {
     struct stat st;
     uint8_t *data;
-    size_t n = 0, cap;
+    size_t n = 0, start = a->used, cap = 0;
 
     if (fstat(fd, &st) || !S_ISREG(st.st_mode) || (uint64_t)st.st_size > max) {
         return NULL;
     }
-    cap = (size_t)st.st_size + 1;
-    data = malloc(cap);
+    data = ArenaTryPush(a, (size_t)st.st_size + 1);
     if (!data) {
         return NULL;
     }
     for (;;) {
         ssize_t got;
 
-        if (n == cap) {
-            size_t next = cap > max / 2 ? max + 1 : cap * 2;
-            uint8_t *grown = n > max ? NULL : realloc(data, next);
-
-            if (!grown) {
-                free(data);
-                return NULL;
-            }
-            data = grown;
-            cap = next;
+        if (n == cap && !ArenaTryGrow(a, start + MAX(cap * 2, 1))) {
+            return NULL;
         }
+        cap = a->used - start;
         got = read(fd, data + n, cap - n);
         if (got < 0 && errno == EINTR) {
             continue;
         }
         if (got < 0) {
-            free(data);
             return NULL;
         }
         if (!got) {
@@ -448,20 +481,15 @@ LinuxReadRegular(int fd, size_t max, size_t *len)
         }
         n += (size_t)got;
         if (n > max) {
-            free(data);
             return NULL;
         }
     }
     *len = n;
-    if (!n) {
-        free(data);
-        return NULL;
-    }
-    return data;
+    return n ? data : NULL;
 }
 
 static uint8_t *
-PlatformFileRead(const char *path, size_t max, size_t *len)
+PlatformFileRead(arena *a, const char *path, size_t max, size_t *len)
 {
     uint8_t *data;
     int fd;
@@ -473,7 +501,7 @@ PlatformFileRead(const char *path, size_t max, size_t *len)
     if (fd < 0) {
         return NULL;
     }
-    data = LinuxReadRegular(fd, max, len);
+    data = LinuxReadRegular(a, fd, max, len);
     close(fd);
     return data;
 }
@@ -491,14 +519,15 @@ LinuxTempParent(str dir, str path)
 }
 
 static uint8_t *
-PlatformFileTakeTemp(const char *path, const char *marker, size_t max, size_t *len)
+PlatformFileTakeTemp(arena *a, const char *path, const char *marker, size_t max, size_t *len)
 {
     char tmpdir[SPAWN_PATH_MAX];
-    str p = StrCstr(path ? path : "");
-    str dir, base;
+    str p, dir, base;
     uint8_t *data;
     int fd;
 
+    assert(path && marker);
+    p = StrCstr(path);
     base = StrFindLast(p, '/') == STR_NPOS ? p : StrDrop(p, StrFindLast(p, '/') + 1);
     if (StrFindStr(base, StrCstr(marker)) == STR_NPOS) {
         return NULL;
@@ -511,7 +540,7 @@ PlatformFileTakeTemp(const char *path, const char *marker, size_t max, size_t *l
     if (fd < 0) {
         return NULL;
     }
-    data = LinuxReadRegular(fd, max, len);
+    data = LinuxReadRegular(a, fd, max, len);
     close(fd);
     if (data) {
         unlink(path);
@@ -537,7 +566,7 @@ PlatformFileStamp(const char *path)
         return 0;
     }
     mtime = (uint64_t)st.st_mtim.tv_sec * 1000000000u + (uint64_t)st.st_mtim.tv_nsec;
-    return mtime * 0x9e3779b97f4a7c15ull ^ (uint64_t)st.st_size;
+    return NumHash(NumHash(0, mtime), (uint64_t)st.st_size);
 }
 
 static void
@@ -604,7 +633,7 @@ LinuxFontFamilyIs(const fc_pattern *match, const char *family)
 }
 
 static uint8_t *
-PlatformFontLoad(const char *family, bool bold, bool italic, bool exact, size_t max, size_t *len, uint32_t *index)
+PlatformFontLoad(arena *a, const char *family, bool bold, bool italic, bool exact, size_t max, size_t *len, uint32_t *index)
 {
     char pattern[LINUX_PATTERN_MAX], path[SPAWN_PATH_MAX];
     fc_pattern *pat, *match = NULL;
@@ -641,7 +670,7 @@ PlatformFontLoad(const char *family, bool bold, bool italic, bool exact, size_t 
     if (!file || (fd = open(path, O_RDONLY | O_CLOEXEC)) < 0) {
         return NULL;
     }
-    data = LinuxReadRegular(fd, max, len);
+    data = LinuxReadRegular(a, fd, max, len);
     close(fd);
     /* Fontconfig packs a variable font's named instance in the upper bits. */
     *index = data ? (uint32_t)face & 0xFFFF : 0;
@@ -686,7 +715,7 @@ PlatformDiagnosticsReport(const char *fmt, ...)
     if (n < 0) {
         return;
     }
-    n = n < (int)sizeof msg - 3 ? n : (int)sizeof msg - 3;
+    n = MIN(n, (int)sizeof msg - 3);
     if (platform_diag_visible < 0) {
         fprintf(stderr, "velocitty: %.*s\n", n, msg);
     }
@@ -845,9 +874,9 @@ LinuxEnvNamed(const char *entry, const char *const *names)
 }
 
 /* The child's environment: ours, with what it says about the terminal
- * replaced. One allocation holds the array and the strings added. */
+ * replaced. */
 static char **
-LinuxChildEnv(spawn_options spawn)
+LinuxChildEnv(arena *a, spawn_options spawn)
 {
     static const char *const replaced[] = { "TERM", "COLORTERM", "TERM_PROGRAM", "KITTY_WINDOW_ID", "KITTY_LISTEN_ON",
                                             "COLUMNS", "LINES", NULL };
@@ -865,11 +894,8 @@ LinuxChildEnv(spawn_options spawn)
     for (size_t i = 0; i < nvars; i++) {
         bytes += strlen(vars[i]) + 1;
     }
-    envp = malloc((count + nvars + 1) * sizeof *envp + bytes);
-    if (!envp) {
-        return NULL;
-    }
-    text = (char *)(envp + count + nvars + 1);
+    envp = ArenaPush(a, (count + nvars + 1) * sizeof *envp);
+    text = ArenaPush(a, bytes);
     count = 0;
     for (char **e = environ; e && *e; e++) {
         if (!LinuxEnvNamed(*e, replaced)) {
@@ -952,8 +978,9 @@ PlatformPtyOpen(pty *p, dimensions dims, spawn_options spawn)
     int master, tty;
     pid_t pid;
 
-    memset(p, 0, sizeof *p);
-    p->fd = PLATFORM_HANDLE_INVALID;
+    assert(p->pid <= 0);
+    *p = (pty){ .memory = p->memory, .fd = PLATFORM_HANDLE_INVALID };
+    ArenaRewind(&p->memory, 0);
     if (!argv || !argv[0]) {
         LinuxShell(shell);
         argv = fallback;
@@ -962,17 +989,13 @@ PlatformPtyOpen(pty *p, dimensions dims, spawn_options spawn)
     if (!file || (spawn.cwd && (stat(spawn.cwd, &st) || !S_ISDIR(st.st_mode)))) {
         return -1;
     }
-    envp = LinuxChildEnv(spawn);
-    if (!envp) {
-        return -1;
-    }
+    envp = LinuxChildEnv(&p->memory, spawn);
     memset(&ws, 0, sizeof ws);
     ws.ws_col = dims.cols ? dims.cols : 80;
     ws.ws_row = dims.rows ? dims.rows : 24;
     ws.ws_xpixel = dims.px_w;
     ws.ws_ypixel = dims.px_h;
     if (openpty(&master, &tty, NULL, NULL, &ws)) {
-        free(envp);
         return -1;
     }
     LinuxCloexec(master, true);
@@ -983,7 +1006,7 @@ PlatformPtyOpen(pty *p, dimensions dims, spawn_options spawn)
         LinuxPtyChild(tty, file, argv, spawn.cwd, envp);
     }
     close(tty);
-    free(envp);
+    ArenaRewind(&p->memory, 0);
     if (pid < 0) {
         close(master);
         return -1;
@@ -1014,9 +1037,7 @@ PlatformPtyClose(pty *p)
             waitpid(p->pid, NULL, 0);
         }
     }
-    free(p->pending);
-    memset(p, 0, sizeof *p);
-    p->fd = PLATFORM_HANDLE_INVALID;
+    *p = (pty){ .memory = p->memory, .fd = PLATFORM_HANDLE_INVALID };
 }
 
 static platform_handle
@@ -1028,8 +1049,9 @@ PlatformPtyFd(const pty *p)
 static void
 PlatformPtyFlush(pty *p)
 {
+    assert(p->pending_offset <= p->pending_len && p->pending_len <= p->memory.used);
     while (p->fd >= 0 && p->pending_offset < p->pending_len) {
-        ssize_t n = write(p->fd, p->pending + p->pending_offset, p->pending_len - p->pending_offset);
+        ssize_t n = write(p->fd, p->memory.base + p->pending_offset, p->pending_len - p->pending_offset);
 
         if (n > 0) {
             p->pending_offset += (size_t)n;
@@ -1043,6 +1065,7 @@ PlatformPtyFlush(pty *p)
         }
         break;
     }
+    ArenaRewind(&p->memory, 0);
     p->pending_len = 0;
     p->pending_offset = 0;
 }
@@ -1056,25 +1079,14 @@ PlatformPtyWrite(pty *p, str bytes)
         return;
     }
     if (p->pending_offset) {
-        memmove(p->pending, p->pending + p->pending_offset, p->pending_len - p->pending_offset);
+        memmove(p->memory.base, p->memory.base + p->pending_offset, p->pending_len - p->pending_offset);
         p->pending_len -= p->pending_offset;
         p->pending_offset = 0;
     }
-    if (bytes.len > p->pending_cap - p->pending_len) {
-        size_t cap = p->pending_cap ? p->pending_cap : 4096;
-        uint8_t *grown;
-
-        while (cap - p->pending_len < bytes.len) {
-            cap *= 2;
-        }
-        grown = realloc(p->pending, cap);
-        if (!grown) {
-            return;
-        }
-        p->pending = grown;
-        p->pending_cap = cap;
+    if (!ArenaTryGrow(&p->memory, p->pending_len + bytes.len)) {
+        return;
     }
-    memcpy(p->pending + p->pending_len, bytes.ptr, bytes.len);
+    memcpy(p->memory.base + p->pending_len, bytes.ptr, bytes.len);
     p->pending_len += bytes.len;
     PlatformPtyFlush(p);
 }
@@ -1100,11 +1112,12 @@ PlatformPtyRead(pty *p, char *dest, size_t cap)
 {
     ssize_t n;
 
+    assert(cap); /* A read of nothing would look like a hangup. */
     if (p->fd < 0) {
         return PTY_HANGUP;
     }
     do {
-        n = read(p->fd, dest, cap < INT32_MAX ? cap : INT32_MAX);
+        n = read(p->fd, dest, MIN(cap, INT32_MAX));
     } while (n < 0 && errno == EINTR);
     if (n > 0) {
         return (int)n;
@@ -1115,14 +1128,14 @@ PlatformPtyRead(pty *p, char *dest, size_t cap)
 static int
 PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_t width, uint32_t height)
 {
+    assert(linux_kind != LINUX_BACKEND_NONE);
     *w = (window){ .tabs = w->tabs };
+    w->fb_memory = ArenaSplit(&w->memory, WINDOW_FB_RESERVE);
+    w->paste.memory = ArenaSplit(&w->memory, WINDOW_PASTE_RESERVE);
     if (linux_kind == LINUX_BACKEND_WAYLAND) {
         return WaylandWindowOpen(w, title, class_name, width, height);
     }
-    if (linux_kind == LINUX_BACKEND_X11) {
-        return X11WindowOpen(w, title, class_name, width, height);
-    }
-    return -1;
+    return X11WindowOpen(w, title, class_name, width, height);
 }
 
 static void
@@ -1133,8 +1146,7 @@ PlatformWindowClose(window *w)
     } else if (w->native && linux_kind == LINUX_BACKEND_X11) {
         X11WindowClose(w);
     }
-    free(w->fb.pixels);
-    free(w->paste);
+    ArenaRelease(&w->memory);
     memset(w, 0, sizeof *w);
 }
 
@@ -1198,7 +1210,8 @@ PlatformWindowEventFd(window *w)
 static void
 PlatformWindowSetTitle(window *w, const char *title)
 {
-    if (!w->native || !title) {
+    assert(title);
+    if (!w->native) {
         return;
     }
     if (linux_kind == LINUX_BACKEND_WAYLAND) {
@@ -1211,7 +1224,8 @@ PlatformWindowSetTitle(window *w, const char *title)
 static void
 PlatformWindowSetClass(window *w, const char *class_name)
 {
-    if (!w->native || !class_name || !*class_name) {
+    assert(class_name);
+    if (!w->native || !*class_name) {
         return;
     }
     if (linux_kind == LINUX_BACKEND_WAYLAND) {
@@ -1244,7 +1258,8 @@ PlatformWindowSetOpacity(window *w, uint8_t alpha, uint32_t bg)
 static void
 PlatformWindowSetPointer(window *w, cursor_shape shape)
 {
-    if (!w->native || (unsigned)shape > CURSOR_SHAPE_HELP) {
+    assert((unsigned)shape <= CURSOR_SHAPE_HELP);
+    if (!w->native) {
         return;
     }
     if (linux_kind == LINUX_BACKEND_WAYLAND) {
@@ -1282,6 +1297,7 @@ PlatformWindowSetPrimary(window *w, str text)
 static void
 PlatformWindowRequestPaste(window *w, clipboard from)
 {
+    assert(from == CLIPBOARD_CLIPBOARD || from == CLIPBOARD_PRIMARY);
     if (!w->native) {
         return;
     }
@@ -1314,6 +1330,7 @@ PlatformPtyWait(pty *p, window *w, int timeout_ms)
         }
         n = nwin;
     }
+    assert(n < (int)(sizeof pfd / sizeof *pfd));
     if (p && p->fd >= 0) {
         pfd[n].fd = p->fd;
         pfd[n].events = (short)(POLLIN | (p->pending_offset < p->pending_len ? POLLOUT : 0));
@@ -1328,7 +1345,7 @@ PlatformPtyWait(pty *p, window *w, int timeout_ms)
         LinuxSleepMs(timeout_ms);
     }
     if (w && w->native && linux_kind == LINUX_BACKEND_WAYLAND) {
-        WaylandWaitEnd(pfd, nwin);
+        WaylandWaitEnd(pfd);
     }
     if (p && p->fd >= 0 && (pfd[nwin].revents & POLLOUT)) {
         PlatformPtyFlush(p);

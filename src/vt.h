@@ -14,7 +14,12 @@
 #define HYPERLINKS_MAX_ENTRIES       (1 << 16)
 #define HYPERLINKS_MAX_BYTES         (8 << 20)
 #define HYPERLINKS_MAX_URI           URI_MAX_LEN
+#define HYPERLINKS_RESERVE           ((size_t)64 << 20) /* of addresses, for each of its arrays */
+#define VT_MAX_CELLS                 (1 << 16) /* in a row or column */
 #define VT_DEFAULT_SCROLLBACK        1000
+#define VT_TEXT_MAX                  1024 /* Longer titles are cut. */
+#define VT_TITLE_STACK_MAX           128
+#define VT_TEXT_RESERVE              ((size_t)1 << 30) /* of addresses, for replies and what is copied */
 #define VT_DEFAULT_MODIFY_OTHER_KEYS 1
 #define KITTY_KEYS_DISAMBIGUATE      0x1
 #define KITTY_KEYS_ALL_KEYS          0x8
@@ -66,31 +71,36 @@ typedef struct {
 } host_requests;
 
 typedef struct {
-    str_buf     title;
+    char   text[VT_TEXT_MAX];
+    size_t len;
+} vt_text;
+
+/* What the program asks of the window. */
+typedef struct {
+    vt_text      titles[VT_TITLE_STACK_MAX + 1]; /* The one shown is on top. */
+    size_t       titles_top;
     bool         title_changed;
-    str_buf    *title_stack;
-    size_t       title_stack_len;
-    size_t       title_stack_cap;
-    str_buf     app_id;
+    vt_text      app_id;
     bool         app_id_changed;
     cursor_shape pointer;
     bool         pointer_changed;
-    str_buf     clip;
+    str_buf      clip;
     clipboards   clip_into;
-    str_buf     notify_title;
-    str_buf     notify_body;
+    vt_text      notify_title;
+    vt_text      notify_body;
     bool         notify_pending;
 } outbox;
 
 typedef struct {
-    str      *uris;
+    arena     uris_memory;
+    arena     map_memory;
+    arena     text[2]; /* One of them holds the URIs, until the live ones move to the other. */
+    int       text_now;
+    str      *uris;    /* Empty if it is free. */
     size_t    uris_len;
-    size_t    uris_cap;
-    uint32_t *map;
-    uint32_t  map_cap;
-    uint32_t *free_ids;
-    size_t    free_len;
-    size_t    free_cap;
+    size_t    next;    /* None before it is free. */
+    size_t    live;
+    hashmap  *map;
     size_t    bytes;
     size_t    limit;
     uint16_t  cooldown;
@@ -174,6 +184,20 @@ typedef enum {
     PEN_BG,
 } pen_target;
 
+typedef struct {
+    uint16_t registers;
+    uint16_t geo_w;
+    uint16_t geo_h;
+    bool     has_palette;
+    color    palette[256];
+} sixel_state;
+
+typedef struct {
+    uint16_t cols;
+    uint16_t rows;
+    uint32_t scrollback;
+} vt_params;
+
 typedef struct vt_state {
     uint16_t     cols;
     uint16_t     rows;
@@ -190,10 +214,6 @@ typedef struct vt_state {
     bool         ghost;
     uint32_t     saved_mode[32];
     uint8_t      saved_mode_val[32];
-    uint64_t    *line_dirty;
-    size_t       line_dirty_len;
-    uint64_t    *tabs;
-    size_t       tabs_len;
     color_scheme scheme;
     color_scheme orig;
     color        table[256];
@@ -212,12 +232,14 @@ typedef struct vt_state {
     color        sel_fg;
     bool         has_sel_bg;
     color        sel_bg;
-    outbox       host;
     sixel_state  sixel;
     kitty_store  kitty;
     str_buf      reply;
-    hyperlinks   hyperlinks;
+    hyperlinks  *hyperlinks;
     uint32_t     link_id;
+    uint64_t     line_dirty[VT_MAX_CELLS / 64]; /* a bit for each row, and for each column below */
+    uint64_t     tabs[VT_MAX_CELLS / 64];
+    outbox       host;
 } vt_state;
 
 static charset VtCharsetOf(uint8_t final);
@@ -233,21 +255,18 @@ static void VtDebugApplyOsc(debug_overlay *o, str payload);
 static void VtDebugApplyDec(debug_overlay *o, bool enable);
 static cursor_shape VtPointerNamed(str name);
 static bool VtClipboardsAny(clipboards c);
-static void VtOutboxFree(outbox *o);
 static void VtOutboxSetTitle(outbox *o, str title);
 static void VtOutboxPushTitle(outbox *o);
 static void VtOutboxPopTitle(outbox *o);
 static void VtOutboxSetAppId(outbox *o, str id);
 static void VtOutboxSetPointer(outbox *o, cursor_shape shape);
-static void VtOutboxSetClipboard(outbox *o, char *owned, size_t len, clipboards into);
 static void VtOutboxNotify(outbox *o, str title, str body);
 static host_requests VtOutboxTake(outbox *o);
-static void VtHyperlinksFree(hyperlinks *h);
+static hyperlinks *VtHyperlinksPlaceInMemory(arena *memory);
 static bool VtHyperlinksGet(const hyperlinks *h, uint32_t id, str *out);
-static size_t VtHyperlinksLive(const hyperlinks *h);
 static uint32_t VtHyperlinksIntern(hyperlinks *h, str uri, const styles *s, uint32_t keep);
-static int VtInit(vt_state *vt, uint16_t cols, uint16_t rows, uint32_t scrollback);
-static void VtFree(vt_state *vt);
+/* All but its images: GraphicsKittyStoreRelease those before memory goes. */
+static vt_state *VtPlaceInMemory(vt_params params, arena *memory);
 static void VtReset(vt_state *vt);
 static void VtApplyScheme(vt_state *vt, const color_scheme *next);
 static void VtSetDefaultColor(vt_state *vt, bool fg, color c);
@@ -271,7 +290,7 @@ static void VtDecodeImagesInBackground(vt_state *vt);
 static bool VtCollectImages(vt_state *vt);
 static void VtPrepareImages(vt_state *vt);
 static int64_t VtImageBase(const vt_state *vt);
-static int VtResize(vt_state *vt, uint16_t cols, uint16_t rows);
+static void VtResize(vt_state *vt, uint16_t cols, uint16_t rows);
 static void VtReportSize(vt_state *vt);
 static void VtSetPixelSize(vt_state *vt, uint32_t cell_w, uint32_t cell_h, uint32_t win_w, uint32_t win_h);
 static void VtMarkDirty(vt_state *vt, uint16_t row);
@@ -347,7 +366,7 @@ static uint16_t VtPixelWidth(const vt_state *vt, bool window);
 static uint16_t VtPixelHeight(const vt_state *vt, bool window);
 static void VtSetVisible(vt_state *vt, bool on);
 static void VtXtsmgraphics(vt_state *vt, uint32_t pi, uint32_t pa, uint32_t pv, uint32_t pv2);
-static void VtFeedSixel(vt_state *vt, sixel_header header, str bytes);
+static void VtFeedSixel(vt_state *vt, bool transparent, str body);
 static uint16_t VtKittyKeyboard(const vt_state *vt);
 static void VtKittyKbdQuery(vt_state *vt);
 static void VtKittyKbdPush(vt_state *vt, uint32_t flags);

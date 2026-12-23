@@ -1,6 +1,10 @@
+#include "num.h"
 #include "str.h"
 #include "platform.h"
+#include "allocators.h"
+#include "hashmap.h"
 #include "simd.h"
+#include "color.h"
 #include "unicode.h"
 #include "csi.h"
 #include "grid.h"
@@ -15,6 +19,7 @@
 #include "input.h"
 #include "tabs.h"
 
+#include "num.c"
 #include "str.c"
 
 #if defined(_WIN32)
@@ -23,6 +28,9 @@
 #include "platform_linux.c"
 #endif
 
+#include "allocators.c"
+#include "hashmap.c"
+#include "color.c"
 #include "simd.c"
 #include "unicode.c"
 #include "csi.c"
@@ -38,6 +46,7 @@
 #include "input.c"
 #include "tabs.c"
 
+#include <assert.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -90,8 +99,8 @@ typedef struct {
     window          window;
     tabs            tabs;
     frame           frame;
-    type_context    fonts;
-    bool            has_fonts;
+    type_context   *fonts; /* NULL without any */
+    arena           fonts_memory;
     main_metrics    metrics;
     desktop_display display;
     uint32_t        hz;
@@ -161,7 +170,7 @@ MainMetricsOf(const config *c, float scale, type_context *fonts)
     float size_px = c->font_size * (96 * s) / 72;
     main_metrics m = {
         .scale = scale,
-        .size_px = size_px > 1 ? size_px : 1,
+        .size_px = MAX(size_px, 1),
         .cell_w = MainScalePx(MAIN_CELL_W, s),
         .cell_h = MainScalePx(MAIN_CELL_H, s),
         .pad_px = MainScalePx(c->pad_px, s),
@@ -180,9 +189,9 @@ static uint16_t
 MainGridSpan(uint32_t px, uint32_t cell, uint32_t pad)
 {
     uint32_t inner = px > 2 * pad ? px - 2 * pad : 0;
-    uint32_t n = inner / (cell ? cell : 1);
 
-    return (uint16_t)(n < 1 ? 1 : n > UINT16_MAX ? UINT16_MAX : n);
+    assert(cell);
+    return (uint16_t)CLAMP(inner / cell, 1, UINT16_MAX);
 }
 
 static dimensions
@@ -191,21 +200,16 @@ MainGridDims(uint32_t px_w, uint32_t px_h, const main_metrics *m)
     return (dimensions){
         .cols = MainGridSpan(px_w, m->cell_w, m->pad_px),
         .rows = MainGridSpan(px_h, m->cell_h, m->pad_px),
-        .px_w = (uint16_t)(px_w < UINT16_MAX ? px_w : UINT16_MAX),
-        .px_h = (uint16_t)(px_h < UINT16_MAX ? px_h : UINT16_MAX),
+        .px_w = (uint16_t)MIN(px_w, UINT16_MAX),
+        .px_h = (uint16_t)MIN(px_h, UINT16_MAX),
     };
 }
 
 static uint16_t
-MainClampCell(int32_t px, uint32_t cell, uint16_t max_cells)
+MainClampCell(int32_t px, uint32_t cell, uint16_t cells)
 {
-    uint32_t c;
-
-    if (!max_cells || px < 0) {
-        return 0;
-    }
-    c = (uint32_t)px / (cell ? cell : 1);
-    return (uint16_t)(c < max_cells ? c : max_cells - 1u);
+    assert(cell && cells);
+    return (uint16_t)MIN((uint32_t)MAX(px, 0) / cell, cells - 1u);
 }
 
 static sel_kind
@@ -219,26 +223,22 @@ MainMouseClick(tab_mouse *m, sel_point p, uint32_t time)
     return m->clicks == 2 ? SEL_WORD : m->clicks == 3 ? SEL_LINE : SEL_CELL;
 }
 
-static type_context *
-MainFonts(main_app *a)
-{
-    return a->has_fonts ? &a->fonts : NULL;
-}
-
-static int
-MainLoadFonts(type_context *t, const config *c)
+/* The config's fonts instead of those there, which stay if it has none. */
+static bool
+MainLoadFonts(main_app *a)
 {
     str names[CONFIG_MAX_FONT_FALLBACKS + 1];
-    int rc = FontTypeInit(t, FontTypeDefaultOptions());
+    arena memory = { 0 };
+    type_context *next = FontTypePlaceInMemory(FontTypeDefaultOptions(), &memory);
 
-    if (rc) {
-        return rc;
+    if (FontSourceBind(next, ConfigFonts(&a->config, names))) {
+        ArenaRelease(&memory);
+        return false;
     }
-    rc = FontSourceBind(t, ConfigFonts(c, names));
-    if (rc) {
-        FontTypeFree(t);
-    }
-    return rc;
+    ArenaRelease(&a->fonts_memory);
+    a->fonts_memory = memory;
+    a->fonts = next;
+    return true;
 }
 
 static void
@@ -282,75 +282,58 @@ MainReadDisplay(main_app *a, main_read why)
 #endif
 }
 
-static int
+static void
 MainSyncGrid(main_app *a)
 {
     const framebuffer *fb = PlatformWindowFramebuffer(&a->window);
     dimensions next = MainGridDims(fb->width, fb->height, &a->metrics);
 
-    VtSetPixelSize(&a->tabs.shown->vt, a->metrics.cell_w, a->metrics.cell_h, fb->width, fb->height);
-    if (next.cols != a->tabs.shown->vt.cols || next.rows != a->tabs.shown->vt.rows) {
-        if (VtResize(&a->tabs.shown->vt, next.cols, next.rows)) {
-            return -1;
-        }
+    VtSetPixelSize(a->tabs.shown->vt, a->metrics.cell_w, a->metrics.cell_h, fb->width, fb->height);
+    if (next.cols != a->tabs.shown->vt->cols || next.rows != a->tabs.shown->vt->rows) {
+        VtResize(a->tabs.shown->vt, next.cols, next.rows);
         PlatformPtySetWinsize(&a->tabs.shown->pty, next);
         DrawSelClear(&a->tabs.shown->mouse.sel);
         DrawFrameInvalidate(&a->frame);
     }
-    return DrawFrameFit(&a->frame, &a->tabs.shown->vt);
+    DrawFrameFit(&a->frame, a->tabs.shown->vt);
 }
 
-static int
+static void
 MainLayout(main_app *a)
 {
-    uint16_t cols = a->tabs.shown->vt.cols, rows = a->tabs.shown->vt.rows;
+    uint16_t cols = a->tabs.shown->vt->cols, rows = a->tabs.shown->vt->rows;
     uint32_t width = a->frame.width, height = a->frame.height;
     bool changed = false;
     float scale;
 
     if (!a->need_layout) {
-        return 0;
+        return;
     }
     scale = MainReadDisplay(a, MAIN_READ_LAYOUT);
     if (fabsf(scale - a->metrics.scale) > 0.01f) {
-        a->metrics = MainMetricsOf(&a->config, scale, MainFonts(a));
+        a->metrics = MainMetricsOf(&a->config, scale, a->fonts);
         DrawFrameInvalidate(&a->frame);
         changed = true;
     }
-    if (MainSyncGrid(a)) {
-        return -1;
-    }
+    MainSyncGrid(a);
     a->need_layout = false;
-    if (changed || a->tabs.shown->vt.cols != cols || a->tabs.shown->vt.rows != rows || a->frame.width != width || a->frame.height != height) {
+    if (changed || a->tabs.shown->vt->cols != cols || a->tabs.shown->vt->rows != rows || a->frame.width != width || a->frame.height != height) {
         a->need_draw = true;
     }
-    return 0;
 }
 
-/* New fonts replace the old ones only once they load. */
-static int
+static void
 MainRebindFonts(main_app *a)
 {
-    static type_context next;
-
-    if (!MainLoadFonts(&next, &a->config)) {
-        if (a->has_fonts) {
-            FontTypeFree(&a->fonts);
-        }
-        a->fonts = next;
-        a->has_fonts = true;
-    } else {
+    if (!MainLoadFonts(a)) {
         MainReportFonts(&a->config, " after reload");
     }
-    VtFeedText(&a->tabs.shown->vt, PlatformDiagnosticsTake());
-    a->metrics = MainMetricsOf(&a->config, MainReadDisplay(a, MAIN_READ_RELOAD), MainFonts(a));
-    if (MainSyncGrid(a)) {
-        return -1;
-    }
+    VtFeedText(a->tabs.shown->vt, PlatformDiagnosticsTake());
+    a->metrics = MainMetricsOf(&a->config, MainReadDisplay(a, MAIN_READ_RELOAD), a->fonts);
+    MainSyncGrid(a);
     DrawFrameInvalidate(&a->frame);
     a->need_draw = true;
     a->need_layout = false;
-    return 0;
 }
 
 /* The command of new tabs. NULL is the platform's shell. */
@@ -383,16 +366,16 @@ MainNames(main_app *a, bool wait)
     }
 }
 
-static int
+static void
 MainReload(main_app *a)
 {
     MainNames(a, true); /* That reads the shell. */
     a->config = ConfigLoad();
     a->has_shell = ConfigShell(&a->config, &a->shell);
     for (int i = 0; i < a->tabs.count; i++) {
-        VtApplyScheme(&a->tabs.list[i]->vt, &a->config.scheme);
+        VtApplyScheme(a->tabs.list[i]->vt, &a->config.scheme);
     }
-    return MainRebindFonts(a);
+    MainRebindFonts(a);
 }
 
 
@@ -407,7 +390,7 @@ MainPtyOut(void *ctx, str bytes)
 static void
 MainCopyCstr(char *buf, size_t cap, str s)
 {
-    size_t n = s.len < cap - 1 ? s.len : cap - 1;
+    size_t n = MIN(s.len, cap - 1);
 
     if (n) {
         memcpy(buf, s.ptr, n);
@@ -419,7 +402,7 @@ MainCopyCstr(char *buf, size_t cap, str s)
 static void
 MainDrainHost(main_app *a, tab *t)
 {
-    host_requests req = VtTakeHostRequests(&t->vt);
+    host_requests req = VtTakeHostRequests(t->vt);
 #if defined(__linux__)
     char buf[128];
 #endif
@@ -452,8 +435,8 @@ MainDrainHost(main_app *a, tab *t)
 static void
 MainFollowOutput(main_app *a)
 {
-    if (VtScrollOffset(&a->tabs.shown->vt)) {
-        VtViewBottom(&a->tabs.shown->vt);
+    if (VtScrollOffset(a->tabs.shown->vt)) {
+        VtViewBottom(a->tabs.shown->vt);
         a->need_draw = true;
     }
 }
@@ -471,16 +454,13 @@ MainClearSel(main_app *a)
 static void
 MainCopySel(main_app *a, void (*set)(window *w, str text))
 {
-    size_t len;
-    char *text;
+    const tab *t = a->tabs.shown;
+    str_buf text = { 0 };
 
-    if (!a->tabs.shown->mouse.sel.on || !(text = DrawSelCopy(&a->tabs.shown->vt, &a->tabs.shown->mouse.sel, &len))) {
-        return;
+    if (DrawSelCopy(t->vt, &t->mouse.sel, &text) && text.len) {
+        set(&a->window, StrBufView(&text));
     }
-    if (len) {
-        set(&a->window, (str){ text, len });
-    }
-    free(text);
+    ArenaRelease(&text.memory);
 }
 
 static bool
@@ -497,8 +477,8 @@ MainHit(main_app *a, int32_t x, int32_t y)
     present_origin o = DrawPresentOrigin(MainTarget(a), &a->frame);
 
     return (sel_point){
-        .col = MainClampCell(x - (int32_t)o.x, a->metrics.cell_w, a->tabs.shown->vt.cols),
-        .row = MainClampCell(y - (int32_t)o.y, a->metrics.cell_h, a->tabs.shown->vt.rows),
+        .col = MainClampCell(x - (int32_t)o.x, a->metrics.cell_w, a->tabs.shown->vt->cols),
+        .row = MainClampCell(y - (int32_t)o.y, a->metrics.cell_h, a->tabs.shown->vt->rows),
     };
 }
 
@@ -508,20 +488,20 @@ MainReportMouse(main_app *a, mouse_report r)
     present_origin o = DrawPresentOrigin(MainTarget(a), &a->frame);
     char buf[INPUT_BUF];
 
-    MainPtyOut(&a->tabs.shown->pty, InputMouse(InputModesOf(&a->tabs.shown->vt), r, o.x, o.y, a->metrics.cell_w, a->metrics.cell_h, buf));
+    MainPtyOut(&a->tabs.shown->pty, InputMouse(InputModesOf(a->tabs.shown->vt), r, o.x, o.y, a->metrics.cell_w, a->metrics.cell_h, buf));
 }
 
 static bool
 MainReporting(const main_app *a, key_mod mods)
 {
-    return a->tabs.shown->vt.mouse != MOUSE_OFF && !mods.shift;
+    return a->tabs.shown->vt->mouse != MOUSE_OFF && !mods.shift;
 }
 
 /* What a Ctrl-click on the cell opens. */
 static bool
 MainLinkTarget(main_app *a, sel_point p, char buf[URI_MAX_LEN], str *out)
 {
-    return DrawLinkTargetAt(&a->tabs.shown->vt, p.col, p.row, buf, URI_MAX_LEN, out) && PlatformDesktopCanOpen(*out);
+    return DrawLinkTargetAt(a->tabs.shown->vt, p.col, p.row, buf, URI_MAX_LEN, out) && PlatformDesktopCanOpen(*out);
 }
 
 static void
@@ -529,7 +509,7 @@ MainSetLinkHover(main_app *a, bool on)
 {
     if (on != a->tabs.shown->mouse.link_hover) {
         a->tabs.shown->mouse.link_hover = on;
-        PlatformWindowSetPointer(&a->window, on ? CURSOR_SHAPE_HAND : VtPointer(&a->tabs.shown->vt));
+        PlatformWindowSetPointer(&a->window, on ? CURSOR_SHAPE_HAND : VtPointer(a->tabs.shown->vt));
     }
 }
 
@@ -565,9 +545,9 @@ MainMouseDown(main_app *a, mouse_input m)
     }
     kind = MainMouseClick(&a->tabs.shown->mouse, p, m.time);
     if (m.mods.shift && a->tabs.shown->mouse.sel.on) {
-        DrawSelDrag(&a->tabs.shown->mouse.sel, &a->tabs.shown->vt, p.col, p.row);
+        DrawSelDrag(&a->tabs.shown->mouse.sel, a->tabs.shown->vt, p.col, p.row);
     } else {
-        DrawSelGrab(&a->tabs.shown->mouse.sel, &a->tabs.shown->vt, p.col, p.row, kind);
+        DrawSelGrab(&a->tabs.shown->mouse.sel, a->tabs.shown->vt, p.col, p.row, kind);
     }
     a->tabs.shown->mouse.dragging = true;
     a->tabs.shown->mouse.drag_moved = kind != SEL_CELL;
@@ -589,7 +569,7 @@ MainMouseMove(main_app *a, mouse_input m)
     p = MainHit(a, m.x, m.y);
     MainSetLinkHover(a, m.mods.ctrl && !a->tabs.shown->mouse.dragging && !MainReporting(a, m.mods) && MainLinkTarget(a, p, buf, &uri));
     if (!m.mods.shift &&
-        (a->tabs.shown->vt.mouse == MOUSE_ANY || (a->tabs.shown->vt.mouse == MOUSE_DRAG && a->tabs.shown->mouse.held != MOUSE_BUTTON_NONE))) {
+        (a->tabs.shown->vt->mouse == MOUSE_ANY || (a->tabs.shown->vt->mouse == MOUSE_DRAG && a->tabs.shown->mouse.held != MOUSE_BUTTON_NONE))) {
         MainReportMouse(a, (mouse_report){ InputButtonOf(a->tabs.shown->mouse.held), true, true, m.x, m.y, m.mods });
         return;
     }
@@ -600,9 +580,9 @@ MainMouseMove(main_app *a, mouse_input m)
         a->tabs.shown->mouse.drag_moved = true;
     }
     prev = a->tabs.shown->mouse.sel;
-    DrawSelDrag(&a->tabs.shown->mouse.sel, &a->tabs.shown->vt, p.col, p.row);
-    if (DrawSelPointIdx(prev.a, a->tabs.shown->vt.cols) != DrawSelPointIdx(a->tabs.shown->mouse.sel.a, a->tabs.shown->vt.cols) ||
-        DrawSelPointIdx(prev.b, a->tabs.shown->vt.cols) != DrawSelPointIdx(a->tabs.shown->mouse.sel.b, a->tabs.shown->vt.cols)) {
+    DrawSelDrag(&a->tabs.shown->mouse.sel, a->tabs.shown->vt, p.col, p.row);
+    if (DrawSelPointIdx(prev.a, a->tabs.shown->vt->cols) != DrawSelPointIdx(a->tabs.shown->mouse.sel.a, a->tabs.shown->vt->cols) ||
+        DrawSelPointIdx(prev.b, a->tabs.shown->vt->cols) != DrawSelPointIdx(a->tabs.shown->mouse.sel.b, a->tabs.shown->vt->cols)) {
         a->need_draw = true;
     }
 }
@@ -624,7 +604,7 @@ MainMouseUp(main_app *a, mouse_input m)
     }
     a->tabs.shown->mouse.dragging = false;
     p = MainHit(a, m.x, m.y);
-    DrawSelDrag(&a->tabs.shown->mouse.sel, &a->tabs.shown->vt, p.col, p.row);
+    DrawSelDrag(&a->tabs.shown->mouse.sel, a->tabs.shown->vt, p.col, p.row);
     if (!a->tabs.shown->mouse.drag_moved && a->tabs.shown->mouse.sel.kind == SEL_CELL) {
         MainClearSel(a);
         return;
@@ -639,21 +619,21 @@ static void
 MainMouseWheel(main_app *a, mouse_wheel w)
 {
     int ticks = w.steps ? w.steps : 1;
-    int lines = ticks * (w.lines == WHEEL_PAGE ? a->tabs.shown->vt.rows : w.lines);
+    int lines = ticks * (w.lines == WHEEL_PAGE ? a->tabs.shown->vt->rows : w.lines);
     char buf[INPUT_BUF];
 
-    if (a->tabs.shown->vt.mouse != MOUSE_OFF) {
+    if (a->tabs.shown->vt->mouse != MOUSE_OFF) {
         for (int i = 0; i < ticks; i++) {
             MainReportMouse(a, (mouse_report){ w.up ? BUTTON_WHEEL_UP : BUTTON_WHEEL_DOWN, true, false, w.x, w.y, w.mods });
         }
-    } else if (VtAltScreen(&a->tabs.shown->vt)) {
-        str bytes = InputKey(w.up ? KEY_ARROW_UP : KEY_ARROW_DOWN, w.mods, InputModesOf(&a->tabs.shown->vt), 0, buf);
+    } else if (VtAltScreen(a->tabs.shown->vt)) {
+        str bytes = InputKey(w.up ? KEY_ARROW_UP : KEY_ARROW_DOWN, w.mods, InputModesOf(a->tabs.shown->vt), 0, buf);
 
         for (int i = 0; i < lines; i++) {
             MainPtyOut(&a->tabs.shown->pty, bytes);
         }
     } else {
-        VtViewScroll(&a->tabs.shown->vt, w.up ? lines : -lines);
+        VtViewScroll(a->tabs.shown->vt, w.up ? lines : -lines);
         a->need_draw = true;
     }
 }
@@ -718,7 +698,7 @@ MainTabOpen(main_app *a, const char *const *cmd)
         return NULL;
     }
     if (MainTabOpened(a, t)) {
-        TabFree(t);
+        TabClose(t);
         return NULL;
     }
     MainStartupMark(STARTUP_PTY);
@@ -742,7 +722,7 @@ MainTabShow(main_app *a, tab *t)
         }
         a->tabs.shown = t;
         TabFocus(t, a->focused);
-        PlatformWindowSetPointer(&a->window, VtPointer(&t->vt));
+        PlatformWindowSetPointer(&a->window, VtPointer(t->vt));
         DrawFrameInvalidate(&a->frame);
         a->presenter.force = true;
         a->need_layout = true;
@@ -759,7 +739,7 @@ MainTabNew(main_app *a, const char *const *cmd)
     if (t) {
         MainTabShow(a, t);
     }
-    VtFeedText(&a->tabs.shown->vt, PlatformDiagnosticsTake());
+    VtFeedText(a->tabs.shown->vt, PlatformDiagnosticsTake());
     a->need_draw = true;
 }
 
@@ -879,7 +859,7 @@ MainDispatch(main_app *a, const event *ev)
         MainStartupMark(STARTUP_KEY);
         MainFollowOutput(a);
         MainClearSel(a);
-        MainPtyOut(&a->tabs.shown->pty, InputKeyEvent(&ev->key, InputModesOf(&a->tabs.shown->vt), buf));
+        MainPtyOut(&a->tabs.shown->pty, InputKeyEvent(&ev->key, InputModesOf(a->tabs.shown->vt), buf));
         break;
     case EVENT_TEXT_INPUT:
         MainStartupMark(STARTUP_KEY);
@@ -887,7 +867,7 @@ MainDispatch(main_app *a, const event *ev)
         if (text.len) {
             MainFollowOutput(a);
             MainClearSel(a);
-            InputText(&a->tabs.shown->pty, MainPtyOut, text, InputModesOf(&a->tabs.shown->vt));
+            InputText(&a->tabs.shown->pty, MainPtyOut, text, InputModesOf(a->tabs.shown->vt));
         }
         break;
     case EVENT_MOUSE_DOWN:
@@ -910,7 +890,7 @@ MainDispatch(main_app *a, const event *ev)
         break;
     case EVENT_PASTE:
         MainFollowOutput(a);
-        InputPaste(&a->tabs.shown->pty, MainPtyOut, ev->paste, InputModesOf(&a->tabs.shown->vt));
+        InputPaste(&a->tabs.shown->pty, MainPtyOut, ev->paste, InputModesOf(a->tabs.shown->vt));
         break;
 #if PLATFORM_HAS_TABS
     case EVENT_TAB_NEW:
@@ -986,14 +966,14 @@ MainServeBackground(main_app *a)
 static void
 MainDraw(main_app *a)
 {
-    glyphs g = { MainFonts(a), a->metrics.size_px, a->metrics.baseline };
+    glyphs g = { a->fonts, a->metrics.size_px, a->metrics.baseline };
     shown s;
 
-    DrawFrame(&a->frame, &a->tabs.shown->vt, g, a->tabs.shown->mouse.sel);
+    DrawFrame(&a->frame, a->tabs.shown->vt, g, a->tabs.shown->mouse.sel);
 #if PLATFORM_HAS_TABS
-    TabsSetColor(&a->window, DrawPadColor(&a->tabs.shown->vt));
+    TabsSetColor(&a->window, DrawPadColor(a->tabs.shown->vt));
 #endif
-    s = DrawPresenterUpdate(&a->presenter, MainTarget(a), &a->frame, DrawPadColor(&a->tabs.shown->vt));
+    s = DrawPresenterUpdate(&a->presenter, MainTarget(a), &a->frame, DrawPadColor(a->tabs.shown->vt));
     if (s.kind == SHOWN_ALL) {
         PlatformWindowPresent(&a->window);
     } else if (s.kind == SHOWN_ROWS) {
@@ -1006,7 +986,7 @@ MainDraw(main_app *a)
 static bool
 MainHasText(const main_app *a)
 {
-    const vt_state *vt = &a->tabs.shown->vt;
+    const vt_state *vt = a->tabs.shown->vt;
 
     for (uint16_t row = 0; row < vt->rows; row++) {
         for (uint16_t col = 0; col < vt->cols; col++) {
@@ -1025,7 +1005,7 @@ static void
 MainPlaceIme(main_app *a, int32_t last[4])
 {
     present_origin o = DrawPresentOrigin(MainTarget(a), &a->frame);
-    cursor cur = VtCursorCell(&a->tabs.shown->vt);
+    cursor cur = VtCursorCell(a->tabs.shown->vt);
     int32_t at[4] = {
         (int32_t)(o.x + cur.col * a->metrics.cell_w),
         (int32_t)(o.y + cur.row * a->metrics.cell_h),
@@ -1077,17 +1057,13 @@ MainRun(main_app *a)
         }
         if (reload || a->need_reload) {
             a->need_reload = false;
-            if (MainReload(a)) {
-                return -1;
-            }
+            MainReload(a);
             stamp = ConfigWatchStamp();
-        } else if (rebind && MainRebindFonts(a)) {
-            return -1;
+        } else if (rebind) {
+            MainRebindFonts(a);
         }
         reload = false;
-        if (MainLayout(a)) {
-            return -1;
-        }
+        MainLayout(a);
 
         /* The prompt is waited for: draw it as it comes, not a frame later. */
         if (a->starting && now - a->starting > MAIN_START_NS) {
@@ -1095,27 +1071,25 @@ MainRun(main_app *a)
         }
         options.hz = a->starting ? MAIN_START_HZ : a->hz;
         from.tab = a->tabs.shown;
-        sink = VtSink(&from.tab->vt);
-        if (RingReadSource(&from.tab->ring, source, options, &sink)) {
+        sink = VtSink(from.tab->vt);
+        if (RingReadSource(from.tab->ring, source, options, &sink)) {
             from.tab->closing = true;
         }
-        if (VtCollectImages(&from.tab->vt)) {
+        if (VtCollectImages(from.tab->vt)) {
             a->need_draw = true;
         }
         /* The pump may have handled a resize during the read. */
-        if (MainLayout(a)) {
-            return -1;
-        }
-        RingDrain(&from.tab->ring, sink, DRAIN_FRAME);
-        if (from.tab->ring.fed) {
-            from.tab->ring.fed = false;
+        MainLayout(a);
+        RingDrain(from.tab->ring, sink, DRAIN_FRAME);
+        if (from.tab->ring->fed) {
+            from.tab->ring->fed = false;
             a->need_draw = true;
             MainStartupMark(STARTUP_OUTPUT);
         }
         MainDrainHost(a, from.tab);
         {
-            uint8_t alpha = a->tabs.shown->vt.scheme.bg.a;
-            uint32_t bg = DrawPadColor(&a->tabs.shown->vt) & 0xFFFFFF;
+            uint8_t alpha = a->tabs.shown->vt->scheme.bg.a;
+            uint32_t bg = DrawPadColor(a->tabs.shown->vt) & 0xFFFFFF;
 
             if (alpha != last_alpha || bg != last_bg) {
                 last_alpha = alpha;
@@ -1129,7 +1103,7 @@ MainRun(main_app *a)
 
         /* A synchronized update holds the frame for at most a second. */
         idle = !a->need_draw;
-        if (a->need_draw && a->tabs.shown->vt.flags.sync_output && sync_hold < a->hz) {
+        if (a->need_draw && a->tabs.shown->vt->flags.sync_output && sync_hold < a->hz) {
             sync_hold++;
         } else if (a->need_draw) {
             MainDraw(a);
@@ -1170,11 +1144,10 @@ MainLoad(void *ctx)
     a->hz = a->display.hz;
     MainStartupMark(STARTUP_MONITOR);
 
-    a->has_fonts = !MainLoadFonts(&a->fonts, &a->config);
-    if (!a->has_fonts) {
+    if (!MainLoadFonts(a)) {
         MainReportFonts(&a->config, "; drawing without glyphs");
     }
-    a->metrics = MainMetricsOf(&a->config, a->display.scale, MainFonts(a));
+    a->metrics = MainMetricsOf(&a->config, a->display.scale, a->fonts);
     MainStartupMark(STARTUP_FONTS);
 }
 
@@ -1195,16 +1168,14 @@ MainOpenHeight(const main_app *a)
 static int
 MainOpenTab(main_app *a)
 {
-    platform_thread *load = PlatformThreadStart(MainLoad, a);
+    platform_thread load = { 0 };
     tab_options options;
     tab *t;
-    int rc;
+    bool loading = PlatformThreadStart(&load, MainLoad, a);
+    int rc = PlatformWindowOpen(&a->window, a->cli.title, a->cli.class_name, 0, 0);
 
-    rc = PlatformWindowOpen(&a->window, a->cli.title, a->cli.class_name, 0, 0);
-
-    if (load) {
-        PlatformThreadJoin(load);
-    } else {
+    PlatformThreadJoin(&load);
+    if (!loading) {
         MainLoad(a);
     }
     t = a->first;
@@ -1212,7 +1183,7 @@ MainOpenTab(main_app *a)
         float scale = PlatformWindowScale(&a->window);
 
         if (scale != a->metrics.scale) {
-            a->metrics = MainMetricsOf(&a->config, scale, MainFonts(a));
+            a->metrics = MainMetricsOf(&a->config, scale, a->fonts);
         }
         rc = PlatformWindowFit(&a->window, MainOpenWidth(a), MainOpenHeight(a));
     }
@@ -1222,7 +1193,7 @@ MainOpenTab(main_app *a)
     MainStartupMark(STARTUP_WINDOW);
     if (rc || !t) {
         if (t) {
-            TabFree(t);
+            TabClose(t);
         }
         return -1;
     }
@@ -1231,7 +1202,7 @@ MainOpenTab(main_app *a)
         return -1;
     }
     a->tabs.shown = t;
-    a->tabs.color = DrawPadColor(&t->vt) & 0xFFFFFF;
+    a->tabs.color = DrawPadColor(t->vt) & 0xFFFFFF;
     return 0;
 }
 
@@ -1254,7 +1225,7 @@ MainShow(main_app *a)
     }
     if (a->tabs.shown->how.cmd != MainShell(a)) { /* It took another shell. */
         TabName(&a->window, a->tabs.shown);
-        VtFeedText(&a->tabs.shown->vt, PlatformDiagnosticsTake());
+        VtFeedText(a->tabs.shown->vt, PlatformDiagnosticsTake());
     }
     MainStartupMark(STARTUP_PTY);
     return 0;
@@ -1291,11 +1262,12 @@ MainOpen(main_app *a, const main_cli *cli)
     a->cli = *cli;
     a->window.tabs = &a->tabs;
     a->starting = PlatformTime();
-    if (MainOpenTab(a) || DrawFrameOf(&a->frame, &a->tabs.shown->vt)) {
+    if (MainOpenTab(a)) {
         return -1;
     }
+    DrawFrameFit(&a->frame, a->tabs.shown->vt);
     MainStartupMark(STARTUP_STATE);
-    VtFeedText(&a->tabs.shown->vt, PlatformDiagnosticsTake());
+    VtFeedText(a->tabs.shown->vt, PlatformDiagnosticsTake());
     a->presenter.force = true;
     a->need_draw = true;
     a->need_layout = true;
@@ -1303,18 +1275,15 @@ MainOpen(main_app *a, const main_cli *cli)
     return MainShow(a);
 }
 
+/* The rest of the memory goes with the process. */
 static void
 MainClose(main_app *a)
 {
-    DrawFrameFree(&a->frame);
     for (int i = 0; i < a->tabs.count; i++) {
         TabNamed(&a->window, a->tabs.list[i], true); /* Its thread uses the window. */
     }
     PlatformWindowClose(&a->window);
-    TabsFree(&a->tabs);
-    if (a->has_fonts) {
-        FontTypeFree(&a->fonts);
-    }
+    TabsClose(&a->tabs);
 }
 
 static const char *

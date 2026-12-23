@@ -1,13 +1,12 @@
 #include "graphics.h"
 #include "simd.h"
 
-#include <stdlib.h>
+#include <assert.h>
 #include <string.h>
 #include <wuffs.h>
 
 #define GRAPHICS_KITTY_MAX_DIM    10000u
-#define GRAPHICS_KITTY_MAX_IMAGES 64
-#define GRAPHICS_KITTY_MAX_JOBS   4
+#define GRAPHICS_KITTY_MAX_BYTES  ((size_t)320 * 1024 * 1024)
 #define GRAPHICS_KITTY_TEMP_MARK  "tty-graphics-protocol"
 #define GRAPHICS_PATH_MAX         4096
 #define GRAPHICS_PNG_HEAD         33
@@ -26,19 +25,7 @@ typedef enum {
     GRAPHICS_INFLATE_FULL,
 } graphics_inflate;
 
-typedef int (*graphics_probe)(const uint8_t *data, size_t len, bool whole, uint32_t *w, uint32_t *h);
-
-struct kitty_job {
-    uint32_t         id;
-    uint64_t         serial;
-    kitty_pending    pend;
-    uint32_t         width;
-    uint32_t         height;
-    bool             ok;
-    bitmap           result;
-    bool             done;
-    platform_thread *thread;
-};
+typedef int (*graphics_probe)(str data, bool whole, arena *scratch, uint32_t *w, uint32_t *h);
 
 static const uint32_t graphics_kitty_diacritics[] = {
     0x0305,  0x030D,  0x030E,  0x0310,  0x0312,  0x033D,  0x033E,  0x033F,  0x0346,  0x034A,  0x034B,  0x034C,
@@ -68,21 +55,6 @@ static const uint32_t graphics_kitty_diacritics[] = {
     0x1D188, 0x1D189, 0x1D1AA, 0x1D1AB, 0x1D1AC, 0x1D1AD, 0x1D242, 0x1D243, 0x1D244,
 };
 
-static uint32_t
-GraphicsBe32(const uint8_t *p)
-{
-    return (uint32_t)p[0] << 24 | (uint32_t)p[1] << 16 | (uint32_t)p[2] << 8 | p[3];
-}
-
-static void
-GraphicsPutBe32(uint8_t *p, uint32_t v)
-{
-    p[0] = (uint8_t)(v >> 24);
-    p[1] = (uint8_t)(v >> 16);
-    p[2] = (uint8_t)(v >> 8);
-    p[3] = (uint8_t)v;
-}
-
 static graphics_format
 GraphicsImageFormat(const uint8_t *d, size_t n)
 {
@@ -105,7 +77,7 @@ GraphicsImageIsEncoded(str data)
 }
 
 static wuffs_base__image_decoder *
-GraphicsImageDecoder(const uint8_t *d, size_t n, bool *gif)
+GraphicsImageDecoder(const uint8_t *d, size_t n, arena *scratch, bool *gif)
 {
     graphics_format format = GraphicsImageFormat(d, n);
     size_t size = format == GRAPHICS_PNG    ? sizeof__wuffs_png__decoder()
@@ -117,7 +89,11 @@ GraphicsImageDecoder(const uint8_t *d, size_t n, bool *gif)
     void *mem;
 
     *gif = format == GRAPHICS_GIF;
-    if (!size || !(mem = calloc(1, size))) {
+    if (!size) {
+        return NULL;
+    }
+    mem = ArenaTryPush(scratch, size);
+    if (!mem) {
         return NULL;
     }
     switch (format) {
@@ -135,7 +111,6 @@ GraphicsImageDecoder(const uint8_t *d, size_t n, bool *gif)
         break;
     }
     if (st.repr) {
-        free(mem);
         return NULL;
     }
     if (*gif) {
@@ -170,9 +145,9 @@ GraphicsImageIsCgbi(const uint8_t *d, size_t n)
 }
 
 static uint8_t *
-GraphicsImageCgbiToPng(const uint8_t *d, size_t n, size_t *out_n, bool *alpha)
+GraphicsImageCgbiToPng(const uint8_t *d, size_t n, arena *scratch, size_t *out_n, bool *alpha)
 {
-    uint8_t *out = malloc(n + 64);
+    uint8_t *out = ArenaTryPush(scratch, n + 64);
     size_t o = 8, pos = 8, idat_len_at = 0;
     bool in_idat = false, done_idat = false;
 
@@ -182,7 +157,7 @@ GraphicsImageCgbiToPng(const uint8_t *d, size_t n, size_t *out_n, bool *alpha)
     memcpy(out, d, 8);
     *alpha = false;
     while (pos + 12 <= n) {
-        uint32_t len = GraphicsBe32(d + pos);
+        uint32_t len = NumBe32(d + pos);
         const uint8_t *type = d + pos + 4;
         const uint8_t *body;
 
@@ -224,12 +199,11 @@ GraphicsImageCgbiToPng(const uint8_t *d, size_t n, size_t *out_n, bool *alpha)
         o += 12 + (size_t)len;
     }
     if (!in_idat) {
-        free(out);
         return NULL;
     }
     memset(out + o, 0, 8);
     o += 8;
-    GraphicsPutBe32(out + idat_len_at, (uint32_t)(o - idat_len_at - 12));
+    NumPutBe32(out + idat_len_at, (uint32_t)(o - idat_len_at - 12));
     memcpy(out + o, "\0\0\0\0IEND\xae\x42\x60\x82", 12);
     o += 12;
     *out_n = o;
@@ -251,13 +225,13 @@ GraphicsImageCgbiFix(uint8_t *p, size_t count, bool alpha)
         for (int c = 0; c < 3; c++) {
             unsigned v = (p[c] * 255u + a / 2) / a;
 
-            p[c] = (uint8_t)(v > 255 ? 255 : v);
+            p[c] = (uint8_t)MIN(v, 255);
         }
     }
 }
 
 static int
-GraphicsImageInfo(str data, bool whole, uint32_t *w, uint32_t *h)
+GraphicsImageInfo(str data, bool whole, arena *scratch, uint32_t *w, uint32_t *h)
 {
     const uint8_t *d = (const uint8_t *)data.ptr;
     size_t n = data.len;
@@ -275,8 +249,8 @@ GraphicsImageInfo(str data, bool whole, uint32_t *w, uint32_t *h)
         if (memcmp(d + 28, "IHDR", 4)) {
             return 0;
         }
-        iw = GraphicsBe32(d + 32);
-        ih = GraphicsBe32(d + 36);
+        iw = NumBe32(d + 32);
+        ih = NumBe32(d + 36);
         if (!iw || !ih || iw > IMAGE_MAX_DIMENSION || ih > IMAGE_MAX_DIMENSION) {
             return 0;
         }
@@ -284,13 +258,12 @@ GraphicsImageInfo(str data, bool whole, uint32_t *w, uint32_t *h)
         *h = ih;
         return 1;
     }
-    dec = GraphicsImageDecoder(d, n, &gif);
+    dec = GraphicsImageDecoder(d, n, scratch, &gif);
     if (!dec) {
         return !whole && n < 8 ? -1 : 0;
     }
     src = wuffs_base__ptr_u8__reader((uint8_t *)d, n, whole);
     st = wuffs_base__image_decoder__decode_image_config(dec, &ic, &src);
-    free(dec);
     if (st.repr == wuffs_base__suspension__short_read) {
         return whole ? 0 : -1;
     }
@@ -308,79 +281,62 @@ GraphicsImageInfo(str data, bool whole, uint32_t *w, uint32_t *h)
 }
 
 static bool
-GraphicsImageDecodeWuffs(const uint8_t *data, size_t n, bitmap *out)
+GraphicsImageDecodeWuffs(const uint8_t *data, size_t n, arena *scratch, bitmap *out)
 {
     wuffs_base__image_decoder *dec;
     wuffs_base__io_buffer src;
     wuffs_base__image_config ic;
     wuffs_base__pixel_buffer pb;
-    uint8_t *pixels = NULL, *work = NULL;
+    uint8_t *work;
     uint32_t iw, ih;
     uint64_t wl;
     size_t size;
-    bool gif, ok = false;
+    bool gif;
 
-    dec = GraphicsImageDecoder(data, n, &gif);
+    dec = GraphicsImageDecoder(data, n, scratch, &gif);
     if (!dec) {
         return false;
     }
     src = wuffs_base__ptr_u8__reader((uint8_t *)data, n, true);
     if (wuffs_base__image_decoder__decode_image_config(dec, &ic, &src).repr) {
-        goto done;
+        return false;
     }
     iw = wuffs_base__pixel_config__width(&ic.pixcfg);
     ih = wuffs_base__pixel_config__height(&ic.pixcfg);
     if (!iw || !ih || iw > IMAGE_MAX_DIMENSION || ih > IMAGE_MAX_DIMENSION) {
-        goto done;
+        return false;
     }
     wuffs_base__pixel_config__set(&ic.pixcfg, WUFFS_BASE__PIXEL_FORMAT__RGBA_NONPREMUL,
                                   WUFFS_BASE__PIXEL_SUBSAMPLING__NONE, iw, ih);
     size = (size_t)iw * ih * 4;
-    pixels = calloc(size, 1);
-    if (!pixels) {
-        goto done;
-    }
     wl = wuffs_base__image_decoder__workbuf_len(dec).max_incl;
-    if (wl > SIZE_MAX) {
-        goto done;
-    }
-    if (wl) {
-        work = malloc((size_t)wl);
-        if (!work) {
-            goto done;
-        }
+    out->width = iw;
+    out->height = ih;
+    out->rgba = ArenaTryPush(&out->memory, size);
+    work = ArenaTryPush(scratch, wl);
+    if (!out->rgba || !work) {
+        return false;
     }
     if (gif) {
         wuffs_base__frame_config fc;
 
         if (wuffs_base__image_decoder__decode_frame_config(dec, &fc, &src).repr) {
-            goto done;
+            return false;
         }
-        GraphicsImageFill(pixels, (size_t)iw * ih, wuffs_base__frame_config__background_color(&fc));
+        GraphicsImageFill(out->rgba, (size_t)iw * ih, wuffs_base__frame_config__background_color(&fc));
     }
-    if (wuffs_base__pixel_buffer__set_from_slice(&pb, &ic.pixcfg, wuffs_base__make_slice_u8(pixels, size)).repr ||
-        wuffs_base__image_decoder__decode_frame(dec, &pb, &src, WUFFS_BASE__PIXEL_BLEND__SRC,
-                                                wuffs_base__make_slice_u8(work, (size_t)wl), NULL).repr) {
-        goto done;
-    }
-    out->width = iw;
-    out->height = ih;
-    out->rgba = pixels;
-    pixels = NULL;
-    ok = true;
-done:
-    free(work);
-    free(pixels);
-    free(dec);
-    return ok;
+    return !wuffs_base__pixel_buffer__set_from_slice(&pb, &ic.pixcfg,
+                                                     wuffs_base__make_slice_u8(out->rgba, size)).repr &&
+           !wuffs_base__image_decoder__decode_frame(dec, &pb, &src, WUFFS_BASE__PIXEL_BLEND__SRC,
+                                                    wuffs_base__make_slice_u8(work, wl), NULL).repr;
 }
 
 static bool
-GraphicsImageDecode(str data, bitmap *out)
+GraphicsImageDecode(str data, arena *scratch, bitmap *out)
 {
     const uint8_t *d = (const uint8_t *)data.ptr;
     size_t n = data.len;
-    bool ok;
+    uint8_t *fixed;
 
     if (!n) {
         return false;
@@ -388,39 +344,27 @@ GraphicsImageDecode(str data, bitmap *out)
     if (GraphicsImageIsCgbi(d, n)) {
         bool alpha;
         size_t pn;
-        uint8_t *png = GraphicsImageCgbiToPng(d, n, &pn, &alpha);
+        uint8_t *png = GraphicsImageCgbiToPng(d, n, scratch, &pn, &alpha);
 
-        if (!png) {
+        if (!png || !GraphicsImageDecodeWuffs(png, pn, scratch, out)) {
             return false;
         }
-        ok = GraphicsImageDecodeWuffs(png, pn, out);
-        free(png);
-        if (ok) {
-            GraphicsImageCgbiFix(out->rgba, (size_t)out->width * out->height, alpha);
-        }
-        return ok;
+        GraphicsImageCgbiFix(out->rgba, (size_t)out->width * out->height, alpha);
+        return true;
     }
-    ok = GraphicsImageDecodeWuffs(d, n, out);
-    if (!ok && n >= 4 && d[0] == 0xFF && d[1] == 0xD8 && !(d[n - 2] == 0xFF && d[n - 1] == 0xD9)) {
-        uint8_t *fixed = malloc(n + 2);
-
-        if (!fixed) {
-            return false;
-        }
-        memcpy(fixed, d, n);
-        fixed[n] = 0xFF;
-        fixed[n + 1] = 0xD9;
-        ok = GraphicsImageDecodeWuffs(fixed, n + 2, out);
-        free(fixed);
+    if (GraphicsImageDecodeWuffs(d, n, scratch, out)) {
+        return true;
     }
-    return ok;
-}
-
-static void
-GraphicsBitmapFree(bitmap *b)
-{
-    free(b->rgba);
-    b->rgba = NULL;
+    /* A JPEG may lack its end. */
+    if (n < 4 || d[0] != 0xFF || d[1] != 0xD8 || (d[n - 2] == 0xFF && d[n - 1] == 0xD9) ||
+        !(fixed = ArenaTryPush(scratch, n + 2))) {
+        return false;
+    }
+    memcpy(fixed, d, n);
+    fixed[n] = 0xFF;
+    fixed[n + 1] = 0xD9;
+    ArenaRelease(&out->memory);
+    return GraphicsImageDecodeWuffs(fixed, n + 2, scratch, out);
 }
 
 static bool
@@ -430,52 +374,48 @@ GraphicsZlibHeader(const uint8_t *p)
 }
 
 static graphics_inflate
-GraphicsInflate(const uint8_t *src, size_t len, bool closed, uint8_t *dst, size_t cap, size_t *produced,
-                size_t *consumed)
+GraphicsInflate(str src, bool closed, arena *scratch, uint8_t *dst, size_t cap, size_t *produced, size_t *consumed)
 {
     size_t size = sizeof__wuffs_zlib__decoder();
-    wuffs_zlib__decoder *dec = calloc(1, size);
-    wuffs_base__io_buffer in = wuffs_base__ptr_u8__reader((uint8_t *)src, len, closed);
+    wuffs_zlib__decoder *dec = ArenaTryPush(scratch, size);
+    wuffs_base__io_buffer in = wuffs_base__ptr_u8__reader((uint8_t *)src.ptr, src.len, closed);
     wuffs_base__io_buffer out = wuffs_base__ptr_u8__writer(dst, cap);
     uint8_t work[WUFFS_ZLIB__DECODER_WORKBUF_LEN_MAX_INCL_WORST_CASE + 1];
-    graphics_inflate result = GRAPHICS_INFLATE_ERROR;
     wuffs_base__status st;
 
+    *produced = *consumed = 0;
     if (!dec) {
         return GRAPHICS_INFLATE_ERROR;
     }
-    if (!wuffs_zlib__decoder__initialize(dec, size, WUFFS_VERSION, WUFFS_INITIALIZE__ALREADY_ZEROED).repr) {
-        st = wuffs_zlib__decoder__transform_io(dec, &out, &in, wuffs_base__make_slice_u8(work, sizeof work));
-        result = !st.repr                                              ? GRAPHICS_INFLATE_DONE
-                 : st.repr == wuffs_base__suspension__short_read  ? GRAPHICS_INFLATE_SHORT_READ
-                 : st.repr == wuffs_base__suspension__short_write ? GRAPHICS_INFLATE_FULL
-                                                                       : GRAPHICS_INFLATE_ERROR;
-    }
+    st = wuffs_zlib__decoder__initialize(dec, size, WUFFS_VERSION, WUFFS_INITIALIZE__ALREADY_ZEROED);
+    assert(!st.repr);
+    st = wuffs_zlib__decoder__transform_io(dec, &out, &in, wuffs_base__make_slice_u8(work, sizeof work));
     *produced = out.meta.wi;
     *consumed = in.meta.ri;
-    free(dec);
-    return result;
+    return !st.repr                                         ? GRAPHICS_INFLATE_DONE
+           : st.repr == wuffs_base__suspension__short_read  ? GRAPHICS_INFLATE_SHORT_READ
+           : st.repr == wuffs_base__suspension__short_write ? GRAPHICS_INFLATE_FULL
+                                                            : GRAPHICS_INFLATE_ERROR;
 }
 
 static bool
-GraphicsPngSize(const uint8_t *data, size_t len, bool b64, uint32_t *w, uint32_t *h)
+GraphicsPngSize(str data, bool b64, uint32_t *w, uint32_t *h)
 {
     uint8_t head[GRAPHICS_PNG_HEAD];
-    const uint8_t *bytes = data;
+    const uint8_t *bytes = (const uint8_t *)data.ptr;
     uint32_t pw, ph;
 
     if (b64) {
-        if (len < 44 || SimdBase64Decode((const char *)data, 44, head) == SIZE_MAX) {
+        if (data.len < 44 || SimdBase64Decode(data.ptr, 44, head) == SIZE_MAX) {
             return false;
         }
         bytes = head;
-        len = sizeof head;
     }
-    if (len < 24 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) || memcmp(bytes + 12, "IHDR", 4)) {
+    if (data.len < 24 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8) || memcmp(bytes + 12, "IHDR", 4)) {
         return false;
     }
-    pw = GraphicsBe32(bytes + 16);
-    ph = GraphicsBe32(bytes + 20);
+    pw = NumBe32(bytes + 16);
+    ph = NumBe32(bytes + 20);
     if (!pw || !ph || pw > IMAGE_MAX_DIMENSION || ph > IMAGE_MAX_DIMENSION) {
         return false;
     }
@@ -485,51 +425,49 @@ GraphicsPngSize(const uint8_t *data, size_t len, bool b64, uint32_t *w, uint32_t
 }
 
 static int
-GraphicsInflatedPngProbe(const uint8_t *bytes, size_t len, bool whole, uint32_t *w, uint32_t *h)
+GraphicsInflatedPngProbe(str data, bool whole, arena *scratch, uint32_t *w, uint32_t *h)
 {
     uint8_t head[GRAPHICS_PNG_HEAD];
     size_t produced, consumed;
     graphics_inflate r;
 
-    if (len < 2) {
+    if (data.len < 2) {
         return whole ? 0 : -1;
     }
-    if (!GraphicsZlibHeader(bytes)) {
+    if (!GraphicsZlibHeader((const uint8_t *)data.ptr)) {
         return 0;
     }
-    r = GraphicsInflate(bytes, len, whole, head, sizeof head, &produced, &consumed);
+    r = GraphicsInflate(data, whole, scratch, head, sizeof head, &produced, &consumed);
     if (produced < sizeof head || (r != GRAPHICS_INFLATE_FULL && r != GRAPHICS_INFLATE_DONE)) {
         return whole ? 0 : -1;
     }
-    return GraphicsPngSize(head, sizeof head, false, w, h) ? 1 : 0;
+    return GraphicsPngSize((str){ (const char *)head, sizeof head }, false, w, h);
 }
 
-static int
-GraphicsImageProbe(const uint8_t *bytes, size_t len, bool whole, uint32_t *w, uint32_t *h)
-{
-    return GraphicsImageInfo((str){ (const char *)bytes, len }, whole, w, h);
-}
-
+/* Find the size of an image with probe, looking at as little of it as will do. */
 static bool
-GraphicsProbeB64Prefix(const uint8_t *data, size_t len, uint32_t *w, uint32_t *h, graphics_probe probe)
+GraphicsProbeSize(str data, bool b64, graphics_probe probe, arena *scratch, uint32_t *w, uint32_t *h)
 {
     size_t limit = 4096;
 
+    if (!b64) {
+        return probe(data, true, scratch, w, h) == 1;
+    }
     for (;;) {
-        bool whole = len <= limit;
+        bool whole = data.len <= limit;
         uint8_t *bytes;
         size_t n;
         int r;
 
         for (size_t i = 0; !whole && i < limit; i++) {
-            whole = data[i] == ' ' || data[i] == '\n' || data[i] == '\r' || data[i] == '\t';
+            whole = data.ptr[i] == ' ' || data.ptr[i] == '\n' || data.ptr[i] == '\r' || data.ptr[i] == '\t';
         }
-        bytes = SimdBase64DecodeAlloc((str){ (const char *)data, whole ? len : limit }, &n);
-        if (!bytes) {
+        n = whole ? data.len : limit;
+        bytes = ArenaTryPush(scratch, n / 4 * 3 + 3);
+        if (!bytes || (n = SimdBase64DecodeText((str){ data.ptr, n }, bytes)) == SIZE_MAX) {
             return false;
         }
-        r = probe(bytes, n, whole, w, h);
-        free(bytes);
+        r = probe((str){ (const char *)bytes, n }, whole, scratch, w, h);
         if (r != -1 || whole) {
             return r == 1;
         }
@@ -537,26 +475,8 @@ GraphicsProbeB64Prefix(const uint8_t *data, size_t len, uint32_t *w, uint32_t *h
     }
 }
 
-static bool
-GraphicsEncodedSize(const uint8_t *data, size_t len, bool b64, uint32_t *w, uint32_t *h)
-{
-    if (!b64) {
-        return GraphicsImageInfo((str){ (const char *)data, len }, true, w, h) == 1;
-    }
-    return GraphicsProbeB64Prefix(data, len, w, h, GraphicsImageProbe);
-}
-
-static bool
-GraphicsInflatedPngSize(const uint8_t *data, size_t len, bool b64, uint32_t *w, uint32_t *h)
-{
-    if (!b64) {
-        return GraphicsInflatedPngProbe(data, len, true, w, h) == 1;
-    }
-    return GraphicsProbeB64Prefix(data, len, w, h, GraphicsInflatedPngProbe);
-}
-
-static bool
-GraphicsSixelHeader(str dcs, sixel_header *out)
+static size_t
+GraphicsSixelHeader(str dcs, bool *transparent)
 {
     uint32_t p2 = 0, val = 0;
     uint8_t nparam = 0;
@@ -576,15 +496,14 @@ GraphicsSixelHeader(str dcs, sixel_header *out)
             val = 0;
             have = false;
             if (c == 'q') {
-                out->transparent = p2 == 1;
-                out->body = i + 1;
-                return true;
+                *transparent = p2 == 1;
+                return i + 1;
             }
         } else {
-            return false;
+            return 0;
         }
     }
-    return false;
+    return 0;
 }
 
 static void
@@ -603,16 +522,10 @@ GraphicsSixelDefaultPalette(color palette[256])
     memcpy(palette, seed, sizeof seed);
 }
 
-static inline uint32_t
-GraphicsSixelPack(color c)
-{
-    return 255u << 24 | (uint32_t)c.r << 16 | (uint32_t)c.g << 8 | c.b;
-}
-
 static uint8_t
 GraphicsSixelScale100(uint32_t v)
 {
-    return (uint8_t)((v < 100 ? v : 100) * 255 / 100);
+    return (uint8_t)(MIN(v, 100) * 255 / 100);
 }
 
 static float
@@ -639,15 +552,15 @@ GraphicsSixelHue(float p, float q, float t)
 static uint8_t
 GraphicsSixelUnit(float v)
 {
-    return (uint8_t)((v < 0 ? 0 : v > 1 ? 1 : v) * 255);
+    return (uint8_t)(CLAMP(v, 0, 1) * 255);
 }
 
 static color
 GraphicsSixelHls(uint32_t h, uint32_t l, uint32_t s)
 {
-    float hf = (float)(h < 360 ? h : 360) / 360.0f;
-    float lf = (float)(l < 100 ? l : 100) / 100.0f;
-    float sf = (float)(s < 100 ? s : 100) / 100.0f;
+    float hf = (float)MIN(h, 360) / 360.0f;
+    float lf = (float)MIN(l, 100) / 100.0f;
+    float sf = (float)MIN(s, 100) / 100.0f;
     float r = lf, g = lf, b = lf;
 
     if (sf > 0) {
@@ -686,41 +599,52 @@ GraphicsSixelSemi(str body, size_t *i)
     }
 }
 
+/* The bytes of c, as they are in an image. */
+static inline uint32_t
+GraphicsSixelPixel(color c)
+{
+    uint32_t px;
+
+    memcpy(&px, &c, sizeof px);
+    return px;
+}
+
 static inline uint32_t
 GraphicsSixelFill(sixel_params params, const color *pal)
 {
-    return params.transparent ? 0 : GraphicsSixelPack(pal[0]);
+    return params.transparent ? 0 : GraphicsSixelPixel(pal[0]);
 }
 
+/* Change the size of the image at the base of a, in place. */
 static bool
-GraphicsSixelGrow(uint32_t **pix, uint32_t ow, uint32_t oh, uint32_t nw, uint32_t nh, uint32_t fill)
+GraphicsSixelResize(arena *a, uint32_t ow, uint32_t oh, uint32_t nw, uint32_t nh, uint32_t fill)
 {
-    uint32_t cw = ow < nw ? ow : nw;
-    uint32_t ch = oh < nh ? oh : nh;
-    uint32_t *next;
+    uint32_t cw = MIN(ow, nw);
+    uint32_t ch = MIN(oh, nh);
+    uint32_t *pix;
 
-    if (nw == ow && nh == oh) {
-        return true;
-    }
-    if (!nw || !nh) {
+    assert(nw && nh);
+    if (!ArenaTryGrow(a, (size_t)nw * nh * sizeof *pix)) {
         return false;
     }
-    next = malloc((size_t)nw * nh * sizeof *next);
-    if (!next) {
-        return false;
+    pix = (uint32_t *)a->base;
+    for (uint32_t k = 1; nw != ow && k < ch; k++) {
+        uint32_t r = nw > ow ? ch - k : k;
+
+        memmove(pix + (size_t)r * nw, pix + (size_t)r * ow, (size_t)cw * sizeof *pix);
     }
-    for (size_t i = 0; i < (size_t)nw * nh; i++) {
-        next[i] = fill;
+    for (uint32_t r = 0; nw > ow && r < ch; r++) {
+        for (uint32_t c = ow; c < nw; c++) {
+            pix[(size_t)r * nw + c] = fill;
+        }
     }
-    for (uint32_t r = 0; r < ch; r++) {
-        memcpy(next + (size_t)r * nw, *pix + (size_t)r * ow, (size_t)cw * sizeof *next);
+    for (size_t i = (size_t)ch * nw; i < (size_t)nh * nw; i++) {
+        pix[i] = fill;
     }
-    free(*pix);
-    *pix = next;
     return true;
 }
 
-static inline __attribute__((always_inline)) int
+static inline __attribute__((always_inline)) bool
 GraphicsSixelWalk(const bool paint, str body, sixel_params params, bitmap *out)
 {
     color pal[256];
@@ -736,13 +660,10 @@ GraphicsSixelWalk(const bool paint, str body, sixel_params params, bitmap *out)
         GraphicsSixelDefaultPalette(pal);
     }
     if (paint) {
-        pix = malloc((size_t)w * h * sizeof *pix);
-        if (!pix) {
-            return -1;
+        if (!GraphicsSixelResize(&out->memory, 0, 0, w, h, GraphicsSixelFill(params, pal))) {
+            return false;
         }
-        for (size_t k = 0; k < (size_t)w * h; k++) {
-            pix[k] = GraphicsSixelFill(params, pal);
-        }
+        pix = (uint32_t *)out->memory.base;
     }
     while (i < body.len) {
         uint8_t c = (uint8_t)body.ptr[i++];
@@ -757,38 +678,38 @@ GraphicsSixelWalk(const bool paint, str body, sixel_params params, bitmap *out)
                 uint32_t packed, rows;
 
                 if (y + 6 > h && h < params.max_h) {
-                    uint32_t nh = h * 2 > y + 6 ? h * 2 : y + 6;
+                    uint32_t nh = MAX(h * 2, y + 6);
 
-                    nh = nh < params.max_h ? nh : params.max_h;
-                    if (paint && !GraphicsSixelGrow(&pix, w, h, w, nh, GraphicsSixelFill(params, pal))) {
-                        goto fail;
+                    nh = MIN(nh, params.max_h);
+                    if (paint && !GraphicsSixelResize(&out->memory, w, h, w, nh, GraphicsSixelFill(params, pal))) {
+                        return false;
                     }
                     h = nh;
                 }
                 if (!paint) {
                     uint32_t target = x + n < x ? UINT32_MAX : x + n;
 
-                    target = target < params.max_w ? target : params.max_w;
+                    target = MIN(target, params.max_w);
                     while (w < target) {
-                        w = w * 2 < params.max_w ? w * 2 : params.max_w;
+                        w = MIN(w * 2, params.max_w);
                     }
-                    x = x > target ? x : target;
-                    max_x = max_x > x ? max_x : x;
-                    max_y = max_y > y + 6 ? max_y : y + 6;
+                    x = MAX(x, target);
+                    max_x = MAX(max_x, x);
+                    max_y = MAX(max_y, y + 6);
                     continue;
                 }
-                packed = GraphicsSixelPack(pal[color_i < 255 ? color_i : 255]);
-                rows = h > y ? (h - y < 6 ? h - y : 6) : 0;
+                packed = GraphicsSixelPixel(pal[MIN(color_i, 255)]);
+                rows = h > y ? MIN(h - y, 6) : 0;
                 for (uint32_t k = 0; k < n; k++) {
                     if (x >= params.max_w) {
                         break;
                     }
                     if (x >= w) {
-                        uint32_t nw = w * 2 > x + 1 ? w * 2 : x + 1;
+                        uint32_t nw = MAX(w * 2, x + 1);
 
-                        nw = nw < params.max_w ? nw : params.max_w;
-                        if (!GraphicsSixelGrow(&pix, w, h, nw, h, GraphicsSixelFill(params, pal))) {
-                            goto fail;
+                        nw = MIN(nw, params.max_w);
+                        if (!GraphicsSixelResize(&out->memory, w, h, nw, h, GraphicsSixelFill(params, pal))) {
+                            return false;
                         }
                         w = nw;
                     }
@@ -807,8 +728,8 @@ GraphicsSixelWalk(const bool paint, str body, sixel_params params, bitmap *out)
             } else {
                 x = x + n < x ? UINT32_MAX : x + n;
             }
-            max_x = max_x > x ? max_x : x;
-            max_y = max_y > y + 6 ? max_y : y + 6;
+            max_x = MAX(max_x, x);
+            max_y = MAX(max_y, y + 6);
             continue;
         }
         switch (c) {
@@ -832,11 +753,11 @@ GraphicsSixelWalk(const bool paint, str body, sixel_params params, bitmap *out)
             GraphicsSixelSemi(body, &i);
             pv = GraphicsSixelNum(body, &i);
             if (ph || pv) {
-                uint32_t nw = ph ? (ph < params.max_w ? ph : params.max_w) : w;
-                uint32_t nh = pv ? (pv < params.max_h ? pv : params.max_h) : h;
+                uint32_t nw = ph ? MIN(ph, params.max_w) : w;
+                uint32_t nh = pv ? MIN(pv, params.max_h) : h;
 
-                if (paint && !GraphicsSixelGrow(&pix, w, h, nw, nh, GraphicsSixelFill(params, pal))) {
-                    goto fail;
+                if (paint && !GraphicsSixelResize(&out->memory, w, h, nw, nh, GraphicsSixelFill(params, pal))) {
+                    return false;
                 }
                 w = nw;
                 h = nh;
@@ -847,7 +768,7 @@ GraphicsSixelWalk(const bool paint, str body, sixel_params params, bitmap *out)
             uint32_t pc = GraphicsSixelNum(body, &i);
             uint32_t top = params.registers ? params.registers - 1u : 0;
 
-            color_i = (uint16_t)(pc < top ? pc : top);
+            color_i = (uint16_t)MIN(pc, top);
             GraphicsSixelSemi(body, &i);
             if (i < body.len && body.ptr[i] >= '0' && body.ptr[i] <= '9') {
                 uint32_t pu, px, py, pz;
@@ -874,10 +795,10 @@ GraphicsSixelWalk(const bool paint, str body, sixel_params params, bitmap *out)
             x = 0;
             y += 6;
             if (y + 6 > h) {
-                uint32_t nh = y + 6 < params.max_h ? y + 6 : params.max_h;
+                uint32_t nh = MIN(y + 6, params.max_h);
 
-                if (paint && !GraphicsSixelGrow(&pix, w, h, w, nh, GraphicsSixelFill(params, pal))) {
-                    goto fail;
+                if (paint && !GraphicsSixelResize(&out->memory, w, h, w, nh, GraphicsSixelFill(params, pal))) {
+                    return false;
                 }
                 h = nh;
             }
@@ -893,36 +814,18 @@ GraphicsSixelWalk(const bool paint, str body, sixel_params params, bitmap *out)
     out_h = out_h ? out_h : 1;
     out->width = out_w;
     out->height = out_h;
-    out->rgba = NULL;
     if (!paint) {
-        return 0;
+        return true;
     }
     if (params.palette) {
         memcpy(params.palette, pal, sizeof pal);
     }
-    out->rgba = malloc((size_t)out_w * out_h * 4);
-    if (!out->rgba) {
-        goto fail;
-    }
-    for (uint32_t row = 0; row < out_h; row++) {
-        for (uint32_t col = 0; col < out_w; col++) {
-            uint32_t src = row < h && col < w ? pix[(size_t)row * w + col] : 0;
-            uint8_t *d = out->rgba + ((size_t)row * out_w + col) * 4;
-
-            d[0] = (uint8_t)(src >> 16);
-            d[1] = (uint8_t)(src >> 8);
-            d[2] = (uint8_t)src;
-            d[3] = (uint8_t)(src >> 24);
-        }
-    }
-    free(pix);
-    return 0;
-fail:
-    free(pix);
-    return -1;
+    out->rgba = out->memory.base;
+    return GraphicsSixelResize(&out->memory, w, h, out_w, out_h, 0);
 }
 
-static int
+/* The image is left in out->memory, for the caller to release. */
+static bool
 GraphicsSixelDecode(str body, sixel_params params, bitmap *out)
 {
     return GraphicsSixelWalk(true, body, params, out);
@@ -931,7 +834,7 @@ GraphicsSixelDecode(str body, sixel_params params, bitmap *out)
 static bitmap
 GraphicsSixelMeasure(str body, sixel_params params)
 {
-    bitmap b;
+    bitmap b = { 0 };
 
     GraphicsSixelWalk(false, body, params, &b);
     return b;
@@ -956,12 +859,6 @@ GraphicsKittyDiacriticValue(uint32_t cp, uint32_t *value)
         }
     }
     return false;
-}
-
-static bool
-GraphicsKittyIsPrefix(str s)
-{
-    return s.len >= 3 && s.ptr[0] == 0x1b && s.ptr[1] == '_' && s.ptr[2] == 'G';
 }
 
 static kitty_command
@@ -998,14 +895,6 @@ GraphicsKittyNumber(const char *s, size_t n, uint32_t *out)
     return true;
 }
 
-static uint32_t
-GraphicsKittyNumberOr(const char *s, size_t n, uint32_t fallback)
-{
-    uint32_t v;
-
-    return GraphicsKittyNumber(s, n, &v) ? v : fallback;
-}
-
 static bool
 GraphicsKittyParse(str bytes, kitty_command *out)
 {
@@ -1014,7 +903,7 @@ GraphicsKittyParse(str bytes, kitty_command *out)
     const char *semi;
     kitty_command cmd = GraphicsKittyCommandDefault();
 
-    if (n >= 3 && s[0] == 0x1b && s[1] == '_' && s[2] == 'G') {
+    if (StrStartsWith(bytes, STR("\x1b_G"))) {
         s += 3;
         n -= 3;
         if (n >= 2 && s[n - 2] == 0x1b && s[n - 1] == '\\') {
@@ -1031,88 +920,41 @@ GraphicsKittyParse(str bytes, kitty_command *out)
         const char *pair = s + at;
         const char *comma = memchr(pair, ',', keys_len - at);
         size_t len = comma ? (size_t)(comma - pair) : keys_len - at;
-        const char *v = pair + 2;
-        size_t vn = len - 2;
+        uint32_t num = 0;
+        uint8_t c;
 
         at += len + 1;
         if (len < 3 || pair[1] != '=') {
             continue;
         }
+        GraphicsKittyNumber(pair + 2, len - 2, &num);
+        c = len == 3 ? (uint8_t)pair[2] : 0;
         switch (pair[0]) {
-        case 'a':
-            cmd.action = vn == 1 ? (uint8_t)v[0] : cmd.action;
-            break;
-        case 'f':
-            cmd.format = GraphicsKittyNumberOr(v, vn, cmd.format);
-            break;
-        case 't':
-            cmd.transmission = vn == 1 ? (uint8_t)v[0] : cmd.transmission;
-            break;
-        case 'o':
-            cmd.compression = vn == 1 ? (uint8_t)v[0] : cmd.compression;
-            break;
-        case 'S':
-            cmd.data_size = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'i':
-            cmd.id = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'p':
-            cmd.place_id = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'm':
-            cmd.more = vn == 1 && v[0] == '1';
-            break;
-        case 's':
-            cmd.width = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'v':
-            cmd.height = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'c':
-            cmd.columns = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'r':
-            cmd.rows = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'x':
-            cmd.src_x = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'y':
-            cmd.src_y = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'w':
-            cmd.src_w = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'h':
-            cmd.src_h = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'C':
-            cmd.cursor_move = !(vn == 1 && v[0] == '1');
-            break;
-        case 'U':
-            cmd.is_virtual = vn == 1 && v[0] == '1';
-            break;
-        case 'q':
-            cmd.quiet = GraphicsKittyNumberOr(v, vn, 0);
-            break;
-        case 'd':
-            cmd.delete_what = vn == 1 ? (uint8_t)v[0] : cmd.delete_what;
-            break;
-        default:
-            break;
+        case 'a': cmd.action = c ? c : cmd.action; break;
+        case 't': cmd.transmission = c ? c : cmd.transmission; break;
+        case 'o': cmd.compression = c ? c : cmd.compression; break;
+        case 'd': cmd.delete_what = c ? c : cmd.delete_what; break;
+        case 'm': cmd.more = c == '1'; break;
+        case 'C': cmd.cursor_move = c != '1'; break;
+        case 'U': cmd.is_virtual = c == '1'; break;
+        case 'q': cmd.quiet = num; break;
+        case 'f': GraphicsKittyNumber(pair + 2, len - 2, &cmd.format); break;
+        case 'S': cmd.data_size = num; break;
+        case 's': cmd.width = num; break;
+        case 'v': cmd.height = num; break;
+        case 'i': cmd.place.image_id = num; break;
+        case 'p': cmd.place.place_id = num; break;
+        case 'c': cmd.place.size.cols = num; break;
+        case 'r': cmd.place.size.rows = num; break;
+        case 'x': cmd.place.src.x = num; break;
+        case 'y': cmd.place.src.y = num; break;
+        case 'w': cmd.place.src.w = num; break;
+        case 'h': cmd.place.src.h = num; break;
+        default: break;
         }
     }
     *out = cmd;
     return true;
-}
-
-static void
-GraphicsKittyPendingFree(kitty_pending *p)
-{
-    free(p->owned ? p->owned : p->data);
-    p->data = NULL;
-    p->owned = NULL;
 }
 
 static bool
@@ -1131,131 +973,102 @@ GraphicsKittyCompressionSize(const kitty_command *cmd, size_t *out)
     } else {
         size = cmd->data_size;
     }
-    if (!size || size > KITTY_MAX_BYTES) {
+    if (!size || size > GRAPHICS_KITTY_MAX_BYTES) {
         return false;
     }
     *out = size;
     return true;
 }
 
+/* Replace raw, which is in memory, by what it was compressed from, if it was. */
 static bool
-GraphicsKittyInflate(uint8_t *raw, size_t len, const kitty_command *cmd, uint8_t **out, size_t *out_len)
+GraphicsKittyInflate(arena *memory, str *raw, const kitty_command *cmd)
 {
     size_t size, produced, consumed;
+    arena next = { 0 };
     uint8_t *dst;
 
     if (!cmd->compression) {
-        *out = raw;
-        *out_len = len;
         return true;
     }
-    if (!GraphicsKittyCompressionSize(cmd, &size) || len < 6 || len > KITTY_MAX_BYTES || !GraphicsZlibHeader(raw)) {
-        free(raw);
+    if (!GraphicsKittyCompressionSize(cmd, &size) || raw->len < 6 || raw->len > GRAPHICS_KITTY_MAX_BYTES ||
+        !GraphicsZlibHeader((const uint8_t *)raw->ptr)) {
         return false;
     }
-    dst = malloc(size);
-    if (!dst) {
-        free(raw);
+    dst = ArenaTryPush(&next, size);
+    if (!dst || GraphicsInflate(*raw, true, memory, dst, size, &produced, &consumed) != GRAPHICS_INFLATE_DONE ||
+        produced != size || consumed != raw->len) {
+        ArenaRelease(&next);
         return false;
     }
-    if (GraphicsInflate(raw, len, true, dst, size, &produced, &consumed) != GRAPHICS_INFLATE_DONE ||
-        produced != size || consumed != len) {
-        free(raw);
-        free(dst);
-        return false;
-    }
-    free(raw);
-    *out = dst;
-    *out_len = size;
+    ArenaRelease(memory);
+    *memory = next;
+    *raw = (str){ (const char *)dst, size };
     return true;
 }
 
+/* Decode raw, which is in memory. That is left with what is not needed for out. */
 static bool
-GraphicsKittyDecodeLoaded(uint8_t *payload, size_t len, const kitty_command *cmd, bitmap *out)
+GraphicsKittyDecodeLoaded(arena *memory, str raw, const kitty_command *cmd, bitmap *out)
 {
-    uint8_t *raw;
-    size_t n, need;
     uint32_t w = cmd->width, h = cmd->height;
+    const uint8_t *rgb;
 
-    if (!GraphicsKittyInflate(payload, len, cmd, &raw, &n)) {
+    if (!GraphicsKittyInflate(memory, &raw, cmd) || !raw.len || raw.len > GRAPHICS_KITTY_MAX_BYTES) {
         return false;
     }
-    if (!n || n > KITTY_MAX_BYTES) {
-        free(raw);
-        return false;
-    }
-    if (GraphicsImageIsEncoded((str){ (const char *)raw, n }) || cmd->format == 100) {
-        bool ok = GraphicsImageDecode((str){ (const char *)raw, n }, out);
-
-        free(raw);
-        return ok;
+    if (GraphicsImageIsEncoded(raw) || cmd->format == 100) {
+        return GraphicsImageDecode(raw, memory, out);
     }
     if ((cmd->format != 24 && cmd->format != 32) || !w || !h || w > GRAPHICS_KITTY_MAX_DIM ||
-        h > GRAPHICS_KITTY_MAX_DIM || n < (size_t)w * h * (cmd->format / 8)) {
-        free(raw);
+        h > GRAPHICS_KITTY_MAX_DIM || raw.len < (size_t)w * h * (cmd->format / 8)) {
         return false;
     }
-    need = (size_t)w * h * 4;
-    if (cmd->format == 24) {
-        uint8_t *rgba = malloc(need);
-
-        if (!rgba) {
-            free(raw);
-            return false;
-        }
-        for (size_t i = 0; i < (size_t)w * h; i++) {
-            rgba[i * 4 + 0] = raw[i * 3 + 0];
-            rgba[i * 4 + 1] = raw[i * 3 + 1];
-            rgba[i * 4 + 2] = raw[i * 3 + 2];
-            rgba[i * 4 + 3] = 255;
-        }
-        free(raw);
-        raw = rgba;
-    } else if (n != need) {
-        uint8_t *rgba = malloc(need);
-
-        if (!rgba) {
-            free(raw);
-            return false;
-        }
-        memcpy(rgba, raw, need);
-        free(raw);
-        raw = rgba;
+    if (cmd->format == 32) {
+        *out = (bitmap){ w, h, (uint8_t *)raw.ptr, *memory };
+        *memory = (arena){ 0 };
+        return true;
     }
-    *out = (bitmap){ w, h, raw };
+    *out = (bitmap){ .width = w, .height = h };
+    out->rgba = ArenaTryPush(&out->memory, (size_t)w * h * 4);
+    if (!out->rgba) {
+        return false;
+    }
+    rgb = (const uint8_t *)raw.ptr;
+    for (size_t i = 0; i < (size_t)w * h; i++) {
+        out->rgba[i * 4 + 0] = rgb[i * 3 + 0];
+        out->rgba[i * 4 + 1] = rgb[i * 3 + 1];
+        out->rgba[i * 4 + 2] = rgb[i * 3 + 2];
+        out->rgba[i * 4 + 3] = 255;
+    }
     return true;
 }
 
 static bool
 GraphicsKittyPath(str payload, char path[GRAPHICS_PATH_MAX])
 {
+    uint8_t raw[2 * GRAPHICS_PATH_MAX];
     size_t n;
-    uint8_t *raw = SimdBase64DecodeAlloc(payload, &n);
     str p;
-    bool ok;
 
-    if (!raw) {
+    if (payload.len > sizeof raw || (n = SimdBase64DecodeText(payload, raw)) == SIZE_MAX) {
         return false;
     }
     p = StrTrim((str){ (const char *)raw, n });
-    ok = p.len && StrToCstr(p, path, GRAPHICS_PATH_MAX);
-    free(raw);
-    return ok;
+    return p.len && StrToCstr(p, path, GRAPHICS_PATH_MAX);
 }
 
 static uint8_t *
-GraphicsKittyLoadPayload(const kitty_command *cmd, size_t *len)
+GraphicsKittyReadFile(const kitty_command *cmd, arena *memory, size_t *len)
 {
     char path[GRAPHICS_PATH_MAX];
 
-    if (cmd->transmission == 'd') {
-        return SimdBase64DecodeAlloc(cmd->payload, len);
-    }
-    if ((cmd->transmission != 'f' && cmd->transmission != 't') || !GraphicsKittyPath(cmd->payload, path)) {
+    if (!GraphicsKittyPath(cmd->payload, path)) {
         return NULL;
     }
-    return cmd->transmission == 't' ? PlatformFileTakeTemp(path, GRAPHICS_KITTY_TEMP_MARK, KITTY_MAX_BYTES, len)
-                                    : PlatformFileRead(path, KITTY_MAX_BYTES, len);
+    return cmd->transmission == 't'
+               ? PlatformFileTakeTemp(memory, path, GRAPHICS_KITTY_TEMP_MARK, GRAPHICS_KITTY_MAX_BYTES, len)
+               : PlatformFileRead(memory, path, GRAPHICS_KITTY_MAX_BYTES, len);
 }
 
 static bool
@@ -1266,54 +1079,39 @@ GraphicsKittyPathExists(str payload)
     return GraphicsKittyPath(payload, path) && PlatformFileExists(path);
 }
 
-
-static int
-GraphicsKittyDecode(kitty_command cmd, bitmap *out)
+/* Take the bytes out of p, decoded from base64. */
+/* The payload of p, decoded in place if it is base64. Empty if it is not valid. */
+static str
+GraphicsKittyPendingBytes(kitty_pending *p)
 {
-    uint8_t *raw;
     size_t n;
 
-    if (!cmd.payload.len || !(raw = GraphicsKittyLoadPayload(&cmd, &n))) {
-        return -1;
+    if (p->cmd.transmission != 'd') {
+        return p->cmd.payload;
     }
-    return GraphicsKittyDecodeLoaded(raw, n, &cmd, out) ? 0 : -1;
+    n = SimdBase64DecodeText(p->cmd.payload, p->memory.base);
+    return (str){ (const char *)p->memory.base, n == SIZE_MAX ? 0 : n };
 }
 
+/* Takes the memory of pend. */
 static bool
-GraphicsKittyDecodePending(kitty_pending pend, uint32_t width, uint32_t height, bitmap *out)
+GraphicsKittyDecodePending(kitty_pending pend, bitmap *out)
 {
-    kitty_command cmd = GraphicsKittyCommandDefault();
-    uint8_t *raw;
-    size_t n;
     bool ok;
 
+    *out = (bitmap){ 0 };
     if (pend.is_sixel) {
-        ok = !GraphicsSixelDecode((str){ (const char *)pend.data, pend.data_len }, pend.sixel, out);
-        GraphicsKittyPendingFree(&pend);
-        return ok;
-    }
-    n = pend.data_len;
-    if (pend.b64) {
-        raw = SimdBase64DecodeAlloc((str){ (const char *)pend.data, pend.data_len }, &n);
-        GraphicsKittyPendingFree(&pend);
-    } else if (!pend.owned) {
-        raw = pend.data;
+        ok = GraphicsSixelDecode(pend.cmd.payload, pend.sixel, out);
     } else {
-        raw = malloc(n ? n : 1);
-        if (raw) {
-            memcpy(raw, pend.data, n);
-        }
-        GraphicsKittyPendingFree(&pend);
+        str raw = GraphicsKittyPendingBytes(&pend);
+
+        ok = raw.len && GraphicsKittyDecodeLoaded(&pend.memory, raw, &pend.cmd, out);
     }
-    if (!raw) {
-        return false;
+    ArenaRelease(&pend.memory);
+    if (!ok) {
+        ArenaRelease(&out->memory);
     }
-    cmd.format = pend.format;
-    cmd.width = width;
-    cmd.height = height;
-    cmd.compression = pend.compression;
-    cmd.data_size = pend.data_size;
-    return GraphicsKittyDecodeLoaded(raw, n, &cmd, out);
+    return ok;
 }
 
 static void
@@ -1321,81 +1119,67 @@ GraphicsKittyJobRun(void *arg)
 {
     kitty_job *job = arg;
 
-    job->ok = GraphicsKittyDecodePending(job->pend, job->width, job->height, &job->result);
+    job->ok = GraphicsKittyDecodePending(job->pend, &job->result);
     __atomic_store_n(&job->done, true, __ATOMIC_RELEASE);
 }
 
 static bool
 GraphicsKittySixelImage(str body, sixel_params params, kitty_image *out)
 {
-    memset(out, 0, sizeof *out);
-    if (!params.palette) {
-        bitmap size = GraphicsSixelMeasure(body, params);
-        uint8_t *data = malloc(body.len ? body.len : 1);
+    bitmap b = { 0 };
+    kitty_pending pend = { .is_sixel = true, .sixel = params };
+
+    if (params.palette) {
+        if (!GraphicsSixelDecode(body, params, &b)) {
+            ArenaRelease(&b.memory);
+            return false;
+        }
+    } else {
+        char *data = ArenaTryPush(&pend.memory, body.len);
 
         if (!data) {
+            ArenaRelease(&pend.memory);
             return false;
         }
         memcpy(data, body.ptr, body.len);
-        out->width = size.width;
-        out->height = size.height;
-        out->has_pending = true;
-        out->pending = (kitty_pending){ .data = data, .data_len = body.len, .is_sixel = true, .sixel = params };
-        return true;
+        pend.cmd.payload = (str){ data, body.len };
+        b = GraphicsSixelMeasure(body, params);
     }
-    {
-        bitmap b;
-
-        if (GraphicsSixelDecode(body, params, &b)) {
-            return false;
-        }
-        out->width = b.width;
-        out->height = b.height;
-        out->rgba = b.rgba;
-    }
+    *out = (kitty_image){ .width = b.width, .height = b.height, .rgba = b.rgba, .pixels = b.memory, .pending = pend };
     return true;
 }
 
 static uint32_t
 GraphicsKittyCellsFor(uint64_t pixels, uint32_t cell)
 {
-    uint64_t n = (pixels ? pixels - 1 : 0) / (cell ? cell : 1) + 1;
+    uint64_t n = (pixels ? pixels - 1 : 0) / cell + 1;
 
     return n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
 }
 
 static kitty_placement
-GraphicsKittyPlacementOf(const kitty_command *cmd, kitty_cursor cursor, uint8_t which)
+GraphicsKittyPlacementAt(const kitty_command *cmd, kitty_cursor cursor, uint8_t which)
 {
-    return (kitty_placement){
-        .image_id = cmd->id,
-        .place_id = cmd->place_id,
-        .col = cursor.col,
-        .row = cursor.base + cursor.row,
-        .columns = cmd->columns,
-        .rows = cmd->rows,
-        .src_x = cmd->src_x,
-        .src_y = cmd->src_y,
-        .src_w = cmd->src_w,
-        .src_h = cmd->src_h,
-        .screen = which,
-        .span_rows = 1,
-        .span_cols = 1,
-    };
+    kitty_placement p = cmd->place;
+
+    p.row = cursor.base + cursor.row;
+    p.col = cursor.col;
+    p.screen = which;
+    return p;
 }
 
 static kitty_rect
 GraphicsKittyPlacementCrop(const kitty_placement *p, const kitty_image *img)
 {
-    uint32_t x = p->src_x < img->width ? p->src_x : img->width;
-    uint32_t y = p->src_y < img->height ? p->src_y : img->height;
+    uint32_t x = MIN(p->src.x, img->width);
+    uint32_t y = MIN(p->src.y, img->height);
     uint32_t mw = img->width - x, mh = img->height - y;
 
     return (kitty_rect){
         x,
         y,
-        !p->src_w ? mw : p->src_w < mw ? p->src_w : mw,
-        !p->src_h ? mh : p->src_h < mh ? p->src_h : mh,
+        !p->src.w ? mw : MIN(p->src.w, mw),
+        !p->src.h ? mh : MIN(p->src.h, mh),
     };
 }
 
@@ -1411,15 +1195,15 @@ GraphicsKittyPlacementPixelSize(const kitty_placement *p, const kitty_image *img
         *height = 0;
         return;
     }
-    pw = p->columns ? (uint64_t)p->columns * cell_w : src.w;
-    ph = p->rows ? (uint64_t)p->rows * cell_h : src.h;
-    if (p->columns && !p->rows) {
+    pw = p->size.cols ? (uint64_t)p->size.cols * cell_w : src.w;
+    ph = p->size.rows ? (uint64_t)p->size.rows * cell_h : src.h;
+    if (p->size.cols && !p->size.rows) {
         unsigned __int128 v = (unsigned __int128)pw * src.h / src.w;
 
         ph = v > UINT64_MAX ? UINT64_MAX : (uint64_t)v;
         ph = ph ? ph : 1;
     }
-    if (p->rows && !p->columns) {
+    if (p->size.rows && !p->size.cols) {
         unsigned __int128 v = (unsigned __int128)ph * src.w / src.h;
 
         pw = v > UINT64_MAX ? UINT64_MAX : (uint64_t)v;
@@ -1429,20 +1213,19 @@ GraphicsKittyPlacementPixelSize(const kitty_placement *p, const kitty_image *img
     *height = ph;
 }
 
-static void
-GraphicsKittyPlacementSetSpan(kitty_placement *p, const kitty_image *img, uint32_t cell_w, uint32_t cell_h)
+static kitty_span
+GraphicsKittyPlacementSpan(const kitty_placement *p, const kitty_image *img, uint32_t cell_w, uint32_t cell_h)
 {
     uint64_t w, h;
 
-    GraphicsKittyPlacementPixelSize(p, img, cell_w ? cell_w : 1, cell_h ? cell_h : 1, &w, &h);
-    p->span_rows = GraphicsKittyCellsFor(h, cell_h);
-    p->span_cols = GraphicsKittyCellsFor(w, cell_w);
+    GraphicsKittyPlacementPixelSize(p, img, cell_w, cell_h, &w, &h);
+    return (kitty_span){ GraphicsKittyCellsFor(w, cell_w), GraphicsKittyCellsFor(h, cell_h) };
 }
 
 static int64_t
 GraphicsKittyPlacementEnd(const kitty_placement *p)
 {
-    return p->row + (p->rows > p->span_rows ? p->rows : p->span_rows);
+    return p->row + MAX(p->size.rows, p->span.rows);
 }
 
 static bool
@@ -1451,108 +1234,44 @@ GraphicsKittyPlacementVisible(const kitty_placement *p, int64_t base, uint16_t r
     return p->row < base + rows && GraphicsKittyPlacementEnd(p) > base;
 }
 
-static kitty_span
-GraphicsKittyVirtualCells(const kitty_virtual *v, const kitty_image *img, uint32_t cell_w, uint32_t cell_h)
-{
-    uint32_t cw = cell_w ? cell_w : 1, ch = cell_h ? cell_h : 1;
-    kitty_placement p = { .image_id = v->image_id, .place_id = v->place_id, .columns = v->columns, .rows = v->rows };
-    uint64_t w, h;
-
-    GraphicsKittyPlacementPixelSize(&p, img, cw, ch, &w, &h);
-    return (kitty_span){ GraphicsKittyCellsFor(w, cw), GraphicsKittyCellsFor(h, ch) };
-}
-
-static bool
-GraphicsKittyReserve(void **items, size_t *cap, size_t need, size_t size)
-{
-    size_t next = *cap;
-    void *grown;
-
-    if (need <= *cap) {
-        return true;
-    }
-    while (next < need) {
-        next = next + next / 2 + 8;
-    }
-    grown = realloc(*items, next * size);
-    if (!grown) {
-        return false;
-    }
-    *items = grown;
-    *cap = next;
-    return true;
-}
-
+/* Forget the image being received. With discard, skip the rest of it too. */
 static void
-GraphicsKittyStoreInit(kitty_store *s)
+GraphicsKittyStoreAbort(kitty_store *s, bool discard)
 {
-    memset(s, 0, sizeof *s);
-    s->pending = GraphicsKittyCommandDefault();
-    s->next_id = 1;
-    s->max_transfer = KITTY_MAX_BYTES;
-    s->max_cache_bytes = KITTY_MAX_BYTES;
-    s->next_serial = 1;
-    s->min_end[0] = INT64_MAX;
-    s->min_end[1] = INT64_MAX;
-    s->cell_w = 1;
-    s->cell_h = 1;
-}
-
-static void
-GraphicsKittyStoreRelease(kitty_store *s, kitty_image *img)
-{
-    (void)s;
-    free(img->rgba);
-    img->rgba = NULL;
-    if (img->has_pending) {
-        GraphicsKittyPendingFree(&img->pending);
-        img->has_pending = false;
-    }
-}
-
-static void
-GraphicsKittyStoreChunksFree(kitty_store *s)
-{
-    free(s->chunks);
-    s->chunks = NULL;
+    s->assembling = false;
+    s->discarding = discard;
     s->chunks_len = 0;
-    s->chunks_cap = 0;
+    ArenaRelease(&s->chunks);
+}
+
+static void
+GraphicsKittyImageRelease(kitty_image *img)
+{
+    ArenaRelease(&img->pixels);
+    ArenaRelease(&img->pending.memory);
 }
 
 static void
 GraphicsKittyStoreClear(kitty_store *s)
 {
     for (size_t i = 0; i < s->images_len; i++) {
-        GraphicsKittyStoreRelease(s, &s->images[i]);
+        GraphicsKittyImageRelease(&s->images[i]);
     }
     s->images_len = 0;
     s->placements_len = 0;
     s->virtuals_len = 0;
-    s->min_end[0] = INT64_MAX;
-    s->min_end[1] = INT64_MAX;
-    s->assembling = false;
-    s->discarding = false;
-    s->pending = GraphicsKittyCommandDefault();
-    GraphicsKittyStoreChunksFree(s);
+    GraphicsKittyStoreAbort(s, false);
 }
 
 static void
-GraphicsKittyStoreFree(kitty_store *s)
+GraphicsKittyStoreRelease(kitty_store *s)
 {
-    for (size_t i = 0; i < s->jobs_len; i++) {
-        kitty_job *job = s->jobs[i];
-
-        PlatformThreadJoin(job->thread);
-        if (job->ok) {
-            GraphicsBitmapFree(&job->result);
-        }
-        free(job);
+    for (size_t i = 0; i < KITTY_MAX_JOBS; i++) {
+        PlatformThreadJoin(&s->jobs[i].thread);
+        ArenaRelease(&s->jobs[i].result.memory);
     }
-    free(s->jobs);
     GraphicsKittyStoreClear(s);
-    free(s->placements);
-    free(s->virtuals);
-    free(s->images);
+    ArenaRelease(&s->scratch);
     memset(s, 0, sizeof *s);
 }
 
@@ -1590,57 +1309,47 @@ GraphicsKittyStoreHasPlacement(const kitty_store *s, uint32_t id)
 }
 
 static void
-GraphicsKittyStoreRemovePlacementAt(kitty_store *s, size_t i)
+GraphicsKittyPlacementsRemoveAt(kitty_placement *list, size_t *len, size_t i)
 {
-    memmove(s->placements + i, s->placements + i + 1, (s->placements_len - i - 1) * sizeof *s->placements);
-    s->placements_len--;
+    memmove(list + i, list + i + 1, (*len - i - 1) * sizeof *list);
+    --*len;
 }
 
 static void
-GraphicsKittyStoreRemoveVirtualAt(kitty_store *s, size_t i)
+GraphicsKittyPlacementsRemove(kitty_placement *list, size_t *len, uint32_t id, uint32_t place_id)
 {
-    memmove(s->virtuals + i, s->virtuals + i + 1, (s->virtuals_len - i - 1) * sizeof *s->virtuals);
-    s->virtuals_len--;
+    for (size_t i = *len; i-- > 0;) {
+        if (list[i].image_id == id && (!place_id || list[i].place_id == place_id)) {
+            GraphicsKittyPlacementsRemoveAt(list, len, i);
+        }
+    }
+}
+
+/* Remove the placements of an image, or with a place_id only that one. */
+static void
+GraphicsKittyStoreRemovePlacements(kitty_store *s, uint32_t id, uint32_t place_id)
+{
+    GraphicsKittyPlacementsRemove(s->placements, &s->placements_len, id, place_id);
+    GraphicsKittyPlacementsRemove(s->virtuals, &s->virtuals_len, id, place_id);
 }
 
 static void
 GraphicsKittyStoreRemoveImageAt(kitty_store *s, size_t i)
 {
-    GraphicsKittyStoreRelease(s, &s->images[i]);
+    GraphicsKittyImageRelease(&s->images[i]);
     memmove(s->images + i, s->images + i + 1, (s->images_len - i - 1) * sizeof *s->images);
     s->images_len--;
 }
 
 static void
-GraphicsKittyStoreRemoveVirtual(kitty_store *s, uint32_t id, uint32_t place_id)
-{
-    for (size_t i = s->virtuals_len; i-- > 0;) {
-        if (s->virtuals[i].image_id == id && (!place_id || s->virtuals[i].place_id == place_id)) {
-            GraphicsKittyStoreRemoveVirtualAt(s, i);
-        }
-    }
-}
-
-static void
-GraphicsKittyStoreDropImagePlacements(kitty_store *s, uint32_t id)
-{
-    for (size_t i = s->placements_len; i-- > 0;) {
-        if (s->placements[i].image_id == id) {
-            GraphicsKittyStoreRemovePlacementAt(s, i);
-        }
-    }
-    GraphicsKittyStoreRemoveVirtual(s, id, 0);
-}
-
-static void
 GraphicsKittyStoreRemoveImage(kitty_store *s, uint32_t id)
 {
-    for (size_t i = s->images_len; i-- > 0;) {
-        if (s->images[i].id == id) {
-            GraphicsKittyStoreRemoveImageAt(s, i);
-        }
+    const kitty_image *img = GraphicsKittyStoreFind(s, id);
+
+    if (img) {
+        GraphicsKittyStoreRemoveImageAt(s, (size_t)(img - s->images));
     }
-    GraphicsKittyStoreDropImagePlacements(s, id);
+    GraphicsKittyStoreRemovePlacements(s, id, 0);
 }
 
 static void
@@ -1671,51 +1380,21 @@ GraphicsKittyStoreDropScreen(kitty_store *s, uint8_t which)
 {
     for (size_t i = s->placements_len; i-- > 0;) {
         if (s->placements[i].screen == which) {
-            GraphicsKittyStoreRemovePlacementAt(s, i);
+            GraphicsKittyPlacementsRemoveAt(s->placements, &s->placements_len, i);
         }
     }
     GraphicsKittyStoreGcUnplaced(s);
 }
 
-static bool
-GraphicsKittyStoreVirtualFor(const kitty_store *s, uint32_t id, uint32_t place_id, kitty_virtual *out)
+static const kitty_placement *
+GraphicsKittyStoreVirtual(const kitty_store *s, uint32_t id)
 {
     for (size_t i = 0; i < s->virtuals_len; i++) {
-        if (s->virtuals[i].image_id == id && (!place_id || s->virtuals[i].place_id == place_id)) {
-            *out = s->virtuals[i];
-            return true;
+        if (s->virtuals[i].image_id == id) {
+            return &s->virtuals[i];
         }
     }
-    return false;
-}
-
-static bool
-GraphicsKittyStorePlaceVirtual(kitty_store *s, const kitty_command *cmd)
-{
-    kitty_virtual v = { cmd->id, cmd->place_id, cmd->columns, cmd->rows };
-    kitty_image *img;
-
-    for (size_t i = 0; i < s->virtuals_len; i++) {
-        if (s->virtuals[i].image_id == cmd->id && s->virtuals[i].place_id == cmd->place_id) {
-            s->virtuals[i] = v;
-            s->dirty = true;
-            return true;
-        }
-    }
-    if (s->virtuals_len >= KITTY_MAX_PLACEMENTS) {
-        GraphicsKittyStoreRemoveVirtualAt(s, 0);
-    }
-    if (!GraphicsKittyReserve((void **)&s->virtuals, &s->virtuals_cap, s->virtuals_len + 1, sizeof *s->virtuals)) {
-        return false;
-    }
-    s->virtuals[s->virtuals_len++] = v;
-    img = GraphicsKittyStoreFindMut(s, cmd->id);
-    if (img) {
-        img->placed = true;
-    }
-    GraphicsKittyStoreGcUnplaced(s);
-    s->dirty = true;
-    return true;
+    return NULL;
 }
 
 static void
@@ -1734,10 +1413,10 @@ GraphicsKittyStoreExpire(kitty_store *s, uint8_t which, int64_t oldest)
             continue;
         }
         if (end <= oldest) {
-            GraphicsKittyStoreRemovePlacementAt(s, i);
+            GraphicsKittyPlacementsRemoveAt(s->placements, &s->placements_len, i);
             GraphicsKittyStoreFreeIfOrphan(s, p.image_id);
         } else {
-            low = low < end ? low : end;
+            low = MIN(low, end);
         }
     }
     s->min_end[which] = low;
@@ -1758,12 +1437,12 @@ GraphicsKittyStoreScrollRegion(kitty_store *s, uint8_t which, int64_t base, uint
         if (GraphicsKittyPlacementEnd(p) <= lo) {
             uint32_t id = p->image_id;
 
-            GraphicsKittyStoreRemovePlacementAt(s, i);
+            GraphicsKittyPlacementsRemoveAt(s->placements, &s->placements_len, i);
             GraphicsKittyStoreFreeIfOrphan(s, id);
         } else {
             int64_t end = GraphicsKittyPlacementEnd(p);
 
-            s->min_end[which] = s->min_end[which] < end ? s->min_end[which] : end;
+            s->min_end[which] = MIN(s->min_end[which], end);
         }
     }
 }
@@ -1781,9 +1460,9 @@ GraphicsKittyStorePlacementsChanged(kitty_store *s)
         if (!img) {
             continue;
         }
-        GraphicsKittyPlacementSetSpan(p, img, s->cell_w, s->cell_h);
+        p->span = GraphicsKittyPlacementSpan(p, img, s->cell_w, s->cell_h);
         end = GraphicsKittyPlacementEnd(p);
-        s->min_end[p->screen] = s->min_end[p->screen] < end ? s->min_end[p->screen] : end;
+        s->min_end[p->screen] = MIN(s->min_end[p->screen], end);
     }
     s->dirty = true;
 }
@@ -1818,17 +1497,10 @@ GraphicsKittyStoreMoveTo(kitty_store *s, uint8_t which, const grid_anchor *moved
     GraphicsKittyStorePlacementsChanged(s);
 }
 
-static bool
-GraphicsKittyStoreHasPlacements(const kitty_store *s)
-{
-    return s->placements_len != 0;
-}
-
 static void
 GraphicsKittyStoreSetCellSize(kitty_store *s, uint32_t cell_w, uint32_t cell_h)
 {
-    cell_w = cell_w ? cell_w : 1;
-    cell_h = cell_h ? cell_h : 1;
+    assert(cell_w && cell_h);
     if (s->cell_w == cell_w && s->cell_h == cell_h) {
         return;
     }
@@ -1837,21 +1509,15 @@ GraphicsKittyStoreSetCellSize(kitty_store *s, uint32_t cell_w, uint32_t cell_h)
     GraphicsKittyStorePlacementsChanged(s);
 }
 
-static kitty_span
-GraphicsKittyStoreSpanOf(const kitty_store *s, uint64_t width, uint64_t height)
-{
-    return (kitty_span){ GraphicsKittyCellsFor(width, s->cell_w), GraphicsKittyCellsFor(height, s->cell_h) };
-}
-
 static size_t
 GraphicsKittyImageBytes(const kitty_image *img)
 {
     unsigned __int128 px = (unsigned __int128)img->width * img->height * 4;
     size_t rgba = px > SIZE_MAX ? SIZE_MAX : (size_t)px;
-    size_t encoded = img->has_pending ? img->pending.data_len : img->rgba ? rgba : 0;
-    size_t most = rgba > encoded ? rgba : encoded;
+    size_t encoded = img->pending.memory.base ? img->pending.cmd.payload.len : img->rgba ? rgba : 0;
+    size_t most = MAX(rgba, encoded);
 
-    return img->cache_cost > most ? img->cache_cost : most;
+    return MAX(img->cache_cost, most);
 }
 
 static size_t
@@ -1870,7 +1536,9 @@ GraphicsKittyStoreCacheBytes(const kitty_store *s)
 static bool
 GraphicsKittyStoreMakeRoom(kitty_store *s, size_t bytes, uint32_t protect, bool inserting)
 {
-    if (bytes > s->max_cache_bytes) {
+    size_t max = s->max_cache_bytes ? s->max_cache_bytes : GRAPHICS_KITTY_MAX_BYTES;
+
+    if (bytes > max) {
         return false;
     }
     for (;;) {
@@ -1879,8 +1547,8 @@ GraphicsKittyStoreMakeRoom(kitty_store *s, size_t bytes, uint32_t protect, bool 
         bool found = false;
         uint32_t victim = 0;
 
-        if (GraphicsKittyStoreCacheBytes(s) - old <= s->max_cache_bytes - bytes &&
-            (!inserting || s->images_len < GRAPHICS_KITTY_MAX_IMAGES)) {
+        if (GraphicsKittyStoreCacheBytes(s) - old <= max - bytes &&
+            (!inserting || s->images_len < KITTY_MAX_IMAGES)) {
             return true;
         }
         for (size_t i = 0; i < s->images_len; i++) {
@@ -1905,77 +1573,64 @@ GraphicsKittyStoreMakeRoom(kitty_store *s, size_t bytes, uint32_t protect, bool 
     }
 }
 
-static uint64_t
-GraphicsKittyStoreNewSerial(kitty_store *s)
-{
-    return s->next_serial++;
-}
-
 static bool
 GraphicsKittyStoreUpsertImage(kitty_store *s, kitty_image img)
 {
-    kitty_image cached = img;
-    bool inserting;
+    kitty_image *slot;
 
-    cached.cache_cost = GraphicsKittyImageBytes(&img);
-    cached.serial = GraphicsKittyStoreNewSerial(s);
-    inserting = !GraphicsKittyStoreFind(s, img.id);
-    if (inserting && s->images_len < GRAPHICS_KITTY_MAX_IMAGES &&
-        !GraphicsKittyReserve((void **)&s->images, &s->images_cap, s->images_len + 1, sizeof *s->images)) {
+    img.cache_cost = GraphicsKittyImageBytes(&img);
+    img.serial = s->next_serial++;
+    if (!GraphicsKittyStoreMakeRoom(s, img.cache_cost, img.id, !GraphicsKittyStoreFind(s, img.id))) {
         return false;
     }
-    if (!GraphicsKittyStoreMakeRoom(s, GraphicsKittyImageBytes(&img), img.id, inserting)) {
-        return false;
+    slot = GraphicsKittyStoreFindMut(s, img.id);
+    if (slot) {
+        GraphicsKittyImageRelease(slot);
+        GraphicsKittyStoreRemovePlacements(s, img.id, 0);
+    } else {
+        slot = &s->images[s->images_len++];
     }
-    for (size_t i = 0; i < s->images_len; i++) {
-        if (s->images[i].id == img.id) {
-            GraphicsKittyStoreRelease(s, &s->images[i]);
-            s->images[i] = cached;
-            GraphicsKittyStoreDropImagePlacements(s, img.id);
-            return true;
-        }
-    }
-    s->images[s->images_len++] = cached;
+    *slot = img;
     return true;
 }
 
+/* False if there is no such image. */
 static bool
 GraphicsKittyStorePlace(kitty_store *s, const kitty_command *cmd, kitty_cursor cursor, uint8_t which)
 {
-    kitty_image *img = GraphicsKittyStoreFindMut(s, cmd->id);
-    kitty_placement p;
-    int64_t end;
+    kitty_placement p = GraphicsKittyPlacementAt(cmd, cursor, which);
+    kitty_placement *list = cmd->is_virtual ? s->virtuals : s->placements;
+    size_t *len = cmd->is_virtual ? &s->virtuals_len : &s->placements_len, at = *len;
+    kitty_image *img = GraphicsKittyStoreFindMut(s, p.image_id);
+    bool full;
 
     if (!img) {
         return false;
     }
-    p = GraphicsKittyPlacementOf(cmd, cursor, which);
-    GraphicsKittyPlacementSetSpan(&p, img, s->cell_w, s->cell_h);
-    end = GraphicsKittyPlacementEnd(&p);
-    if (cmd->place_id) {
-        for (size_t i = 0; i < s->placements_len; i++) {
-            if (s->placements[i].image_id == cmd->id && s->placements[i].place_id == cmd->place_id) {
-                s->placements[i] = p;
-                img->placed = true;
-                s->min_end[which] = s->min_end[which] < end ? s->min_end[which] : end;
-                return true;
-            }
+    for (size_t i = 0; i < *len && (p.place_id || cmd->is_virtual); i++) {
+        if (list[i].image_id == p.image_id && list[i].place_id == p.place_id) {
+            at = i;
+            break;
         }
     }
-    if (s->placements_len >= KITTY_MAX_PLACEMENTS) {
-        GraphicsKittyStoreRemovePlacementAt(s, 0);
+    full = at == KITTY_MAX_PLACEMENTS;
+    if (full) {
+        GraphicsKittyPlacementsRemoveAt(list, len, 0);
+        at--;
+    }
+    p.span = GraphicsKittyPlacementSpan(&p, img, s->cell_w, s->cell_h);
+    list[at] = p;
+    *len += at == *len;
+    img->placed = true;
+    if (!cmd->is_virtual) {
+        int64_t end = GraphicsKittyPlacementEnd(&p);
+
+        s->min_end[which] = MIN(s->min_end[which], end);
+    }
+    if (full) {
         GraphicsKittyStoreGcUnplaced(s);
     }
-    if (!GraphicsKittyReserve((void **)&s->placements, &s->placements_cap, s->placements_len + 1,
-                              sizeof *s->placements)) {
-        return false;
-    }
-    s->placements[s->placements_len++] = p;
-    img = GraphicsKittyStoreFindMut(s, cmd->id);
-    if (img) {
-        img->placed = true;
-    }
-    s->min_end[which] = s->min_end[which] < end ? s->min_end[which] : end;
+    s->dirty = true;
     return true;
 }
 
@@ -1987,10 +1642,10 @@ GraphicsKittyStoreReply(kitty_store *s, const kitty_command *cmd, const char *ms
     if (cmd->quiet >= 2 || (cmd->quiet == 1 && !is_error)) {
         return;
     }
-    if (cmd->id && cmd->place_id) {
-        n = stbsp_snprintf(s->reply, sizeof s->reply, "\x1b_Gi=%u,p=%u;%s\x1b\\", cmd->id, cmd->place_id, msg);
-    } else if (cmd->id) {
-        n = stbsp_snprintf(s->reply, sizeof s->reply, "\x1b_Gi=%u;%s\x1b\\", cmd->id, msg);
+    if (cmd->place.image_id && cmd->place.place_id) {
+        n = stbsp_snprintf(s->reply, sizeof s->reply, "\x1b_Gi=%u,p=%u;%s\x1b\\", cmd->place.image_id, cmd->place.place_id, msg);
+    } else if (cmd->place.image_id) {
+        n = stbsp_snprintf(s->reply, sizeof s->reply, "\x1b_Gi=%u;%s\x1b\\", cmd->place.image_id, msg);
     } else {
         n = stbsp_snprintf(s->reply, sizeof s->reply, "\x1b_G;%s\x1b\\", msg);
     }
@@ -2034,96 +1689,74 @@ GraphicsKittyStoreQuery(kitty_store *s, const kitty_command *cmd)
     }
 }
 
+/* Read the file of p, if its payload is in one, and set the size of the image. */
 static bool
-GraphicsKittyStoreLoad(kitty_store *s, const kitty_command *cmd, uint8_t *owned, size_t owned_len, kitty_image *out)
+GraphicsKittyPendingOpen(kitty_pending *p, arena *scratch, size_t *cost)
 {
-    kitty_pending pend = { 0 };
-    bool b64 = cmd->transmission == 'd', sized = false;
-    uint32_t w = cmd->width, h = cmd->height;
-    size_t encoded_size, size;
+    kitty_command *cmd = &p->cmd;
+    str *data = &cmd->payload;
+    uint32_t *w = &cmd->width, *h = &cmd->height;
+    bool pixels = cmd->format == 24 || cmd->format == 32, b64 = cmd->transmission == 'd';
+    size_t n;
 
-    if (!cmd->payload.len || (cmd->compression && cmd->compression != 'z')) {
-        free(owned);
+    if (!data->len || (cmd->compression && cmd->compression != 'z')) {
         return false;
     }
-    if (owned) {
-        pend.data = (uint8_t *)cmd->payload.ptr;
-        pend.data_len = cmd->payload.len;
-        pend.owned = owned;
-        pend.owned_len = owned_len;
-    } else if (b64) {
-        pend.data = s->chunks_len < s->chunks_cap ? realloc(s->chunks, s->chunks_len) : s->chunks;
-        pend.data = pend.data ? pend.data : s->chunks;
-        pend.data_len = s->chunks_len;
-        s->chunks = NULL;
-        s->chunks_len = 0;
-        s->chunks_cap = 0;
-    } else {
-        pend.data = GraphicsKittyLoadPayload(cmd, &pend.data_len);
-        if (!pend.data) {
+    if (!b64) {
+        arena file = { 0 };
+        uint8_t *bytes = GraphicsKittyReadFile(cmd, &file, &n);
+
+        ArenaRelease(&p->memory);
+        p->memory = file;
+        if (!bytes) {
             return false;
         }
+        *data = (str){ (const char *)bytes, n };
     }
-    pend.b64 = b64;
-    pend.format = cmd->format;
-    pend.compression = cmd->compression;
-    encoded_size = pend.data_len;
-    if (!b64) {
-        GraphicsKittyStoreChunksFree(s);
-    }
+    *cost = data->len;
     if (cmd->compression) {
-        if (!GraphicsKittyCompressionSize(cmd, &size)) {
-            goto fail;
-        }
-        if (cmd->format != 24 && cmd->format != 32) {
-            if (GraphicsInflatedPngSize(pend.data, pend.data_len, pend.b64, &w, &h)) {
-                sized = true;
-                pend.data_size = cmd->data_size;
-            } else {
-                uint8_t *compressed, *raw;
-                size_t n, raw_len;
+        str raw;
 
-                if (b64) {
-                    compressed = SimdBase64DecodeAlloc((str){ (const char *)pend.data, pend.data_len }, &n);
-                } else if (!pend.owned) {
-                    n = pend.data_len;
-                    compressed = pend.data;
-                    pend.data = NULL;
-                } else {
-                    n = pend.data_len;
-                    compressed = malloc(n);
-                    if (compressed) {
-                        memcpy(compressed, pend.data, n);
-                    }
-                }
-                if (!compressed || !GraphicsKittyInflate(compressed, n, cmd, &raw, &raw_len)) {
-                    goto fail;
-                }
-                GraphicsKittyPendingFree(&pend);
-                pend = (kitty_pending){ .data = raw, .data_len = raw_len, .format = cmd->format };
-            }
+        if (!GraphicsKittyCompressionSize(cmd, &n)) {
+            return false;
         }
-    }
-    if (cmd->format == 24 || cmd->format == 32) {
-        if (!pend.compression && !GraphicsPngSize(pend.data, pend.data_len, pend.b64, &w, &h) &&
-            (!w || !h || w > GRAPHICS_KITTY_MAX_DIM || h > GRAPHICS_KITTY_MAX_DIM)) {
-            goto fail;
+        if (pixels || GraphicsProbeSize(*data, b64, GraphicsInflatedPngProbe, scratch, w, h)) {
+            return true;
         }
-    } else if (!sized && !GraphicsPngSize(pend.data, pend.data_len, pend.b64, &w, &h) &&
-               !GraphicsEncodedSize(pend.data, pend.data_len, pend.b64, &w, &h)) {
-        goto fail;
+        raw = GraphicsKittyPendingBytes(p);
+        if (!raw.len || !GraphicsKittyInflate(&p->memory, &raw, cmd)) {
+            return false;
+        }
+        *data = raw;
+        *cost = MAX(*cost, raw.len);
+        cmd->transmission = 'f';
+        cmd->compression = 0;
+        b64 = false;
     }
-    *out = (kitty_image){
-        .width = w,
-        .height = h,
-        .has_pending = true,
-        .pending = pend,
-        .cache_cost = encoded_size > pend.data_len ? encoded_size : pend.data_len,
-    };
+    if (GraphicsPngSize(*data, b64, w, h)) {
+        return true;
+    }
+    if (pixels) {
+        return *w && *h && *w <= GRAPHICS_KITTY_MAX_DIM && *h <= GRAPHICS_KITTY_MAX_DIM;
+    }
+    return GraphicsProbeSize(*data, b64, GraphicsImageInfo, scratch, w, h);
+}
+
+/* Make an image of cmd, to be decoded once visible. Takes memory, which holds the payload. */
+static bool
+GraphicsKittyStoreLoad(kitty_store *s, const kitty_command *cmd, arena memory, kitty_image *out)
+{
+    kitty_pending pend = { .memory = memory, .cmd = *cmd };
+    size_t cost;
+    bool ok = GraphicsKittyPendingOpen(&pend, &s->scratch, &cost);
+
+    ArenaRewind(&s->scratch, 0);
+    if (!ok) {
+        ArenaRelease(&pend.memory);
+        return false;
+    }
+    *out = (kitty_image){ .width = pend.cmd.width, .height = pend.cmd.height, .pending = pend, .cache_cost = cost };
     return true;
-fail:
-    GraphicsKittyPendingFree(&pend);
-    return false;
 }
 
 static uint32_t
@@ -2146,78 +1779,50 @@ GraphicsKittyStoreMovedCursor(const kitty_store *s, const kitty_command *cmd, ki
                               uint16_t rows, kitty_cursor *out)
 {
     const kitty_image *img;
-    kitty_placement p;
     kitty_span span;
-    uint64_t w, h;
-    uint32_t r, c;
+    uint64_t w, h, r, c;
 
-    if (!cmd->cursor_move || !cols || !rows || !(img = GraphicsKittyStoreFind(s, cmd->id))) {
+    if (cmd->is_virtual || !cmd->cursor_move || !cols || !rows ||
+        !(img = GraphicsKittyStoreFind(s, cmd->place.image_id))) {
         return false;
     }
-    p = GraphicsKittyPlacementOf(cmd, cursor, 0);
-    GraphicsKittyPlacementPixelSize(&p, img, s->cell_w, s->cell_h, &w, &h);
+    GraphicsKittyPlacementPixelSize(&cmd->place, img, s->cell_w, s->cell_h, &w, &h);
     if (!w || !h) {
         return false;
     }
-    span = GraphicsKittyStoreSpanOf(s, w, h);
-    r = (uint32_t)cursor.row + (span.rows < UINT16_MAX ? span.rows : UINT16_MAX);
-    c = (uint32_t)cursor.col + (span.cols < UINT16_MAX ? span.cols : UINT16_MAX);
-    r = r < UINT16_MAX ? r : UINT16_MAX;
-    c = c < UINT16_MAX ? c : UINT16_MAX;
+    span = GraphicsKittyPlacementSpan(&cmd->place, img, s->cell_w, s->cell_h);
+    r = (uint64_t)cursor.row + span.rows;
+    c = (uint64_t)cursor.col + span.cols;
     *out = cursor;
-    out->row = (uint16_t)(r < rows - 1u ? r : rows - 1u);
-    out->col = (uint16_t)(c < cols - 1u ? c : cols - 1u);
+    out->row = (uint16_t)MIN(r, rows - 1u);
+    out->col = (uint16_t)MIN(c, cols - 1u);
     return true;
 }
 
 static bool
-GraphicsKittyStoreFinish(kitty_store *s, kitty_command cmd, uint8_t *owned, size_t owned_len, kitty_cursor cursor,
-                         uint16_t cols, uint16_t rows, uint8_t which, kitty_cursor *moved)
+GraphicsKittyStoreFinish(kitty_store *s, kitty_command cmd, arena memory, kitty_cursor cursor, uint16_t cols,
+                         uint16_t rows, uint8_t which, kitty_cursor *moved)
 {
     kitty_image img;
-    kitty_command placed;
-    uint32_t id;
-    bool shown;
 
-    if (!GraphicsKittyStoreLoad(s, &cmd, owned, owned_len, &img)) {
-        GraphicsKittyStoreChunksFree(s);
+    if (!GraphicsKittyStoreLoad(s, &cmd, memory, &img)) {
         GraphicsKittyStoreFail(s, &cmd, "EINVAL:could not load image");
         return false;
     }
-    id = cmd.id ? cmd.id : GraphicsKittyStoreTakeId(s);
-    img.id = id;
-    img.assigned = !cmd.id;
+    img.assigned = !cmd.place.image_id;
+    img.id = img.assigned ? GraphicsKittyStoreTakeId(s) : cmd.place.image_id;
     if (!GraphicsKittyStoreUpsertImage(s, img)) {
-        GraphicsKittyStoreRelease(s, &img);
+        GraphicsKittyImageRelease(&img);
         GraphicsKittyStoreFail(s, &cmd, "EINVAL:could not load image");
         return false;
     }
-    placed = cmd;
-    placed.id = id;
+    cmd.place.image_id = img.id;
     s->dirty = true;
-    shown = cmd.action != 'T'   ? true
-            : cmd.is_virtual ? GraphicsKittyStorePlaceVirtual(s, &placed)
-                             : GraphicsKittyStorePlace(s, &placed, cursor, which);
-    if (!shown) {
-        GraphicsKittyStoreFail(s, &placed, "ENOMEM:out of memory");
-        return false;
+    if (cmd.action == 'T') {
+        GraphicsKittyStorePlace(s, &cmd, cursor, which);
     }
-    GraphicsKittyStoreOk(s, &placed);
-    if (cmd.action == 'T' && !cmd.is_virtual) {
-        return GraphicsKittyStoreMovedCursor(s, &placed, cursor, cols, rows, moved);
-    }
-    return false;
-}
-
-static void
-GraphicsKittyStoreRemovePlacement(kitty_store *s, uint32_t id, uint32_t place_id)
-{
-    for (size_t i = s->placements_len; i-- > 0;) {
-        if (s->placements[i].image_id == id && (!place_id || s->placements[i].place_id == place_id)) {
-            GraphicsKittyStoreRemovePlacementAt(s, i);
-        }
-    }
-    GraphicsKittyStoreRemoveVirtual(s, id, place_id);
+    GraphicsKittyStoreOk(s, &cmd);
+    return cmd.action == 'T' && GraphicsKittyStoreMovedCursor(s, &cmd, cursor, cols, rows, moved);
 }
 
 static void
@@ -2227,11 +1832,11 @@ GraphicsKittyStoreRemoveAtCursor(kitty_store *s, kitty_cursor cursor, uint8_t wh
 
     for (size_t i = s->placements_len; i-- > 0;) {
         const kitty_placement *p = &s->placements[i];
-        uint32_t span = p->columns > p->span_cols ? p->columns : p->span_cols;
+        uint32_t span = MAX(p->size.cols, p->span.cols);
 
         if (p->screen == which && p->row <= row && row < GraphicsKittyPlacementEnd(p) && p->col <= cursor.col &&
             (int64_t)cursor.col < (int64_t)p->col + span) {
-            GraphicsKittyStoreRemovePlacementAt(s, i);
+            GraphicsKittyPlacementsRemoveAt(s->placements, &s->placements_len, i);
         }
     }
 }
@@ -2245,7 +1850,7 @@ GraphicsKittyStoreDropVisible(kitty_store *s, uint8_t which, int64_t base, uint1
         if (s->placements[i].screen != which || !GraphicsKittyPlacementVisible(&s->placements[i], base, rows)) {
             continue;
         }
-        GraphicsKittyStoreRemovePlacementAt(s, i);
+        GraphicsKittyPlacementsRemoveAt(s->placements, &s->placements_len, i);
         any = true;
     }
     if (any) {
@@ -2259,65 +1864,49 @@ GraphicsKittyStoreDelete(kitty_store *s, const kitty_command *cmd, kitty_cursor 
                          uint16_t rows)
 {
     size_t placements_before = s->placements_len, virtuals_before = s->virtuals_len, images_before = s->images_len;
-    uint32_t affected[KITTY_MAX_PLACEMENTS];
+    uint32_t affected[KITTY_MAX_PLACEMENTS + 1];
     size_t n = 0;
     bool free_data = cmd->delete_what >= 'A' && cmd->delete_what <= 'Z';
     uint8_t kind = free_data ? (uint8_t)(cmd->delete_what + ('a' - 'A')) : cmd->delete_what;
+    kitty_rect at = cmd->place.src;
 
-    s->assembling = false;
-    s->discarding = false;
-    s->pending = GraphicsKittyCommandDefault();
-    GraphicsKittyStoreChunksFree(s);
-    for (size_t i = 0; i < s->placements_len; i++) {
-        bool seen = false;
-
-        for (size_t k = 0; k < n && !seen; k++) {
-            seen = affected[k] == s->placements[i].image_id;
-        }
-        if (!seen) {
-            affected[n++] = s->placements[i].image_id;
-        }
+    GraphicsKittyStoreAbort(s, false);
+    while (n < s->placements_len) {
+        affected[n] = s->placements[n].image_id;
+        n++;
     }
     switch (kind) {
     case 'a':
         GraphicsKittyStoreDropVisible(s, which, cursor.base, rows);
         break;
     case 'i':
-        GraphicsKittyStoreRemovePlacement(s, cmd->id, cmd->place_id);
+        GraphicsKittyStoreRemovePlacements(s, cmd->place.image_id, cmd->place.place_id);
+        affected[n++] = cmd->place.image_id;
         break;
-    case 'p': {
-        kitty_cursor point = cursor;
-
-        if (!cmd->src_x || !cmd->src_y || cmd->src_x > cols || cmd->src_y > rows) {
+    case 'p':
+        if (!at.x || !at.y || at.x > cols || at.y > rows) {
             return;
         }
-        point.col = (uint16_t)(cmd->src_x - 1);
-        point.row = (uint16_t)(cmd->src_y - 1);
-        GraphicsKittyStoreRemoveAtCursor(s, point, which);
+        cursor.col = (uint16_t)(at.x - 1);
+        cursor.row = (uint16_t)(at.y - 1);
+        GraphicsKittyStoreRemoveAtCursor(s, cursor, which);
         break;
-    }
     case 'c':
         GraphicsKittyStoreRemoveAtCursor(s, cursor, which);
         break;
     default:
         return;
     }
-    if (free_data) {
-        for (size_t k = 0; k < n; k++) {
-            if (!GraphicsKittyStoreHasPlacement(s, affected[k])) {
-                GraphicsKittyStoreRemoveImage(s, affected[k]);
-            }
-        }
-        if (kind == 'i' && !GraphicsKittyStoreHasPlacement(s, cmd->id)) {
-            GraphicsKittyStoreRemoveImage(s, cmd->id);
+    for (size_t k = 0; free_data && k < n; k++) {
+        if (!GraphicsKittyStoreHasPlacement(s, affected[k])) {
+            GraphicsKittyStoreRemoveImage(s, affected[k]);
         }
     }
     GraphicsKittyStoreGcUnplaced(s);
-    if (s->placements_len == placements_before && s->virtuals_len == virtuals_before &&
-        s->images_len == images_before) {
-        return;
+    if (s->placements_len != placements_before || s->virtuals_len != virtuals_before ||
+        s->images_len != images_before) {
+        GraphicsKittyStorePlacementsChanged(s);
     }
-    GraphicsKittyStorePlacementsChanged(s);
 }
 
 static bool
@@ -2325,104 +1914,83 @@ GraphicsKittyStoreApply(kitty_store *s, str bytes, kitty_cursor cursor, uint16_t
                         const kitty_donor *donor, kitty_cursor *moved)
 {
     kitty_command cmd, done;
+    size_t max = s->max_transfer ? s->max_transfer : GRAPHICS_KITTY_MAX_BYTES;
+    arena memory;
 
     if (!GraphicsKittyParse(bytes, &cmd)) {
         return false;
     }
-    if (cmd.action == 'q') {
+    switch (cmd.action) {
+    case 'q':
         GraphicsKittyStoreQuery(s, &cmd);
         return false;
-    }
-    if (cmd.action == 'd') {
+    case 'd':
         GraphicsKittyStoreDelete(s, &cmd, cursor, which, cols, rows);
         return false;
-    }
-    if (cmd.action == 'p') {
-        if (!GraphicsKittyStoreFind(s, cmd.id)) {
+    case 'p':
+        if (!GraphicsKittyStorePlace(s, &cmd, cursor, which)) {
             GraphicsKittyStoreFail(s, &cmd, "ENOENT:image not found");
             return false;
         }
-        if (cmd.is_virtual) {
-            if (GraphicsKittyStorePlaceVirtual(s, &cmd)) {
-                GraphicsKittyStoreOk(s, &cmd);
-            } else {
-                GraphicsKittyStoreFail(s, &cmd, "ENOMEM:out of memory");
-            }
-            return false;
-        }
-        if (!GraphicsKittyStorePlace(s, &cmd, cursor, which)) {
-            GraphicsKittyStoreFail(s, &cmd, "ENOMEM:out of memory");
-            return false;
-        }
         GraphicsKittyStoreOk(s, &cmd);
-        s->dirty = true;
         return GraphicsKittyStoreMovedCursor(s, &cmd, cursor, cols, rows, moved);
-    }
-    if (cmd.action == 'f' || cmd.action == 'a' || cmd.action == 'c') {
-        return false;
-    }
-    if (cmd.action != 't' && cmd.action != 'T' && cmd.action != 0) {
+    case 't':
+    case 'T':
+        break;
+    default:
         return false;
     }
     if (cmd.transmission != 'd' && cmd.transmission != 'f' && cmd.transmission != 't') {
         return false;
     }
     if (s->discarding) {
-        if (!cmd.more) {
-            s->discarding = false;
-        }
+        s->discarding = cmd.more;
         return false;
     }
     if (!s->assembling) {
         s->pending = cmd;
         s->chunks_len = 0;
     }
-    if (cmd.payload.len > (s->max_transfer > s->chunks_len ? s->max_transfer - s->chunks_len : 0)) {
+    assert(s->chunks_len <= max);
+    if (cmd.payload.len > max - s->chunks_len) {
         GraphicsKittyStoreFail(s, &s->pending, "EINVAL:transfer too large");
-        s->assembling = false;
-        s->discarding = cmd.more;
-        GraphicsKittyStoreChunksFree(s);
-        s->pending = GraphicsKittyCommandDefault();
+        GraphicsKittyStoreAbort(s, cmd.more);
         return false;
     }
     if (donor && !s->assembling && !cmd.more && cmd.transmission == 'd' && cmd.payload.len) {
-        size_t at = (size_t)((uintptr_t)cmd.payload.ptr - (uintptr_t)bytes.ptr);
+        size_t at = (size_t)(cmd.payload.ptr - bytes.ptr);
 
-        if (at <= bytes.len && cmd.payload.len <= bytes.len - at) {
-            size_t buf_len;
-            uint8_t *buf = donor->take(donor->ctx, &buf_len);
-
-            if (buf) {
-                done = cmd;
-                done.payload = (str){ (const char *)buf + donor->off + at, cmd.payload.len };
-                return GraphicsKittyStoreFinish(s, done, buf, buf_len, cursor, cols, rows, which, moved);
-            }
+        memory = donor->take(donor->ctx);
+        if (memory.base) {
+            cmd.payload.ptr = (const char *)memory.base + donor->off + at;
+            return GraphicsKittyStoreFinish(s, cmd, memory, cursor, cols, rows, which, moved);
         }
     }
-    if (!GraphicsKittyReserve((void **)&s->chunks, &s->chunks_cap, s->chunks_len + cmd.payload.len, 1)) {
-        s->assembling = false;
-        s->discarding = cmd.more;
-        s->chunks_len = 0;
-        s->pending = GraphicsKittyCommandDefault();
-        return false;
+    if (cmd.payload.len) {
+        if (!ArenaTryGrow(&s->chunks, s->chunks_len + cmd.payload.len)) {
+            GraphicsKittyStoreAbort(s, cmd.more);
+            return false;
+        }
+        memcpy(s->chunks.base + s->chunks_len, cmd.payload.ptr, cmd.payload.len);
+        s->chunks_len += cmd.payload.len;
     }
-    memcpy(s->chunks + s->chunks_len, cmd.payload.ptr, cmd.payload.len);
-    s->chunks_len += cmd.payload.len;
+    s->assembling = cmd.more;
     if (cmd.more) {
-        s->assembling = true;
         return false;
     }
-    s->assembling = false;
     done = s->pending;
     done.more = false;
-    done.payload = (str){ (const char *)s->chunks, s->chunks_len };
-    if (cmd.id) {
-        done.id = cmd.id;
+    done.payload = (str){ (const char *)s->chunks.base, s->chunks_len };
+    memory = s->chunks;
+    s->chunks = (arena){ 0 };
+    s->chunks_len = 0;
+    if (cmd.place.image_id) {
+        done.place.image_id = cmd.place.image_id;
     }
-    if (cmd.action != 0 && cmd.action != 't') {
+    if (cmd.action != 't') {
         done.action = cmd.action;
     }
-    return GraphicsKittyStoreFinish(s, done, NULL, 0, cursor, cols, rows, which, moved);
+    return GraphicsKittyStoreFinish(s, done, memory, cursor, cols, rows, which, moved);
 }
 
 static kitty_fed
@@ -2439,65 +2007,53 @@ GraphicsKittyStoreFeed(kitty_store *s, str bytes, kitty_cursor cursor, uint16_t 
     return fed;
 }
 
+/* Show what an image was decoded to. Takes the memory of bmp. */
 static bool
 GraphicsKittyStoreInstall(kitty_store *s, uint32_t id, uint64_t serial, bool ok, bitmap bmp)
 {
-    const kitty_image *img = GraphicsKittyStoreFind(s, id);
-    bool current = img && img->serial == serial;
-    kitty_image *now;
+    kitty_image *img = GraphicsKittyStoreFindMut(s, id);
     size_t cost;
 
-    if (!ok) {
-        if (!current) {
-            return false;
-        }
-        GraphicsKittyStoreRemoveImage(s, id);
-        return true;
-    }
-    if (!current) {
-        GraphicsBitmapFree(&bmp);
+    if (!img || img->serial != serial) {
+        ArenaRelease(&bmp.memory);
         return false;
     }
-    cost = (size_t)bmp.width * bmp.height * 4;
-    cost = img->cache_cost > cost ? img->cache_cost : cost;
-    if (!GraphicsKittyStoreMakeRoom(s, cost, id, false)) {
-        GraphicsBitmapFree(&bmp);
+    cost = MAX(img->cache_cost, (size_t)bmp.width * bmp.height * 4);
+    if (!ok || !GraphicsKittyStoreMakeRoom(s, cost, id, false)) {
+        ArenaRelease(&bmp.memory);
         GraphicsKittyStoreRemoveImage(s, id);
         return true;
     }
-    now = GraphicsKittyStoreFindMut(s, id);
-    if (!now) {
-        GraphicsBitmapFree(&bmp);
-        return true;
-    }
-    now->rgba = bmp.rgba;
-    now->cache_cost = cost;
-    now->width = bmp.width;
-    now->height = bmp.height;
-    now->serial = GraphicsKittyStoreNewSerial(s);
+    img = GraphicsKittyStoreFindMut(s, id);
+    assert(img && !img->pixels.base);
+    img->rgba = bmp.rgba;
+    img->pixels = bmp.memory;
+    img->cache_cost = cost;
+    img->width = bmp.width;
+    img->height = bmp.height;
+    img->serial = s->next_serial++;
     s->dirty = true;
     return true;
 }
 
-static kitty_job *
-GraphicsKittyJobStart(uint32_t id, uint64_t serial, kitty_pending pend, uint32_t width, uint32_t height)
+/* Decode img in the background, now or later. False if there is no thread for it. */
+static bool
+GraphicsKittyJobStart(kitty_store *s, kitty_image *img)
 {
-    kitty_job *job = calloc(1, sizeof *job);
+    for (size_t i = 0; i < KITTY_MAX_JOBS; i++) {
+        kitty_job *job = &s->jobs[i];
 
-    if (!job) {
-        return NULL;
+        if (job->thread.fn) {
+            continue;
+        }
+        *job = (kitty_job){ .id = img->id, .serial = img->serial, .pend = img->pending };
+        if (!PlatformThreadStart(&job->thread, GraphicsKittyJobRun, job)) {
+            return false;
+        }
+        img->pending.memory = (arena){ 0 };
+        return true;
     }
-    job->id = id;
-    job->serial = serial;
-    job->pend = pend;
-    job->width = width;
-    job->height = height;
-    job->thread = PlatformThreadStart(GraphicsKittyJobRun, job);
-    if (!job->thread) {
-        free(job);
-        return NULL;
-    }
-    return job;
+    return true;
 }
 
 static void
@@ -2507,56 +2063,29 @@ GraphicsKittyStoreDecodeVisible(kitty_store *s, uint8_t which, int64_t base, uin
     size_t n = 0;
     bool installed = false;
 
-    for (size_t i = 0; i < s->virtuals_len + s->placements_len; i++) {
-        bool virt = i < s->virtuals_len;
-        const kitty_placement *p = virt ? NULL : &s->placements[i - s->virtuals_len];
-        uint32_t id = virt ? s->virtuals[i].image_id : p->image_id;
-        const kitty_image *img;
-        bool seen = false;
+    /* Installing an image can drop others and their placements: list them first. */
+    for (size_t i = 0; i < s->virtuals_len; i++) {
+        ids[n++] = s->virtuals[i].image_id;
+    }
+    for (size_t i = 0; i < s->placements_len; i++) {
+        const kitty_placement *p = &s->placements[i];
 
-        if (!virt && p->screen != which) {
-            continue;
-        }
-        img = GraphicsKittyStoreFind(s, id);
-        if (!img || !img->has_pending || (!virt && !GraphicsKittyPlacementVisible(p, base, rows))) {
-            continue;
-        }
-        for (size_t k = 0; k < n && !seen; k++) {
-            seen = ids[k] == id;
-        }
-        if (!seen) {
-            ids[n++] = id;
+        if (p->screen == which && GraphicsKittyPlacementVisible(p, base, rows)) {
+            ids[n++] = p->image_id;
         }
     }
     for (size_t k = 0; k < n; k++) {
         kitty_image *img = GraphicsKittyStoreFindMut(s, ids[k]);
         kitty_pending pend;
-        bitmap bmp = { 0 };
+        bitmap bmp;
         bool ok;
 
-        if (!img || !img->has_pending) {
+        if (!img || !img->pending.memory.base || (s->async_decode && GraphicsKittyJobStart(s, img))) {
             continue;
         }
         pend = img->pending;
-        if (s->async_decode && s->jobs_len < GRAPHICS_KITTY_MAX_JOBS) {
-            kitty_job *job = GraphicsKittyJobStart(ids[k], img->serial, pend, img->width, img->height);
-
-            if (job) {
-                img->has_pending = false;
-                if (!GraphicsKittyReserve((void **)&s->jobs, &s->jobs_cap, s->jobs_len + 1, sizeof *s->jobs)) {
-                    PlatformThreadJoin(job->thread);
-                    installed = GraphicsKittyStoreInstall(s, job->id, job->serial, job->ok, job->result) || installed;
-                    free(job);
-                    continue;
-                }
-                s->jobs[s->jobs_len++] = job;
-                continue;
-            }
-        } else if (s->async_decode) {
-            continue;
-        }
-        img->has_pending = false;
-        ok = GraphicsKittyDecodePending(pend, img->width, img->height, &bmp);
+        img->pending.memory = (arena){ 0 };
+        ok = GraphicsKittyDecodePending(pend, &bmp);
         installed = GraphicsKittyStoreInstall(s, ids[k], img->serial, ok, bmp) || installed;
     }
     if (installed) {
@@ -2569,34 +2098,21 @@ GraphicsKittyStoreCollectDecoded(kitty_store *s)
 {
     bool installed = false, collected = false;
 
-    for (size_t i = 0; i < s->jobs_len;) {
-        kitty_job *job = s->jobs[i];
+    for (size_t i = 0; i < KITTY_MAX_JOBS; i++) {
+        kitty_job *job = &s->jobs[i];
 
-        if (!__atomic_load_n(&job->done, __ATOMIC_ACQUIRE)) {
-            i++;
+        if (!job->thread.fn || !__atomic_load_n(&job->done, __ATOMIC_ACQUIRE)) {
             continue;
         }
-        PlatformThreadJoin(job->thread);
-        s->jobs[i] = s->jobs[--s->jobs_len];
+        PlatformThreadJoin(&job->thread);
         collected = true;
         installed = GraphicsKittyStoreInstall(s, job->id, job->serial, job->ok, job->result) || installed;
-        free(job);
+        job->result = (bitmap){ 0 };
     }
     if (installed) {
         GraphicsKittyStorePlacementsChanged(s);
     }
     return collected;
-}
-
-static bool
-GraphicsKittyStoreFinishDecodes(kitty_store *s)
-{
-    for (size_t i = 0; i < s->jobs_len; i++) {
-        while (!__atomic_load_n(&s->jobs[i]->done, __ATOMIC_ACQUIRE)) {
-            PlatformThreadYield();
-        }
-    }
-    return GraphicsKittyStoreCollectDecoded(s);
 }
 
 static bool
@@ -2607,11 +2123,9 @@ GraphicsKittyStorePlaceImage(kitty_store *s, kitty_image img, kitty_cursor curso
     img.id = GraphicsKittyStoreTakeId(s);
     img.assigned = true;
     if (!GraphicsKittyStoreUpsertImage(s, img)) {
-        GraphicsKittyStoreRelease(s, &img);
+        GraphicsKittyImageRelease(&img);
         return false;
     }
-    s->dirty = true;
-    cmd.id = img.id;
-    cmd.cursor_move = false;
+    cmd.place.image_id = img.id;
     return GraphicsKittyStorePlace(s, &cmd, cursor, which);
 }

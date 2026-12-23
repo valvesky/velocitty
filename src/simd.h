@@ -68,5 +68,8 @@ static bool SimdUtf8DecodeStep(str src, size_t *i, uint32_t *cp);
 
 static utf8_run SimdUtf8DecodeRun(utf8_mode mode, str src, uint32_t *dst, size_t dst_len);
 static size_t SimdBase64Decode(const char *src, size_t len, uint8_t *dst);
-static uint8_t *SimdBase64DecodeAlloc(str src, size_t *out_len);
+
+/* Skips white space and does without padding. dst has room for src.len / 4 * 3 + 3
+   bytes, and may be where src is, or before it. SIZE_MAX if src is not valid. */
+static size_t SimdBase64DecodeText(str src, uint8_t *dst);
 static void SimdWidenPairs(void *dst, const uint8_t *src, size_t n, uint32_t high);

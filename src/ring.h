@@ -21,6 +21,7 @@
 #define RING_DEFAULT_CAPACITY      (1024 * 1024)
 #define RING_STREAM_KEEP           ((size_t)1024 * 1024)
 #define RING_UNPACED_HZ            1000000000u
+#define RING_GRAIN                 ((size_t)64 << 10) /* memory is mapped in these */
 
 typedef enum {
     RUN_TEXT,
@@ -85,29 +86,23 @@ typedef struct {
 } preparse_overwrite;
 
 typedef struct {
-    run       *runs;
-    size_t     runs_len;
-    size_t     runs_cap;
-    csi_head  *csis;
-    size_t     csis_len;
-    size_t     csis_cap;
-    csi_param *csi_params;
-    size_t     csi_params_len;
-    size_t     csi_params_cap;
-    uint32_t  *csi_subs;
-    size_t     csi_subs_len;
-    size_t     csi_subs_cap;
-    bool       csi_ok;
-    csi_bufs   csi_spare;
-    bool       prune;
-    uint16_t   rows;
-    bool       visibility_ready;
-    uint8_t    screens;
-    uint8_t    barriers;
-    uint32_t   scroll_lfs[2];
-    uint32_t   cut[2];
-    bool       blind;
-    size_t     overwrite_proofs;
+    size_t    runs_len;
+    size_t    csis_len;
+    size_t    csi_params_len;
+    size_t    csi_subs_len;
+    bool      prune;
+    uint16_t  rows;
+    bool      visibility_ready;
+    uint8_t   screens;
+    uint8_t   barriers;
+    uint32_t  scroll_lfs[2];
+    uint32_t  cut[2];
+    bool      blind;
+    size_t    overwrite_proofs;
+    run       runs[PREPARSE_MAX_RUNS];
+    csi_head  csis[PREPARSE_MAX_CSIS];
+    csi_param csi_params[PREPARSE_MAX_CSI_PARAMS];
+    uint32_t  csi_subs[PREPARSE_MAX_CSI_SUBS];
 } preparser;
 
 typedef struct {
@@ -159,6 +154,10 @@ typedef struct {
     preparse_initial initial;
 } ring_stream_result;
 
+typedef struct {
+    size_t capacity; /* a power of two */
+} ring_params;
+
 struct ring {
     uint8_t          *storage;
     size_t            capacity;
@@ -169,13 +168,12 @@ struct ring {
     bool              exact;
     bool              retain_live;
     uint64_t          pause_tail;
-    preparser         preparser;
-    uint8_t          *stream;
+    arena             stream;
     size_t            stream_len;
-    size_t            stream_cap;
     size_t            max_stream;
     bool              open;
     ring_stream_state open_state;
+    preparser         preparser;
 };
 
 typedef enum {
@@ -197,32 +195,32 @@ typedef struct {
     bool     interactive;
 } ring_read_options;
 
-static int RingCreate(ring *r, size_t capacity);
-static void RingDestroy(ring *r);
+/* Memory for a ring has its last bytes twice, so that reads need not wrap:
+
+       ring *r = RingPlaceInMemory(params, PlatformMirrorMap(RingMemory(params), params.capacity));
+*/
+static size_t RingMemory(ring_params params);
+static ring *RingPlaceInMemory(ring_params params, void *memory);
+static void RingRelease(ring *r);
 static bool RingPending(const ring *r);
 static int RingReadSource(ring *r, ring_source source, ring_read_options options, const ring_sink *sink);
 static uint8_t *RingReadDest(ring *r, size_t *cap);
 static void RingCommitRead(ring *r, size_t n);
-static uint8_t *RingTakeStream(ring *r, size_t off, size_t len);
+static arena RingTakeStream(ring *r, size_t off, size_t len);
 static void RingDrain(ring *r, ring_sink sink, ring_drain kind);
 static bool RingUnderPressure(const ring *r);
 static size_t RingFreeSpace(const ring *r);
 static void RingAppend(ring *r, str src);
 static void RingFeedAll(ring *r, ring_sink sink, str bytes);
-static int RingPreparserInit(preparser *p);
-static void RingPreparserFree(preparser *p);
 static preparse_result RingPreparserPrepare(preparser *p, str slice, uint32_t start, run_view view, bool prune, const preparse_initial *initial);
 static bool RingPreparserIsSpanObsolete(preparser *p, size_t index, const preparse_overwrite *overwrite);
-static bool RingPreparserProofIsCold(const preparser *p, size_t index);
 static csi_seq RingPreparserCsiAt(const preparser *p, size_t k);
-static size_t RingPreparserMetadataCapacity(const preparser *p);
 static bool RingStringEnd(str slice, size_t from, size_t *end);
 static str RingBatchBytes(const ring_batch *b, run r);
 static bool RingBatchStep(ring_batch *b, size_t index, bool *ghost);
 static bool RingBatchRetainsLive(const ring_batch *b);
-static uint8_t *RingBatchTakeStream(const ring_batch *b, run r);
+static arena RingBatchTakeStream(const ring_batch *b, run r);
 static bool RingBatchOverwritten(const ring_batch *b, size_t index, preparse_overwrite query);
-static bool RingBatchCsi(const ring_batch *b, size_t k, csi_seq *out);
-static bool RingBatchCsiCount(const ring_batch *b, size_t *count);
+static csi_seq RingBatchCsi(const ring_batch *b, size_t k);
 static uint8_t RunScreen(run r);
 static uint16_t RunPlain(run r);

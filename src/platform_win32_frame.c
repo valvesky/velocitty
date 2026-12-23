@@ -94,8 +94,8 @@ Win32UiFit(win32_ui *ui, int width, int height)
     if (width <= ui->width && height <= ui->height) {
         return true;
     }
-    width = width > ui->width ? width : ui->width;
-    height = height > ui->height ? height : ui->height;
+    width = MAX(width, ui->width);
+    height = MAX(height, ui->height);
     if (!ui->dc) {
         ui->dc = CreateCompatibleDC(NULL);
         SetBkMode(ui->dc, TRANSPARENT);
@@ -156,6 +156,7 @@ Win32UiMask(win32_ui *ui, HFONT font, const WCHAR *text, WCHAR symbol, uint8_t *
 {
     RECT r = { 0, 0, width, height };
 
+    assert(width > 0 && height > 0);
     if (!Win32UiFit(ui, width, height)) {
         return false;
     }
@@ -203,6 +204,7 @@ PlatformUiSymbol(window *w, ui_symbol symbol, uint8_t *mask, int32_t width, int3
     };
     win32_window *ww = w->native;
 
+    assert((unsigned)symbol < sizeof chars / sizeof *chars);
     if (!ww) {
         return false;
     }
@@ -329,7 +331,7 @@ PlatformWindowPickShell(window *w, ui_rect anchor)
 {
     win32_window *ww = w->native;
     HBITMAP icons[SHELLS_MAX] = { 0 };
-    HMENU menu = ww ? CreatePopupMenu() : NULL;
+    HMENU menu = CreatePopupMenu();
     TPMPARAMS keep = { .cbSize = sizeof keep };
     RECT r = { anchor.x0, anchor.y0, anchor.x1, anchor.y1 };
     uint32_t *pixels;
@@ -337,6 +339,7 @@ PlatformWindowPickShell(window *w, ui_rect anchor)
     MSG msg;
     int picked;
 
+    assert(ww);
     if (!menu) {
         return -1;
     }

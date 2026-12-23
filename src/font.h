@@ -3,6 +3,7 @@
 #define STBTT_STATIC
 #include <stb_truetype.h>
 
+#include "allocators.h"
 #include "glyph_atlas.h"
 #include "glyph_cache.h"
 #include "unicode.h"
@@ -24,6 +25,10 @@
 #define TYPE_ASCII_N            (TYPE_ASCII_HI - TYPE_ASCII_LO + 1)
 #define TYPE_FIXED_N            (TYPE_ASCII_N + 1)
 #define TYPE_MEMO_N             4096
+#define TYPE_FILES_RESERVE      ((size_t)8 << 30) /* of addresses, for font files */
+#define TYPE_GLYPHS_RESERVE     ((size_t)2 << 30)
+#define TYPE_LIST_RESERVE       ((size_t)64 << 20)
+#define TYPE_NAME_MAX           256
 #define TYPE_MIN_MONO_TILES     64
 #define TYPE_MIN_COLOR_TILES    16
 #define FONTSOURCE_DEFAULT_FAMILY "monospace"
@@ -174,10 +179,10 @@ typedef struct {
     uint8_t *bytes;
     size_t   len;
     uint32_t index;
-    void (*release)(uint8_t *bytes, size_t len);
 } loaded_font;
 
-typedef int (*font_loader)(str name, font_style style, bool exact, loaded_font *out);
+/* Reads the file into files, even if it fails. */
+typedef int (*font_loader)(str name, font_style style, bool exact, arena *files, loaded_font *out);
 
 typedef struct {
     uint32_t w;
@@ -186,8 +191,7 @@ typedef struct {
 } cell_metrics;
 
 typedef struct {
-    char        *name;
-    size_t       name_len;
+    char         name[TYPE_NAME_MAX];
     face_options options;
     bool         exact;
     font_loader  loader;
@@ -205,23 +209,23 @@ typedef struct {
 typedef struct {
     face        *faces;
     size_t       faces_len;
-    size_t       faces_cap;
     lazy_font   *lazy_fonts;
     size_t       lazy_len;
-    size_t       lazy_cap;
-    loaded_font *owned_fonts;
-    size_t       owned_len;
-    size_t       owned_cap;
+    arena        faces_memory;
+    arena        lazy_memory;
+    arena        files;
+    arena        scratch; /* for a glyph on its way to an atlas */
     bool         has_primary;
     font_id      primary;
     int32_t      bold;
     int32_t      italic;
     int32_t      bold_italic;
     type_options options;
-    glyph_atlas  atlas;
-    glyph_atlas  color_atlas;
-    glyph_cache  cache;
-    glyph_cache  color_cache;
+    arena        glyphs; /* These six, for ascii_size. */
+    glyph_atlas *atlas;
+    glyph_atlas *color_atlas; /* NULL until a glyph has colour. */
+    glyph_cache *cache;
+    glyph_cache *color_cache;
     glyph       *cache_glyphs;
     glyph       *color_glyphs;
     glyph        fixed[TYPE_FIXED_N];
@@ -230,12 +234,6 @@ typedef struct {
     glyph_stats  stats;
     type_memo    resolve_memo[TYPE_MEMO_N];
 } type_context;
-
-typedef struct {
-    uint8_t *bytes;
-    size_t   len;
-    uint32_t index;
-} fontfile;
 
 typedef struct {
     const char *name;
@@ -251,21 +249,20 @@ typedef struct {
 } font_request;
 
 static bool FontSfntReadU16(sfnt_table t, size_t at, uint16_t *out);
-static bool FontSfntReadI16(sfnt_table t, size_t at, int16_t *out);
 static bool FontSfntReadU32(sfnt_table t, size_t at, uint32_t *out);
 static bool FontSfntFindTable(const uint8_t *bytes, size_t len, size_t offset, const char tag[4], sfnt_table *out);
 static uint16_t FontSfntCmapLookup(sfnt_table cmap, uint32_t cp);
-static int FontSfntScaleRgba(const uint8_t *src, uint32_t sw, uint32_t sh, float scale, rgba_image *out);
+static int FontSfntScaleRgba(const uint8_t *src, uint32_t sw, uint32_t sh, float scale, arena *a, rgba_image *out);
 static bool FontHMetricsParse(const uint8_t *bytes, size_t len, size_t offset, hmetrics *out);
 static uint16_t FontHMetricsAdvance(const hmetrics *m, uint16_t gid);
 static bool FontCbdtParse(const uint8_t *bytes, size_t len, size_t offset, cbdt_font *out);
 static uint16_t FontCbdtGlyphIndex(const cbdt_font *f, uint32_t cp);
 static bool FontCbdtHasBitmap(const cbdt_font *f, uint16_t gid);
-static int FontCbdtRasterize(const cbdt_font *f, uint16_t gid, float size_px, glyph_bitmap *out);
+static int FontCbdtRasterize(const cbdt_font *f, uint16_t gid, float size_px, arena *a, glyph_bitmap *out);
 static bool FontSbixParse(const uint8_t *bytes, size_t len, size_t offset, hmetrics metrics, sbix_font *out);
 static uint16_t FontSbixGlyphIndex(const sbix_font *f, uint32_t cp);
 static bool FontSbixHasBitmap(const sbix_font *f, uint16_t gid);
-static int FontSbixRasterize(const sbix_font *f, uint16_t gid, float size_px, glyph_bitmap *out);
+static int FontSbixRasterize(const sbix_font *f, uint16_t gid, float size_px, arena *a, glyph_bitmap *out);
 static bool FontColrParse(const uint8_t *bytes, size_t len, size_t offset, colr_font *out);
 static bool FontColrLayers(const colr_font *f, uint16_t gid, colr_layers *out);
 static size_t FontColrLayerCount(const colr_layers *l);
@@ -277,15 +274,14 @@ static font_metrics FontMetrics(const font *f, float size_px);
 static int FontAdvanceWidth(const font *f, uint16_t gid, uint16_t *out);
 static uint16_t FontGlyphIndex(const font *f, uint32_t cp);
 static bool FontHasDrawable(const font *f, uint16_t gid);
-static int FontRasterize(const font *f, uint16_t gid, float size_px, glyph_bitmap *out);
-static int FontRasterizeInto(const font *f, uint16_t gid, float size_px, uint8_t *dst, size_t stride, uint16_t max_w, uint16_t max_h, glyph_bitmap *out);
+static int FontRasterize(const font *f, uint16_t gid, float size_px, arena *a, glyph_bitmap *out);
+static int FontRasterizeInto(const font *f, uint16_t gid, float size_px, uint8_t *dst, size_t stride, uint16_t max_w, uint16_t max_h, arena *a,
+                             glyph_bitmap *out);
 static type_options FontTypeDefaultOptions(void);
-static int FontTypeInit(type_context *t, type_options options);
-static void FontTypeFree(type_context *t);
+static type_context *FontTypePlaceInMemory(type_options options, arena *memory);
 static void FontTypeClearFonts(type_context *t);
 static int FontTypeAddFont(type_context *t, const uint8_t *bytes, size_t len, face_options options, font_id *out);
-static int FontTypeAddOwnedFont(type_context *t, loaded_font loaded, face_options options, font_id *out);
-static int FontTypeAddLazyFont(type_context *t, str name, face_options options, bool exact, font_loader loader);
+static void FontTypeAddLazyFont(type_context *t, str name, face_options options, bool exact, font_loader loader);
 static bool FontTypeCellMetrics(type_context *t, float size_px, cell_metrics *out);
 static int FontTypeMetrics(const type_context *t, float size_px, font_metrics *out);
 static int FontTypeWarmAscii(type_context *t);
@@ -294,9 +290,8 @@ static bool FontTypePeekGlyph(type_context *t, uint32_t cp, float size_px, font_
 static bool FontTypeGlyphFor(type_context *t, uint32_t cp, float size_px, font_style style, glyph *out);
 static bool FontTypeEmojiGlyphFor(type_context *t, uint32_t cp, float size_px, glyph *out);
 static int FontTypeGlyph(type_context *t, uint32_t cp, float size_px, font_style style, glyph *out);
-static void FontFileFree(fontfile *f);
-static int FontFileRead(str path, fontfile *out);
-static int FontFileNative(const str *family, font_style style, bool exact, fontfile *out);
+static int FontFileRead(str path, arena *files, loaded_font *out);
+static int FontFileNative(const str *family, font_style style, bool exact, arena *files, loaded_font *out);
 static const font_fallback *FontSourceFallbacks(size_t *len);
 static int FontSourceBind(type_context *t, font_request request);
 static bool FontSourceTick(bool idle);

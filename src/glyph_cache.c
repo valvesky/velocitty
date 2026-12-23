@@ -1,7 +1,18 @@
 #include "glyph_cache.h"
 
-#include <stdlib.h>
-#include <string.h>
+#include <assert.h>
+
+/* At least two for each entry. */
+static uint32_t
+GlyphCacheBucketBits(glyph_cache_params params)
+{
+    uint32_t bits = 1;
+
+    while ((uint64_t)1 << bits < (uint64_t)params.capacity * 2) {
+        bits++;
+    }
+    return bits;
+}
 
 static inline __attribute__((always_inline)) uint32_t
 GlyphCacheBucket(const glyph_cache *c, uint64_t key)
@@ -29,46 +40,23 @@ GlyphCachePrepend(glyph_cache *c, uint32_t i)
     sentinel->lru_next = i;
 }
 
-static int
-GlyphCacheInit(glyph_cache *c, uint32_t allocated)
+static size_t
+GlyphCacheMemory(glyph_cache_params params)
 {
-    uint32_t buckets = 1, bits = 0;
-
-    memset(c, 0, sizeof *c);
-    if (!allocated || allocated > (1u << 30)) {
-        return -1;
-    }
-    while (buckets < allocated * 2) {
-        buckets <<= 1;
-        bits++;
-    }
-    c->entries = malloc(((size_t)allocated + 1) * sizeof *c->entries);
-    c->buckets = malloc((size_t)buckets * sizeof *c->buckets);
-    if (!c->entries || !c->buckets) {
-        GlyphCacheFree(c);
-        return -1;
-    }
-    c->bucket_shift = 64 - bits;
-    c->allocated = allocated;
-    GlyphCacheReset(c, allocated);
-    return 0;
+    return sizeof(glyph_cache) + ((size_t)params.capacity + 1) * sizeof(glyph_cache_entry) +
+           ((size_t)1 << GlyphCacheBucketBits(params)) * sizeof(uint32_t);
 }
 
-static void
-GlyphCacheFree(glyph_cache *c)
+static glyph_cache *
+GlyphCachePlaceInMemory(glyph_cache_params params, void *memory)
 {
-    free(c->entries);
-    free(c->buckets);
-    memset(c, 0, sizeof *c);
-}
+    glyph_cache *c = memory;
 
-static void
-GlyphCacheReset(glyph_cache *c, uint32_t capacity)
-{
-    c->capacity = capacity < c->allocated ? capacity : c->allocated;
-    c->used = 0;
-    c->entries[0] = (glyph_cache_entry){ 0 };
-    memset(c->buckets, 0, ((size_t)1 << (64 - c->bucket_shift)) * sizeof *c->buckets);
+    assert(params.capacity);
+    c->capacity = params.capacity;
+    c->bucket_shift = 64 - GlyphCacheBucketBits(params);
+    c->buckets = (uint32_t *)(c->entries + params.capacity + 1);
+    return c;
 }
 
 static inline uint32_t
@@ -100,6 +88,7 @@ GlyphCacheUnhash(glyph_cache *c, uint32_t i)
     uint32_t *link = &c->buckets[GlyphCacheBucket(c, c->entries[i].key)];
 
     while (*link != i) {
+        assert(*link);
         link = &c->entries[*link].next_same_hash;
     }
     *link = c->entries[i].next_same_hash;
@@ -110,7 +99,7 @@ GlyphCacheInsert(glyph_cache *c, uint64_t key)
 {
     uint32_t i = GlyphCacheLookup(c, key), bucket;
 
-    if (i || !c->capacity) {
+    if (i) {
         return i;
     }
     if (c->used < c->capacity) {

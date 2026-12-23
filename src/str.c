@@ -1,5 +1,6 @@
 #include "str.h"
 
+#include <assert.h>
 #include <limits.h>
 #include <stdlib.h>
 #include <string.h>
@@ -19,22 +20,22 @@ StrCstr(const char *s)
 static inline __attribute__((always_inline)) str
 StrSlice(str s, size_t start, size_t end)
 {
-    end = end < s.len ? end : s.len;
-    start = start < end ? start : end;
+    end = MIN(end, s.len);
+    start = MIN(start, end);
     return (str){ s.ptr + start, end - start };
 }
 
 static inline __attribute__((always_inline)) str
 StrDrop(str s, size_t n)
 {
-    n = n < s.len ? n : s.len;
+    n = MIN(n, s.len);
     return (str){ s.ptr + n, s.len - n };
 }
 
 static inline __attribute__((always_inline)) str
 StrTake(str s, size_t n)
 {
-    return (str){ s.ptr, n < s.len ? n : s.len };
+    return (str){ s.ptr, MIN(n, s.len) };
 }
 
 static inline __attribute__((always_inline)) str
@@ -271,6 +272,7 @@ StrParseInt(str s, unsigned base, uint64_t max, uint64_t *out)
     bool neg = false;
     uint64_t v = 0;
 
+    assert(base >= 2 && base <= 36);
     if (s.len && (s.ptr[0] == '+' || s.ptr[0] == '-')) {
         neg = s.ptr[0] == '-';
         s = StrDrop(s, 1);
@@ -383,53 +385,11 @@ StrToCstr(str s, char *buf, size_t cap)
     return true;
 }
 
-static char *
-StrDup(str s)
-{
-    char *p = malloc(s.len + 1);
-
-    if (!p) {
-        return NULL;
-    }
-    if (s.len) {
-        memcpy(p, s.ptr, s.len);
-    }
-    p[s.len] = 0;
-    return p;
-}
-
 static void
-StrBufFree(str_buf *b)
-{
-    free(b->ptr);
-    *b = (str_buf){ 0 };
-}
-
-static inline void
 StrBufClear(str_buf *b)
 {
+    ArenaRewind(&b->memory, 0);
     b->len = 0;
-}
-
-static __attribute__((noinline)) bool
-StrBufGrow(str_buf *b, size_t need)
-{
-    size_t cap = b->cap ? b->cap : 64;
-    char *p;
-
-    while (cap < need) {
-        if (cap > SIZE_MAX / 2) {
-            return false;
-        }
-        cap *= 2;
-    }
-    p = realloc(b->ptr, cap);
-    if (!p) {
-        return false;
-    }
-    b->ptr = p;
-    b->cap = cap;
-    return true;
 }
 
 static inline bool
@@ -438,7 +398,7 @@ StrBufReserve(str_buf *b, size_t extra)
     if (extra > SIZE_MAX - b->len) {
         return false;
     }
-    return b->len + extra <= b->cap || StrBufGrow(b, b->len + extra);
+    return b->len + extra <= b->memory.used || ArenaTryGrow(&b->memory, b->len + extra);
 }
 
 static inline char *
@@ -450,7 +410,7 @@ StrBufExtend(str_buf *b, size_t n)
     if (!StrBufReserve(b, n)) {
         return NULL;
     }
-    at = b->ptr ? b->ptr + b->len : empty;
+    at = b->memory.base ? (char *)b->memory.base + b->len : empty;
     b->len += n;
     return at;
 }
@@ -462,7 +422,7 @@ StrBufAppend(str_buf *b, str s)
         return false;
     }
     if (s.len) {
-        memcpy(b->ptr + b->len, s.ptr, s.len);
+        memcpy(b->memory.base + b->len, s.ptr, s.len);
         b->len += s.len;
     }
     return true;
@@ -484,13 +444,13 @@ static bool
 StrBufAppendFmtV(str_buf *b, const char *fmt, va_list ap)
 {
     va_list again;
-    size_t left = b->ptr ? b->cap - b->len : 0;
+    size_t left = b->memory.used - b->len;
     int room = left < INT_MAX ? (int)left : INT_MAX;
     int n;
 
     va_copy(again, ap);
     /* With no room but a buffer, it would put the terminator before it. */
-    n = stbsp_vsnprintf(room ? b->ptr + b->len : NULL, room, fmt, ap);
+    n = stbsp_vsnprintf(room ? (char *)b->memory.base + b->len : NULL, room, fmt, ap);
     if (n < 0) {
         va_end(again);
         return false;
@@ -500,7 +460,7 @@ StrBufAppendFmtV(str_buf *b, const char *fmt, va_list ap)
             va_end(again);
             return false;
         }
-        stbsp_vsnprintf(b->ptr + b->len, n + 1, fmt, again);
+        stbsp_vsnprintf((char *)b->memory.base + b->len, n + 1, fmt, again);
     }
     va_end(again);
     b->len += (size_t)n;
@@ -526,19 +486,8 @@ StrBufSet(str_buf *b, str s)
     return StrBufAppend(b, s);
 }
 
-static bool
-StrBufAdopt(str_buf *b, char *ptr, size_t len)
-{
-    if (!ptr) {
-        return false;
-    }
-    free(b->ptr);
-    *b = (str_buf){ ptr, len, len };
-    return true;
-}
-
 static inline str
 StrBufView(const str_buf *b)
 {
-    return (str){ b->ptr ? b->ptr : "", b->len };
+    return (str){ b->memory.base ? (const char *)b->memory.base : "", b->len };
 }

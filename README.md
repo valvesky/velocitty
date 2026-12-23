@@ -18,10 +18,12 @@ Simple fast terminal emulator for Windows and Linux.
 - Graphics (kitty protocol)
 - Tabs (Windows)
 - Settings window (Windows)
+- CPU Rendered.
 
 ## Anti-Features
 - No multiplexing.
 - No support for old CPUs.
+- No GPU libraries (faster startup)
 
 ## Installing
 

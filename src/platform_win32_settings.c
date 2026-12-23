@@ -63,7 +63,7 @@ Win32SettingsNumber(win32_settings *s, int at)
     if (!StrParseFloat(StrTrim(StrCstr(text)), &number) || !isfinite(number)) {
         number = one->number;
     }
-    return number < one->min ? one->min : number > one->max ? one->max : number;
+    return CLAMP(number, one->min, one->max);
 }
 
 static int CALLBACK
@@ -166,6 +166,7 @@ Win32SettingsAddRow(win32_settings *s, int at)
         SendMessageW(spin, UDM_SETPOS32, 0, 50);
         break;
     case SETTING_COLORS:
+        assert(one->colors_len <= SETTING_COLORS_MAX); /* Their ids and places. */
         for (int i = 0; i < one->colors_len; i++) {
             Win32SettingsAdd(s, L"BUTTON", one->names ? one->names[i] : one->label, BS_OWNERDRAW | WS_TABSTOP, 0,
                              SETTINGS_ID(at, SETTINGS_PART_COLOR + i));
@@ -275,6 +276,7 @@ Win32SettingsDrawColor(const win32_settings *s, const DRAWITEMSTRUCT *item)
     HBRUSH fill = CreateSolidBrush(RGB(rgb >> 16 & 0xFF, rgb >> 8 & 0xFF, rgb & 0xFF));
     RECT r = item->rcItem;
 
+    assert(at >= 0 && at < s->values.len && color >= 0 && color < s->values.list[at].colors_len);
     for (int i = 0; i < (focus ? 2 : 1); i++) {
         FrameRect(item->hDC, &r, edge);
         InflateRect(&r, -1, -1);
@@ -425,12 +427,12 @@ Win32SettingsProc(HWND hwnd, UINT msg, WPARAM wparam, LPARAM lparam)
     case WM_NOTIFY: {
         const NMUPDOWN *spin = (const NMUPDOWN *)lparam;
         int at = ((int)spin->hdr.idFrom - SETTINGS_ID_FIRST) / SETTINGS_ID_EACH;
-        const setting *one = &s->values.list[at];
 
         if (spin->hdr.code != UDN_DELTAPOS) {
             return FALSE;
         }
-        Win32SettingsShowNumber(s, at, Win32SettingsNumber(s, at) + (float)spin->iDelta * one->step);
+        assert(at >= 0 && at < s->values.len);
+        Win32SettingsShowNumber(s, at, Win32SettingsNumber(s, at) + (float)spin->iDelta * s->values.list[at].step);
         Win32SettingsShowNumber(s, at, Win32SettingsNumber(s, at)); /* Back within the limits. */
         SetWindowLongPtrW(hwnd, DWLP_MSGRESULT, TRUE);              /* The spin itself stays in the middle. */
         return TRUE;
@@ -481,9 +483,8 @@ PlatformWindowOpenSettings(window *w, const settings *s)
     SIZE size;
     HWND hwnd;
 
-    if (!ww) {
-        return false;
-    }
+    assert(ww);
+    assert(s->len >= 0 && s->len <= SETTINGS_MAX);
     if (ww->settings.hwnd) {
         SetActiveWindow(ww->settings.hwnd);
         return false;

@@ -4,6 +4,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "allocators.h"
 #include "str.h"
 
 #if defined(_WIN32)
@@ -57,6 +58,9 @@
 #else
 #define DESKTOP_CAN_OPEN_LINKS 0
 #endif
+
+#define WINDOW_FB_RESERVE    ((size_t)4 << 30) /* of addresses */
+#define WINDOW_PASTE_RESERVE ((size_t)1 << 30)
 
 #define IDENTITY_TERM      "xterm-256color"
 #define IDENTITY_PROGRAM   "velocitty"
@@ -254,20 +258,20 @@ typedef struct {
 } spawn_options;
 
 typedef struct {
+    arena        memory; /* for all of this */
     void        *native;
     framebuffer  fb;
-    char        *paste;
-    size_t       paste_len;
-    struct tabs *tabs; /* Set before the window opens. */
+    arena        fb_memory;
+    str_buf      paste; /* What the event has. */
+    struct tabs *tabs;  /* Set before the window opens. */
 } window;
 
 typedef struct {
+    arena           memory; /* Set before it opens, and kept. */
     void           *native;
     platform_handle fd;
     int             pid;
-    uint8_t        *pending;
-    size_t          pending_len;
-    size_t          pending_cap;
+    size_t          pending_len; /* Of what is in memory, not yet written. */
     size_t          pending_offset;
 } pty;
 
@@ -298,7 +302,12 @@ typedef struct {
     bool    left;
 } ui_pointer;
 
-typedef struct platform_thread platform_thread;
+/* Stays where it is while it runs. */
+typedef struct {
+    void (*fn)(void *arg); /* NULL if there is none */
+    void *arg;
+    void *handle;
+} platform_thread;
 
 typedef struct {
     float    scale;
@@ -328,16 +337,23 @@ static int PlatformPid(void);
 static int PlatformEnvSet(const char *name, const char *value);
 static int PlatformCwd(char *buf, size_t cap);
 static int PlatformChdir(const char *path);
-static uint8_t *PlatformMirrorMap(size_t size);
-static void PlatformMirrorUnmap(uint8_t *p, size_t size);
-static platform_thread *PlatformThreadStart(void (*fn)(void *arg), void *arg);
-static void PlatformThreadJoin(platform_thread *t);
+/* size bytes of zeroed memory, then the last mirrored of them again. */
+static uint8_t *PlatformMirrorMap(size_t size, size_t mirrored);
+static void PlatformMirrorUnmap(uint8_t *p, size_t size, size_t mirrored);
+static void PlatformFatal(const char *why) __attribute__((noreturn)); /* Say why, and quit. */
+static uint8_t *PlatformMemoryReserve(size_t size); /* Addresses only. */
+static bool PlatformMemoryCommit(uint8_t *p, size_t size); /* Zeroed. */
+static void PlatformMemoryDecommit(uint8_t *p, size_t size);
+static void PlatformMemoryRelease(uint8_t *p, size_t size);
+static bool PlatformThreadStart(platform_thread *t, void (*fn)(void *arg), void *arg);
+static void PlatformThreadJoin(platform_thread *t); /* if there is one */
 static void PlatformThreadYield(void);
-static uint8_t *PlatformFileRead(const char *path, size_t max, size_t *len); /* NULL for an empty file too, with a len of 0. */
-static uint8_t *PlatformFileTakeTemp(const char *path, const char *marker, size_t max, size_t *len);
+/* Into a, even if they fail. NULL for an empty file too, with a len of 0. */
+static uint8_t *PlatformFileRead(arena *a, const char *path, size_t max, size_t *len);
+static uint8_t *PlatformFileTakeTemp(arena *a, const char *path, const char *marker, size_t max, size_t *len);
 static bool PlatformFileExists(const char *path);
 static uint64_t PlatformFileStamp(const char *path);
-static uint8_t *PlatformFontLoad(const char *family, bool bold, bool italic, bool exact, size_t max, size_t *len, uint32_t *index);
+static uint8_t *PlatformFontLoad(arena *a, const char *family, bool bold, bool italic, bool exact, size_t max, size_t *len, uint32_t *index);
 
 static int PlatformWindowOpen(window *w, const char *title, const char *class_name, uint32_t width, uint32_t height);
 #if PLATFORM_LATE_SHOW

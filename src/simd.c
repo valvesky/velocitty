@@ -1,6 +1,6 @@
 #include "simd.h"
 
-#include <stdlib.h>
+#include <assert.h>
 #include <string.h>
 
 #if defined(__AVX2__)
@@ -88,6 +88,7 @@ SimdCtz64(uint64_t x)
 static inline uint32_t
 SimdTop64(uint64_t x)
 {
+    assert(x);
     return 63 - (uint32_t)__builtin_clzll(x);
 }
 
@@ -180,8 +181,9 @@ SimdScanText(str s, str stops)
     uint32_t len = (uint32_t)s.len;
     uint32_t plain = UINT32_MAX;
     simd_u8 stopv[8];
-    size_t n = stops.len < 8 ? stops.len : 8;
+    size_t n = stops.len;
 
+    assert(n <= 8);
     #pragma GCC unroll 8
     for (size_t k = 0; k < n; k++) {
         stopv[k] = (simd_u8){ 0 } + (uint8_t)stops.ptr[k];
@@ -205,7 +207,7 @@ SimdScanText(str s, str stops)
             if (mask) {
                 uint32_t stop = off + SimdCtz64(mask);
 
-                return (text_scan){ stop, plain < stop ? plain : stop };
+                return (text_scan){ stop, MIN(plain, stop) };
             }
             off += SIMD_WIDTH;
             break;
@@ -245,7 +247,7 @@ SimdScanText(str s, str stops)
             break;
         }
     }
-    return (text_scan){ off, plain < off ? plain : off };
+    return (text_scan){ off, MIN(plain, off) };
 }
 
 static inline uint8_t
@@ -305,6 +307,7 @@ SimdUtf8DecodeStep(str src, size_t *i, uint32_t *cp)
     uint8_t len = SimdUtf8SeqLen((uint8_t)src.ptr[*i]);
     bool ok;
 
+    assert(*i < src.len);
     if (len == 1) {
         *i += 1;
         return false;
@@ -368,12 +371,7 @@ SimdDecodeBlock(utf8_mode mode, const char *src, uint32_t *dst, size_t *written)
         }
     }
     while (cut < SIMD_BLOCK && ((need >> cut) & 1)) {
-        uint64_t before = leads & SimdBelow(cut);
-
-        if (!before) {
-            return 0;
-        }
-        cut = SimdTop64(before);
+        cut = SimdTop64(leads & SimdBelow(cut));
     }
     if (cut == 0) {
         return 0;
@@ -383,12 +381,7 @@ SimdDecodeBlock(utf8_mode mode, const char *src, uint32_t *dst, size_t *written)
         uint32_t m = SimdCtz64(bad);
 
         if ((need >> m) & 1) {
-            uint64_t before = leads & SimdBelow(m);
-
-            if (!before) {
-                return 0;
-            }
-            cut = SimdTop64(before);
+            cut = SimdTop64(leads & SimdBelow(m));
         } else {
             cut = m;
         }
@@ -627,23 +620,19 @@ SimdBase64Decode(const char *src, size_t len, uint8_t *dst)
     return o;
 }
 
-static uint8_t *
-SimdBase64DecodeAlloc(str src, size_t *out_len)
+static size_t
+SimdBase64DecodeText(str src, uint8_t *dst)
 {
     const char *s = src.ptr;
     size_t len = src.len, i = 0, o = 0, pads = 0, data = 0, scalar_until = 0, total;
     uint32_t acc = 0;
     unsigned acc_len = 0;
-    uint8_t *out = malloc(len / 4 * 3 + 3);
 
-    if (!out) {
-        return NULL;
-    }
     while (i < len) {
         uint8_t c, d;
 
         if (!acc_len && !pads && i >= scalar_until && len - i >= 32) {
-            size_t n = SimdBase64Block(s + i, len - i, out + o);
+            size_t n = SimdBase64Block(s + i, len - i, dst + o);
 
             i += n;
             o += n / 4 * 3;
@@ -664,26 +653,22 @@ SimdBase64DecodeAlloc(str src, size_t *out_len)
         }
         d = c < 128 ? simd_base64_values[c] : 255;
         if (pads || d == 255) {
-            goto fail;
+            return SIZE_MAX;
         }
         data++;
         acc = (acc << 6 | d) & 0xFFF;
         acc_len += 6;
         if (acc_len >= 8) {
             acc_len -= 8;
-            out[o++] = (uint8_t)(acc >> acc_len);
+            dst[o++] = (uint8_t)(acc >> acc_len);
         }
     }
     total = data + pads;
     pads += (4 - total % 4) % 4;
     if (!total || acc_len > 4 || (acc & ((1u << acc_len) - 1)) || pads != acc_len / 2) {
-        goto fail;
+        return SIZE_MAX;
     }
-    *out_len = o;
-    return out;
-fail:
-    free(out);
-    return NULL;
+    return o;
 }
 
 static inline __attribute__((always_inline)) void

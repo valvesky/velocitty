@@ -1,6 +1,8 @@
 #include "grid.h"
 #include "simd.h"
 
+#include <assert.h>
+
 typedef char grid_cell_is_8_bytes[sizeof(cell) == 8 ? 1 : -1];
 typedef char grid_style_is_16_bytes[sizeof(style) == 16 ? 1 : -1];
 
@@ -174,38 +176,18 @@ GridGrownLimit(uint32_t limit, uint32_t live, uint32_t max)
     if ((uint64_t)live * 2 <= limit) {
         return limit;
     }
-    return (uint32_t)(doubled < max ? doubled : max);
+    return (uint32_t)MIN(doubled, max);
 }
 
-static inline uint64_t
-GridMix(uint64_t h)
-{
-    h ^= h >> 32;
-    h *= 0xD6E8FEB86659FD93ull;
-    h ^= h >> 32;
-    return h;
-}
-
-static uint64_t
+static uint32_t
 GridClustersHash(const uint32_t *cps, size_t len)
 {
-    uint64_t h = 0x9E3779B97F4A7C15ull ^ len;
+    uint64_t h = len;
 
     for (size_t i = 0; i < len; i++) {
-        h = (h ^ cps[i]) * 0x100000001B3ull;
-        h ^= h >> 29;
+        h = NumHash(h, cps[i]);
     }
-    return GridMix(h);
-}
-
-static void
-GridClustersFree(clusters *c)
-{
-    free(c->cps);
-    free(c->spans);
-    free(c->map);
-    memset(c, 0, sizeof *c);
-    c->limit = CLUSTERS_DEFAULT_LIMIT;
+    return (uint32_t)h;
 }
 
 static inline const uint32_t *
@@ -213,206 +195,43 @@ GridClustersGet(const clusters *c, uint32_t id, size_t *len)
 {
     cluster_span s = c->spans[id];
 
+    assert(id < c->spans_len);
     *len = s.len;
     return c->cps + s.off;
 }
 
-static void
-GridClustersMapPut(clusters *c, uint32_t id)
-{
-    uint32_t mask = c->map_cap - 1;
-    uint32_t i = (uint32_t)c->spans[id].hash & mask;
-
-    while (c->map[i]) {
-        i = (i + 1) & mask;
-    }
-    c->map[i] = id + 1;
-    c->map_len++;
-}
-
-static int
-GridClustersMapReserve(clusters *c)
-{
-    uint32_t cap = c->map_cap ? c->map_cap : 16;
-    uint32_t *old = c->map;
-    uint32_t old_cap = c->map_cap;
-
-    while ((uint64_t)(c->map_len + 1) * 5 > (uint64_t)cap * 4) {
-        cap *= 2;
-    }
-    if (cap == c->map_cap) {
-        return 0;
-    }
-    c->map = calloc(cap, sizeof *c->map);
-    if (!c->map) {
-        c->map = old;
-        return -1;
-    }
-    c->map_cap = cap;
-    c->map_len = 0;
-    for (uint32_t i = 0; i < old_cap; i++) {
-        if (old[i]) {
-            GridClustersMapPut(c, old[i] - 1);
-        }
-    }
-    free(old);
-    return 0;
-}
-
 static uint32_t
-GridClustersFind(const clusters *c, const uint32_t *cps, size_t len, uint64_t h)
+GridClustersFind(const clusters *c, const uint32_t *cps, size_t len, uint32_t hash)
 {
-    uint32_t mask = c->map_cap - 1;
-    uint32_t i;
+    uint32_t probe = 0, id;
 
-    if (!c->map_cap) {
-        return UINT32_MAX;
-    }
-    for (i = (uint32_t)h & mask; c->map[i]; i = (i + 1) & mask) {
-        uint32_t id = c->map[i] - 1;
+    while ((id = HashMapNext(c->map, hash, &probe)) != HASHMAP_NONE) {
         cluster_span s = c->spans[id];
 
-        if (s.hash == h && s.len == len && !memcmp(c->cps + s.off, cps, len * sizeof *cps)) {
-            return id;
-        }
-    }
-    return UINT32_MAX;
-}
-
-static int
-GridGrow(void **ptr, size_t *cap, size_t need, size_t size)
-{
-    size_t n = *cap ? *cap : 16;
-    void *p;
-
-    if (need <= *cap) {
-        return 0;
-    }
-    while (n < need) {
-        n *= 2;
-    }
-    p = realloc(*ptr, n * size);
-    if (!p) {
-        return -1;
-    }
-    *ptr = p;
-    *cap = n;
-    return 0;
-}
-
-static bool
-GridClustersIntern(clusters *c, const uint32_t *cps, size_t len, uint32_t *out)
-{
-    size_t n = c->spans_len;
-    uint64_t h = GridClustersHash(cps, len);
-    uint32_t id = GridClustersFind(c, cps, len, h);
-
-    if (id != UINT32_MAX) {
-        *out = id;
-        return true;
-    }
-    if (n >= CLUSTERS_MAX_IDS) {
-        return false;
-    }
-    if (GridGrow((void **)&c->cps, &c->cps_cap, c->cps_len + len, sizeof *c->cps) ||
-        GridGrow((void **)&c->spans, &c->spans_cap, n + 1, sizeof *c->spans) || GridClustersMapReserve(c)) {
-        return false;
-    }
-    c->spans[n] = (cluster_span){ (uint32_t)c->cps_len, (uint32_t)len, h };
-    memcpy(c->cps + c->cps_len, cps, len * sizeof *cps);
-    c->cps_len += len;
-    c->spans_len = n + 1;
-    GridClustersMapPut(c, (uint32_t)n);
-    *out = (uint32_t)n;
-    return true;
-}
-
-static void
-GridClustersRebuildMap(clusters *c)
-{
-    if (c->map_cap) {
-        memset(c->map, 0, c->map_cap * sizeof *c->map);
-    }
-    c->map_len = 0;
-    for (size_t i = 0; i < c->spans_len; i++) {
-        if (GridClustersMapReserve(c)) {
+        if (s.len == len && !memcmp(c->cps + s.off, cps, len * sizeof *cps)) {
             break;
         }
-        GridClustersMapPut(c, (uint32_t)i);
     }
+    return id;
 }
 
 static inline uint32_t
-GridStylesHash(uint64_t lo, uint64_t hi)
+GridStylesHash(style s)
 {
-    return (uint32_t)GridMix(lo * 0x9E3779B97F4A7C15ull ^ hi);
-}
+    uint64_t lo, hi;
 
-static void
-GridStylesMapPut(styles *s, uint64_t lo, uint64_t hi, uint32_t id)
-{
-    uint32_t mask = s->map_cap - 1;
-    uint32_t i;
-
-    for (i = GridStylesHash(lo, hi) & mask; s->map[i]; i = (i + 1) & mask) {
-        uint64_t klo, khi;
-
-        GridStyleKey(s->list[s->map[i] - 1], &klo, &khi);
-        if (klo == lo && khi == hi) {
-            s->map[i] = id + 1;
-            return;
-        }
-    }
-    s->map[i] = id + 1;
-    s->map_len++;
-}
-
-static int
-GridStylesMapReserve(styles *s)
-{
-    uint32_t cap = s->map_cap ? s->map_cap : 64;
-    uint32_t *old = s->map;
-    uint32_t old_cap = s->map_cap;
-
-    while ((uint64_t)(s->map_len + 1) * 2 > cap) {
-        cap *= 2;
-    }
-    if (cap == s->map_cap) {
-        return 0;
-    }
-    s->map = calloc(cap, sizeof *s->map);
-    if (!s->map) {
-        s->map = old;
-        return -1;
-    }
-    s->map_cap = cap;
-    s->map_len = 0;
-    for (uint32_t i = 0; i < old_cap; i++) {
-        if (old[i]) {
-            uint64_t lo, hi;
-
-            GridStyleKey(s->list[old[i] - 1], &lo, &hi);
-            GridStylesMapPut(s, lo, hi, old[i] - 1);
-        }
-    }
-    free(old);
-    return 0;
+    GridStyleKey(s, &lo, &hi);
+    return (uint32_t)NumHash(NumHash(0, lo), hi);
 }
 
 static uint32_t
-GridStylesFind(const styles *s, uint64_t lo, uint64_t hi)
+GridStylesFind(const styles *s, style st, uint32_t hash)
 {
-    uint32_t mask = s->map_cap - 1;
+    uint32_t probe = 0, id;
 
-    for (uint32_t i = GridStylesHash(lo, hi) & mask; s->map[i]; i = (i + 1) & mask) {
-        uint64_t klo, khi;
-
-        GridStyleKey(s->list[s->map[i] - 1], &klo, &khi);
-        if (klo == lo && khi == hi) {
-            return s->map[i] - 1;
-        }
+    while ((id = HashMapNext(s->map, hash, &probe)) != HASHMAP_NONE && !GridStyleEqual(s->list[id], st)) {
     }
-    return UINT32_MAX;
+    return id;
 }
 
 static void
@@ -424,55 +243,16 @@ GridStylesForget(styles *s)
     s->last = (styles_entry){ UINT64_MAX, UINT64_MAX, 0 };
 }
 
+/* After the list changed. Each style has a place in the map, so they all fit. */
 static void
 GridStylesRebuildMap(styles *s)
 {
-    memset(s->map, 0, s->map_cap * sizeof *s->map);
-    s->map_len = 0;
+    HashMapClear(s->map);
     for (size_t i = 0; i < s->list_len; i++) {
-        uint64_t lo, hi;
-
-        if (GridStylesMapReserve(s)) {
-            break;
-        }
-        GridStyleKey(s->list[i], &lo, &hi);
-        GridStylesMapPut(s, lo, hi, (uint32_t)i);
+        HashMapPut(s->map, GridStylesHash(s->list[i]), (uint32_t)i);
     }
     GridStylesForget(s);
     s->gen++;
-}
-
-static styles *
-GridStylesCreate(void)
-{
-    styles *s = calloc(1, sizeof *s);
-    uint64_t lo, hi;
-
-    if (!s) {
-        return NULL;
-    }
-    s->limit = STYLES_DEFAULT_LIMIT;
-    s->clusters.limit = CLUSTERS_DEFAULT_LIMIT;
-    GridStylesForget(s);
-    if (GridGrow((void **)&s->list, &s->list_cap, 1, sizeof *s->list) || GridStylesMapReserve(s)) {
-        free(s->list);
-        free(s);
-        return NULL;
-    }
-    s->list[0] = GridStyleDefault();
-    s->list_len = 1;
-    GridStyleKey(s->list[0], &lo, &hi);
-    GridStylesMapPut(s, lo, hi, 0);
-    return s;
-}
-
-static void
-GridStylesDestroy(styles *s)
-{
-    free(s->list);
-    free(s->map);
-    GridClustersFree(&s->clusters);
-    free(s);
 }
 
 static inline const uint32_t *
@@ -497,57 +277,45 @@ GridStylesBase(const styles *s, cell c)
     return GridClustersGet(&s->clusters, c.codepoint - CLUSTER_BASE, &len)[0];
 }
 
-static uint64_t *
-GridBitsAlloc(size_t n)
-{
-    return calloc((n + 63) / 64 ? (n + 63) / 64 : 1, sizeof(uint64_t));
-}
-
 static void
 GridStylesCompactClusters(styles *s)
 {
     clusters *c = &s->clusters;
     size_t n = c->spans_len;
-    uint64_t *live = GridBitsAlloc(n);
-    uint32_t *remap = malloc((n ? n : 1) * sizeof *remap);
+    arena scratch = { 0 };
+    uint64_t *live = ArenaPush(&scratch, NumBitWords(n) * sizeof *live);
+    uint32_t *remap = ArenaPush(&scratch, n * sizeof *remap);
     uint32_t next = 0;
     uint32_t off = 0;
 
-    if (!live || !remap) {
-        free(live);
-        free(remap);
-        return;
-    }
     for (int r = 0; r < 2; r++) {
         styles_root root = s->roots[r];
 
         for (size_t i = 0; i < root.cells_len; i++) {
             if (GridCellIsCluster(root.cells[i])) {
-                uint32_t id = root.cells[i].codepoint - CLUSTER_BASE;
-
-                live[id / 64] |= 1ull << (id % 64);
+                NumBitSet(live, root.cells[i].codepoint - CLUSTER_BASE);
             }
         }
         for (size_t i = 0; i < root.tail_len; i++) {
             cell t = GridBitsCell(root.tail[i]);
 
             if (GridCellIsCluster(t)) {
-                uint32_t id = t.codepoint - CLUSTER_BASE;
-
-                live[id / 64] |= 1ull << (id % 64);
+                NumBitSet(live, t.codepoint - CLUSTER_BASE);
             }
         }
     }
+    HashMapClear(c->map);
     for (size_t i = 0; i < n; i++) {
         cluster_span sp;
 
-        if (!((live[i / 64] >> (i % 64)) & 1)) {
+        if (!NumBitGet(live, i)) {
             continue;
         }
         sp = c->spans[i];
         remap[i] = next;
         memmove(c->cps + off, c->cps + sp.off, sp.len * sizeof *c->cps);
-        c->spans[next] = (cluster_span){ off, sp.len, sp.hash };
+        c->spans[next] = (cluster_span){ off, sp.len };
+        HashMapPut(c->map, GridClustersHash(c->cps + off, sp.len), next);
         off += sp.len;
         next++;
     }
@@ -562,73 +330,77 @@ GridStylesCompactClusters(styles *s)
             }
         }
     }
-    GridClustersRebuildMap(c);
     c->limit = GridGrownLimit(c->limit, next, CLUSTERS_MAX_IDS);
     s->gen++;
-    free(live);
-    free(remap);
+    ArenaRelease(&scratch);
 }
 
 static uint32_t
 GridStylesInternCluster(styles *s, const uint32_t *cps, size_t len)
 {
     clusters *c = &s->clusters;
-    uint32_t id;
+    uint32_t hash, id;
 
+    assert(len && len <= CLUSTERS_MAX_LEN);
     if (len == 1) {
         return cps[0];
     }
     if (c->spans_len >= c->limit) {
         GridStylesCompactClusters(s);
     }
-    if (!GridClustersIntern(c, cps, len, &id)) {
+    hash = GridClustersHash(cps, len);
+    id = GridClustersFind(c, cps, len, hash);
+    if (id != HASHMAP_NONE) {
+        return CLUSTER_BASE + id;
+    }
+    if (c->spans_len >= CLUSTERS_MAX_IDS) {
         return cps[0];
     }
-    return CLUSTER_BASE + id;
+    ArenaGrow(&c->cps_memory, (c->cps_len + len) * sizeof *c->cps);
+    ArenaGrow(&c->spans_memory, (c->spans_len + 1) * sizeof *c->spans);
+    c->map = HashMapReserve(c->map, &s->map_memory);
+    memcpy(c->cps + c->cps_len, cps, len * sizeof *cps);
+    c->spans[c->spans_len] = (cluster_span){ (uint32_t)c->cps_len, (uint32_t)len };
+    c->cps_len += len;
+    HashMapPut(c->map, hash, (uint32_t)c->spans_len);
+    return CLUSTER_BASE + (uint32_t)c->spans_len++;
 }
 
 static inline __attribute__((always_inline)) style
 GridStylesGet(const styles *s, style_id id)
 {
+    assert(id < s->list_len);
     return s->list[id];
 }
 
 static inline __attribute__((always_inline)) style
 GridStylesOf(const styles *s, cell c)
 {
-    return s->list[c.style];
+    return GridStylesGet(s, c.style);
 }
 
 static void
 GridStylesCompact(styles *s)
 {
     size_t n = s->list_len;
-    uint64_t *live = GridBitsAlloc(n);
-    style_id *remap = malloc((n ? n : 1) * sizeof *remap);
+    arena scratch = { 0 };
+    uint64_t *live = ArenaPush(&scratch, NumBitWords(n) * sizeof *live);
+    style_id *remap = ArenaPush(&scratch, n * sizeof *remap);
     style_id next = 0;
 
-    if (!live || !remap) {
-        free(live);
-        free(remap);
-        return;
-    }
-    live[0] |= 1;
+    NumBitSet(live, 0);
     for (int r = 0; r < 2; r++) {
         styles_root root = s->roots[r];
 
         for (size_t i = 0; i < root.cells_len; i++) {
-            style_id id = root.cells[i].style;
-
-            live[id / 64] |= 1ull << (id % 64);
+            NumBitSet(live, root.cells[i].style);
         }
         for (size_t i = 0; i < root.tail_len; i++) {
-            style_id id = (style_id)(root.tail[i] >> 32);
-
-            live[id / 64] |= 1ull << (id % 64);
+            NumBitSet(live, root.tail[i] >> 32);
         }
     }
     for (size_t i = 0; i < n; i++) {
-        if ((live[i / 64] >> (i % 64)) & 1) {
+        if (NumBitGet(live, i)) {
             remap[i] = next;
             s->list[next++] = s->list[i];
         }
@@ -648,48 +420,62 @@ GridStylesCompact(styles *s)
         }
     }
     GridStylesRebuildMap(s);
-    s->limit = GridGrownLimit(s->limit, next, UINT32_MAX);
-    free(live);
-    free(remap);
+    s->limit = GridGrownLimit(s->limit, next, STYLES_MAX_IDS);
+    ArenaRelease(&scratch);
 }
 
+/* The default style if there are too many. */
 static style_id
-GridStylesAdd(styles *s, uint64_t lo, uint64_t hi)
+GridStylesAdd(styles *s, style st, uint32_t hash)
 {
-    style_id id;
-
     if (s->list_len >= s->limit) {
         GridStylesCompact(s);
     }
-    if (GridGrow((void **)&s->list, &s->list_cap, s->list_len + 1, sizeof *s->list) || GridStylesMapReserve(s)) {
+    if (s->list_len >= STYLES_MAX_IDS) {
         return 0;
     }
-    id = (style_id)s->list_len;
-    s->list[id] = GridStyleFromKey(lo, hi);
-    s->list_len++;
-    GridStylesMapPut(s, lo, hi, id);
-    return id;
+    ArenaGrow(&s->list_memory, (s->list_len + 1) * sizeof *s->list);
+    s->map = HashMapReserve(s->map, &s->map_memory);
+    s->list[s->list_len] = st;
+    HashMapPut(s->map, hash, (uint32_t)s->list_len);
+    return (style_id)s->list_len++;
 }
 
 static inline __attribute__((always_inline)) unsigned
 GridStylesCacheSlot(uint64_t lo, uint64_t hi)
 {
-    return (unsigned)(((lo ^ hi) * 0x9E3779B97F4A7C15ull) >> (64 - STYLES_CACHE_BITS));
+    return (unsigned)(NumHash(lo, hi) >> (64 - STYLES_CACHE_BITS));
 }
 
-static __attribute__((noinline)) style_id
-GridStylesLookup(styles *s, uint64_t lo, uint64_t hi)
+static styles *
+GridStylesPlaceInMemory(arena *memory)
 {
-    style_id id = GridStylesFind(s, lo, hi);
+    styles *s = ArenaPush(memory, sizeof *s);
 
-    return id != UINT32_MAX ? id : GridStylesAdd(s, lo, hi);
+    s->list_memory = ArenaSplit(memory, STYLES_RESERVE);
+    s->map_memory = ArenaSplit(memory, STYLES_RESERVE);
+    s->clusters.cps_memory = ArenaSplit(memory, STYLES_RESERVE);
+    s->clusters.spans_memory = ArenaSplit(memory, STYLES_RESERVE);
+    s->list = (style *)s->list_memory.base;
+    s->clusters.cps = (uint32_t *)s->clusters.cps_memory.base;
+    s->clusters.spans = (cluster_span *)s->clusters.spans_memory.base;
+    s->limit = STYLES_DEFAULT_LIMIT;
+    s->clusters.limit = CLUSTERS_DEFAULT_LIMIT;
+    GridStylesForget(s);
+    GridStylesAdd(s, GridStyleDefault(), GridStylesHash(GridStyleDefault()));
+    return s;
 }
 
 static __attribute__((noinline)) style_id
 GridStylesInternMiss(styles *s, uint64_t lo, uint64_t hi, unsigned slot)
 {
-    style_id id = GridStylesLookup(s, lo, hi);
+    style st = GridStyleFromKey(lo, hi);
+    uint32_t hash = GridStylesHash(st);
+    style_id id = GridStylesFind(s, st, hash);
 
+    if (id == HASHMAP_NONE) {
+        id = GridStylesAdd(s, st, hash);
+    }
     s->cache[slot] = (styles_entry){ lo, hi, id };
     s->last = s->cache[slot];
     return id;
@@ -737,72 +523,54 @@ GridStylesForEachCell(const styles *s, void *ctx, void (*f)(void *ctx, cell c))
     }
 }
 
+/* Lines to scroll through, and more if used takes them, in the other half of lines.
+   None are cleared, so all count as written. The old ones are there until
+   GridDropLines. */
 static void
-GridRegister(const grid *g)
+GridNewLines(grid *g, uint16_t cols, uint32_t used)
 {
-    g->styles->roots[g->slot] = (styles_root){ g->cells, (size_t)g->width * g->cap, g->tail, g->cap };
-}
+    uint32_t cap = MAX(g->scrollback, used);
+    arena *lines = &g->lines[g->lines_now = !g->lines_now];
 
-static int
-GridInit(grid *g, uint16_t cols, uint16_t rows, uint32_t cap, styles *s, uint8_t slot)
-{
-    size_t total = (size_t)cols * cap;
-    cell blank = { ' ', 0 };
-
-    memset(g, 0, sizeof *g);
-    g->cells = malloc((total ? total : 1) * sizeof *g->cells);
-    g->starts = malloc(cap * sizeof *g->starts);
-    g->wraps = calloc(cap, sizeof *g->wraps);
-    g->extent = calloc(cap, sizeof *g->extent);
-    g->tail = malloc(cap * sizeof *g->tail);
-    if (!g->cells || !g->starts || !g->wraps || !g->extent || !g->tail) {
-        free(g->cells);
-        free(g->starts);
-        free(g->wraps);
-        free(g->extent);
-        free(g->tail);
-        memset(g, 0, sizeof *g);
-        return -1;
-    }
-    GridFillCells(g->cells, total, blank);
+    assert(cols && used && (uint64_t)cols * cap <= UINT32_MAX);
+    ArenaGrow(lines, (size_t)cols * cap * sizeof *g->cells);
+    g->cells = (cell *)lines->base;
+    g->tail = ArenaPush(lines, cap * sizeof *g->tail);
+    g->starts = ArenaPush(lines, cap * sizeof *g->starts);
+    g->extent = ArenaPush(lines, cap * sizeof *g->extent);
+    g->wraps = ArenaPush(lines, cap * sizeof *g->wraps);
     for (uint32_t i = 0; i < cap; i++) {
         g->starts[i] = i * cols;
-        g->tail[i] = GridCellBits(blank);
-    }
-    g->styles = s;
-    g->slot = slot;
-    g->width = cols;
-    g->height = rows;
-    g->lazy_clear = true;
-    g->cap = cap;
-    g->used = rows;
-    g->pen = (pen){ .fg = vga_palette[7], .bg = vga_palette[0], .fg_index = -1 };
-    g->saved.pen = g->pen;
-    g->scroll_bottom = rows ? (uint16_t)(rows - 1) : 0;
-    GridRegister(g);
-    return 0;
-}
-
-static void
-GridFree(grid *g)
-{
-    if (g->styles) {
-        g->styles->roots[g->slot] = (styles_root){ 0 };
-    }
-    free(g->cells);
-    free(g->starts);
-    free(g->wraps);
-    free(g->extent);
-    free(g->tail);
-    memset(g, 0, sizeof *g);
-}
-
-static void
-GridMarkAllWritten(grid *g)
-{
-    for (uint32_t i = 0; i < g->cap; i++) {
+        g->tail[i] = GridCellBits((cell){ ' ', 0 });
         g->extent[i] = GRID_FULL_EXTENT;
     }
+    g->width = cols;
+    g->cap = cap;
+    g->used = used;
+    g->styles->roots[g->slot] = (styles_root){ g->cells, (size_t)cols * cap, g->tail, cap };
+}
+
+static void
+GridDropLines(grid *g)
+{
+    ArenaRewind(&g->lines[!g->lines_now], 0);
+}
+
+static void
+GridPlaceInMemory(grid_params params, grid *g, arena *lines)
+{
+    g->lines[0] = ArenaSplit(lines, GRID_LINES_RESERVE);
+    g->lines[1] = ArenaSplit(lines, GRID_LINES_RESERVE);
+    g->styles = params.styles;
+    g->slot = params.slot;
+    g->scrollback = params.scrollback;
+    g->height = params.rows;
+    g->scroll_bottom = (uint16_t)(params.rows - 1);
+    g->lazy_clear = true;
+    g->pen = (pen){ .fg = vga_palette[7], .bg = vga_palette[0], .fg_index = -1 };
+    g->saved.pen = g->pen;
+    GridNewLines(g, params.cols, params.rows);
+    GridFillCells(g->cells, (size_t)params.cols * params.rows, (cell){ ' ', 0 });
 }
 
 static inline uint32_t
@@ -810,6 +578,7 @@ GridLineIndex(const grid *g, uint32_t row)
 {
     uint32_t i = g->head + row;
 
+    assert(row < g->height);
     return i >= g->cap ? i - g->cap : i;
 }
 
@@ -818,6 +587,7 @@ GridNoteWrite(grid *g, uint16_t row, uint16_t end)
 {
     uint32_t j = GridLineIndex(g, row);
 
+    assert(end <= g->width);
     if (g->extent[j] < end) {
         g->extent[j] = end;
     }
@@ -834,6 +604,7 @@ GridGetCell(grid *g, uint16_t row, uint16_t col)
 {
     uint32_t j = GridLineIndex(g, row);
 
+    assert(col < g->width);
     g->extent[j] = GRID_FULL_EXTENT;
     return &g->cells[g->starts[j] + col];
 }
@@ -841,12 +612,14 @@ GridGetCell(grid *g, uint16_t row, uint16_t col)
 static inline __attribute__((always_inline)) cell *
 GridCellPtr(grid *g, uint16_t row, uint16_t col)
 {
+    assert(col < g->width);
     return &g->cells[g->starts[GridLineIndex(g, row)] + col];
 }
 
 static inline __attribute__((always_inline)) cell
 GridCellAt(const grid *g, uint16_t row, uint16_t col)
 {
+    assert(col < g->width);
     return g->cells[g->starts[GridLineIndex(g, row)] + col];
 }
 
@@ -868,6 +641,7 @@ GridRowConst(const grid *g, uint16_t row)
 static inline uint32_t
 GridViewIndex(const grid *g, uint16_t row)
 {
+    assert(row < g->height);
     return (g->head + g->cap - g->scroll + row) % g->cap;
 }
 
@@ -880,6 +654,7 @@ GridViewRow(const grid *g, uint16_t row)
 static inline __attribute__((always_inline)) cell
 GridViewCellAt(const grid *g, uint16_t row, uint16_t col)
 {
+    assert(col < g->width);
     return g->cells[g->starts[GridViewIndex(g, row)] + col];
 }
 
@@ -912,7 +687,8 @@ GridClearRange(grid *g, uint16_t row, uint16_t start_col, uint16_t end_col)
     cell blank = GridBlankCell(g);
     uint64_t bits = GridCellBits(blank);
 
-    if (start_col == 0 && end_col >= g->width) {
+    assert(start_col <= end_col && end_col <= g->width);
+    if (start_col == 0 && end_col == g->width) {
         uint16_t ext = g->extent[j];
         uint16_t n = end_col;
 
@@ -946,9 +722,7 @@ GridHistoryScrollUp(grid *g, uint16_t n)
         GridClearRange(g, (uint16_t)(rows - 1), 0, g->width);
         GridSetRowWrap(g, (uint16_t)(rows - 1), false);
         if (g->scroll) {
-            uint32_t max_scroll = g->used > rows ? g->used - rows : 0;
-
-            g->scroll = g->scroll + 1 < max_scroll ? g->scroll + 1 : max_scroll;
+            g->scroll = MIN(g->scroll + 1, g->used - rows);
         }
     }
 }
@@ -956,43 +730,23 @@ GridHistoryScrollUp(grid *g, uint16_t n)
 static void
 GridInsertCells(grid *g, uint16_t row, uint16_t col, uint16_t count)
 {
-    uint16_t cols = g->width;
-    uint32_t j, off;
-    uint16_t shift, copy;
+    cell *at = GridRow(g, row) + col;
+    uint16_t room = (uint16_t)(g->width - col), n = MIN(count, room);
 
-    if (col >= cols) {
-        return;
-    }
-    j = GridLineIndex(g, row);
-    off = g->starts[j];
-    shift = count < cols - col ? count : (uint16_t)(cols - col);
-    copy = (uint16_t)(cols - col - shift);
-    g->extent[j] = GRID_FULL_EXTENT;
-    if (copy) {
-        memmove(g->cells + off + col + shift, g->cells + off + col, copy * sizeof(cell));
-    }
-    GridFillCells(g->cells + off + col, shift, GridBlankCell(g));
+    assert(col < g->width);
+    memmove(at + n, at, (size_t)(room - n) * sizeof *at);
+    GridFillCells(at, n, GridBlankCell(g));
 }
 
 static void
 GridDeleteCells(grid *g, uint16_t row, uint16_t col, uint16_t count)
 {
-    uint16_t cols = g->width;
-    uint32_t j, off;
-    uint16_t del, copy;
+    cell *at = GridRow(g, row) + col;
+    uint16_t room = (uint16_t)(g->width - col), n = MIN(count, room);
 
-    if (col >= cols) {
-        return;
-    }
-    j = GridLineIndex(g, row);
-    off = g->starts[j];
-    del = count < cols - col ? count : (uint16_t)(cols - col);
-    copy = (uint16_t)(cols - col - del);
-    g->extent[j] = GRID_FULL_EXTENT;
-    if (copy) {
-        memmove(g->cells + off + col, g->cells + off + col + del, copy * sizeof(cell));
-    }
-    GridFillCells(g->cells + off + cols - del, del, GridBlankCell(g));
+    assert(col < g->width);
+    memmove(at, at + n, (size_t)(room - n) * sizeof *at);
+    GridFillCells(at + room - n, n, GridBlankCell(g));
 }
 
 static void
@@ -1062,8 +816,9 @@ static void
 GridScrollUp(grid *g, uint16_t top, uint16_t bottom, uint16_t n)
 {
     uint16_t height = (uint16_t)(bottom - top + 1);
-    uint16_t count = n < height ? n : height;
+    uint16_t count = MIN(n, height);
 
+    assert(top <= bottom && bottom < g->height);
     GridRotateRowsUp(g, top, bottom, count);
     for (uint32_t r = (uint32_t)bottom + 1 - count; r <= bottom; r++) {
         GridClearRange(g, (uint16_t)r, 0, g->width);
@@ -1075,8 +830,9 @@ static void
 GridScrollDown(grid *g, uint16_t top, uint16_t bottom, uint16_t n)
 {
     uint16_t height = (uint16_t)(bottom - top + 1);
-    uint16_t count = n < height ? n : height;
+    uint16_t count = MIN(n, height);
 
+    assert(top <= bottom && bottom < g->height);
     GridRotateRowsUp(g, top, bottom, (uint16_t)(height - count));
     for (uint32_t r = top; r < (uint32_t)top + count; r++) {
         GridClearRange(g, (uint16_t)r, 0, g->width);
@@ -1130,162 +886,65 @@ GridReset(grid *g, const color_scheme *s)
     g->saved.wrap_pending = false;
     g->saved.pen = g->pen;
     g->scroll_top = 0;
-    g->scroll_bottom = rows ? (uint16_t)(rows - 1) : 0;
-}
-
-static int
-GridResizeTracking(grid *g, uint32_t cap)
-{
-    uint16_t *extent = malloc(cap * sizeof *extent);
-    uint64_t *tail = malloc(cap * sizeof *tail);
-
-    if (!extent || !tail) {
-        free(extent);
-        free(tail);
-        return -1;
-    }
-    for (uint32_t i = 0; i < cap; i++) {
-        extent[i] = GRID_FULL_EXTENT;
-        tail[i] = GridCellBits((cell){ ' ', 0 });
-    }
-    free(g->extent);
-    free(g->tail);
-    g->extent = extent;
-    g->tail = tail;
-    return 0;
-}
-
-static int
-GridNewRing(uint16_t cols, uint32_t cap, cell blank, cell **cells, uint32_t **starts, uint8_t **wraps)
-{
-    size_t total = (size_t)cols * cap;
-
-    *cells = malloc((total ? total : 1) * sizeof **cells);
-    *starts = malloc(cap * sizeof **starts);
-    *wraps = calloc(cap, 1);
-    if (!*cells || !*starts || !*wraps) {
-        free(*cells);
-        free(*starts);
-        free(*wraps);
-        return -1;
-    }
-    GridFillCells(*cells, total, blank);
-    for (uint32_t i = 0; i < cap; i++) {
-        (*starts)[i] = i * cols;
-    }
-    return 0;
-}
-
-static void
-GridCommitRing(grid *g, uint16_t cols, uint32_t cap, cell *cells, uint32_t *starts, uint8_t *wraps)
-{
-    free(g->cells);
-    free(g->starts);
-    free(g->wraps);
-    g->cells = cells;
-    g->starts = starts;
-    g->wraps = wraps;
-    g->cap = cap;
-    g->width = cols;
-    GridRegister(g);
+    g->scroll_bottom = (uint16_t)(rows - 1);
 }
 
 static void
 GridClampScrollRegion(grid *g, uint16_t old_rows, uint16_t new_rows)
 {
-    if (g->scroll_top == 0 && g->scroll_bottom + 1 == old_rows) {
-        g->scroll_bottom = (uint16_t)(new_rows - 1);
-        return;
-    }
+    bool full = g->scroll_top == 0 && g->scroll_bottom + 1 == old_rows;
+
+    g->scroll_bottom = (uint16_t)(full ? new_rows - 1 : MIN(g->scroll_bottom, new_rows - 1));
     if (g->scroll_top >= new_rows) {
         g->scroll_top = 0;
     }
-    if (g->scroll_bottom >= new_rows) {
-        g->scroll_bottom = (uint16_t)(new_rows - 1);
-    }
-    if (g->scroll_top > g->scroll_bottom) {
-        g->scroll_top = 0;
-        g->scroll_bottom = (uint16_t)(new_rows - 1);
-    }
-}
-
-static inline uint16_t
-GridMin16(uint32_t a, uint32_t b)
-{
-    return (uint16_t)(a < b ? a : b);
 }
 
 static void
-GridClampCursors(grid *g, uint16_t new_cols, uint16_t new_rows, uint16_t old_rows)
+GridClampCursors(grid *g, uint16_t new_cols, uint16_t new_rows)
 {
-    g->cursor.row = GridMin16(g->cursor.row, new_rows - 1u);
-    g->cursor.col = GridMin16(g->cursor.col, new_cols - 1u);
-    g->wrap_pending = false;
-    g->saved.cursor.row = GridMin16(g->saved.cursor.row, new_rows - 1u);
-    g->saved.cursor.col = GridMin16(g->saved.cursor.col, new_cols - 1u);
-    g->saved.wrap_pending = false;
-    GridClampScrollRegion(g, old_rows, new_rows);
+    g->cursor.row = (uint16_t)MIN(g->cursor.row, new_rows - 1u);
+    g->cursor.col = (uint16_t)MIN(g->cursor.col, new_cols - 1u);
+    g->saved.cursor.row = (uint16_t)MIN(g->saved.cursor.row, new_rows - 1u);
+    g->saved.cursor.col = (uint16_t)MIN(g->saved.cursor.col, new_cols - 1u);
 }
 
-static int
-GridResizeClip(grid *g, uint16_t old_cols, uint16_t old_rows, uint16_t new_cols, uint16_t new_rows, uint32_t min_cap,
-               bool preserve_history)
+static void
+GridResizeClip(grid *g, uint16_t new_cols, uint16_t new_rows, bool preserve_history)
 {
-    uint32_t hist = g->used > old_rows ? g->used - old_rows : 0;
+    grid old = *g;
+    uint32_t hist = old.used - old.height;
     uint32_t shift = 0;
-    uint32_t new_hist, keep, new_cap, oldest;
-    uint16_t copy_cols = old_cols < new_cols ? old_cols : new_cols;
+    uint32_t new_hist, keep, oldest;
+    uint16_t copy_cols = MIN(old.width, new_cols);
     cell blank = GridBlankCell(g);
-    cell *cells;
-    uint32_t *starts;
-    uint8_t *wraps;
-    bool pending, saved_pending;
+    bool same_cols = preserve_history && old.width == new_cols;
 
-    if (preserve_history) {
-        uint32_t a = old_rows > new_rows ? (uint32_t)old_rows - new_rows : 0;
-        uint32_t b = g->cursor.row > new_rows - 1u ? g->cursor.row - (new_rows - 1u) : 0;
-
-        shift = a < b ? a : b;
+    if (preserve_history && old.height > new_rows && old.cursor.row >= new_rows) {
+        shift = old.cursor.row - (new_rows - 1u);
     }
     new_hist = hist + shift;
-    keep = hist + old_rows < new_hist + new_rows ? hist + old_rows : new_hist + new_rows;
-    new_cap = min_cap > new_hist + new_rows ? min_cap : new_hist + new_rows;
-    if (GridNewRing(new_cols, new_cap, blank, &cells, &starts, &wraps)) {
-        return -1;
-    }
-    oldest = (g->head + g->cap - hist) % g->cap;
+    keep = MIN(hist + old.height, new_hist + new_rows);
+    oldest = (old.head + old.cap - hist) % old.cap;
+    GridNewLines(g, new_cols, new_hist + new_rows);
     for (uint32_t n = 0; n < keep; n++) {
-        uint32_t src = (oldest + n) % g->cap;
+        uint32_t src = (oldest + n) % old.cap;
+        cell *dst = g->cells + g->starts[n];
 
-        memcpy(cells + starts[n], g->cells + g->starts[src], copy_cols * sizeof(cell));
-        wraps[n] = g->wraps[src];
+        memcpy(dst, old.cells + old.starts[src], copy_cols * sizeof(cell));
+        GridFillCells(dst + copy_cols, (size_t)(new_cols - copy_cols), blank);
+        g->wraps[n] = old.wraps[src];
     }
-    if (GridResizeTracking(g, new_cap)) {
-        free(cells);
-        free(starts);
-        free(wraps);
-        return -1;
-    }
-    GridCommitRing(g, new_cols, new_cap, cells, starts, wraps);
+    GridFillCells(g->cells + (size_t)keep * new_cols, (size_t)(g->used - keep) * new_cols, blank);
+    GridDropLines(g);
     g->head = new_hist;
-    g->used = new_hist + new_rows;
     g->base += shift;
-    if (g->scroll) {
-        g->scroll += shift;
-    }
-    if (g->scroll > new_hist) {
-        g->scroll = new_hist;
-    }
-    pending = g->wrap_pending;
-    saved_pending = g->saved.wrap_pending && g->saved.cursor.row >= shift;
-    g->cursor.row = g->cursor.row > shift ? (uint16_t)(g->cursor.row - shift) : 0;
-    g->saved.cursor.row = g->saved.cursor.row > shift ? (uint16_t)(g->saved.cursor.row - shift) : 0;
-    GridClampCursors(g, new_cols, new_rows, old_rows);
-    if (preserve_history && old_cols == new_cols) {
-        g->wrap_pending = pending;
-        g->saved.wrap_pending = saved_pending;
-    }
-    return 0;
+    g->scroll = g->scroll ? MIN(g->scroll + shift, new_hist) : 0;
+    g->wrap_pending = same_cols && old.wrap_pending;
+    g->saved.wrap_pending = same_cols && old.saved.wrap_pending && old.saved.cursor.row >= shift;
+    g->cursor.row = NumSatSub16(g->cursor.row, (uint16_t)shift);
+    g->saved.cursor.row = NumSatSub16(g->saved.cursor.row, (uint16_t)shift);
+    GridClampCursors(g, new_cols, new_rows);
 }
 
 static uint16_t
@@ -1310,383 +969,248 @@ GridRowContentLen(const cell *row, uint16_t len, cell blank)
     return n;
 }
 
-static int
-GridCellBufPush(grid_cell_buf *b, const cell *src, size_t n)
+/* The row after the last one, to write cells to until GridReflowEnd. */
+static cell *
+GridReflowRow(grid_reflow *o)
 {
-    if (GridGrow((void **)&b->ptr, &b->cap, b->len + n, sizeof *b->ptr)) {
-        return -1;
-    }
-    memcpy(b->ptr + b->len, src, n * sizeof *src);
-    b->len += n;
-    return 0;
-}
-
-static int
-GridCellBufFill(grid_cell_buf *b, cell c, size_t n)
-{
-    if (GridGrow((void **)&b->ptr, &b->cap, b->len + n, sizeof *b->ptr)) {
-        return -1;
-    }
-    GridFillCells(b->ptr + b->len, n, c);
-    b->len += n;
-    return 0;
-}
-
-static int
-GridByteBufPush(grid_byte_buf *b, uint8_t v)
-{
-    if (GridGrow((void **)&b->ptr, &b->cap, b->len + 1, 1)) {
-        return -1;
-    }
-    b->ptr[b->len++] = v;
-    return 0;
+    ArenaGrow(o->cells, ((size_t)o->rows + 1) * o->cols * sizeof(cell));
+    ArenaGrow(&o->wraps, (size_t)o->rows + 1);
+    return (cell *)o->cells->base + (size_t)o->rows * o->cols;
 }
 
 static void
-GridMapPositions(grid_reflow_position *ps, size_t np, size_t index, size_t old_width, uint32_t row, uint16_t col,
-                 uint16_t width)
+GridReflowEnd(grid_reflow *o, cell *row, uint16_t len, bool wrapped)
 {
-    for (size_t i = 0; i < np; i++) {
-        grid_reflow_position *p = &ps[i];
-        size_t d;
-
-        if (p->offset < 0 || (size_t)p->offset < index || (size_t)p->offset >= index + old_width) {
-            continue;
-        }
-        d = (size_t)p->offset - index;
-        p->row = row;
-        p->col = (uint16_t)(col + (d < width - 1u ? d : width - 1u));
-        p->wrap_pending = false;
-        p->mapped = true;
-        p->offset = GRID_NO_OFFSET;
-    }
+    GridFillCells(row + len, (size_t)(o->cols - len), o->blank);
+    o->wraps.base[o->rows++] = wrapped;
 }
 
+/* Those in old_width cells from index are now in width cells from col. */
 static void
-GridMapAnchors(grid_anchor *as, size_t na, size_t index, size_t old_width, uint32_t row, uint16_t col,
-               uint16_t width)
+GridMapAnchors(grid_anchor *as, size_t na, size_t index, size_t old_width, uint32_t row, uint16_t col, uint16_t width)
 {
     for (size_t i = 0; i < na; i++) {
         grid_anchor *a = &as[i];
-        size_t d;
+        size_t d = (size_t)a->offset - index;
 
-        if (a->offset < 0 || (size_t)a->offset < index || (size_t)a->offset >= index + old_width) {
+        if (a->offset < 0 || (size_t)a->offset < index || d >= old_width) {
             continue;
         }
-        d = (size_t)a->offset - index;
         a->mapped_row = row;
-        a->mapped_col = (uint16_t)(col + (d < width - 1u ? d : width - 1u));
+        a->mapped_col = (uint16_t)(col + MIN(d, width - 1u));
+        a->wrap_pending = false;
         a->mapped = true;
         a->offset = GRID_NO_OFFSET;
     }
 }
 
-static int
-GridWrapLogical(grid_cell_buf *out_cells, grid_byte_buf *out_wraps, const cell *logical, size_t len,
-                uint16_t new_cols, cell blank, grid_anchor *anchors, size_t na, grid_reflow_position *ps, size_t np)
+static void
+GridWrapLogical(grid_reflow *o, const cell *logical, size_t len, grid_anchor *as, size_t na)
 {
+    cell *row = GridReflowRow(o);
     uint16_t col = 0;
-    size_t i = 0;
 
-    if (!len) {
-        if (GridCellBufFill(out_cells, blank, new_cols)) {
-            return -1;
-        }
-        GridMapPositions(ps, np, 0, 1, (uint32_t)out_wraps->len, 0, 1);
-        return GridByteBufPush(out_wraps, 0);
-    }
-    while (i < len) {
-        cell c = logical[i];
-        bool wide;
-        uint16_t width;
+    for (size_t i = 0; i < len; i++) {
+        bool wide = i + 1 < len && logical[i + 1].codepoint == 0;
+        uint16_t width = wide && o->cols >= 2 ? 2 : 1;
 
-        if (c.codepoint == 0) {
-            GridMapAnchors(anchors, na, i, 1, (uint32_t)out_wraps->len, GridMin16(col, new_cols - 1u), 1);
-            i++;
+        if (logical[i].codepoint == 0) {
+            GridMapAnchors(as, na, i, 1, o->rows, (uint16_t)MIN(col, o->cols - 1u), 1);
             continue;
         }
-        wide = i + 1 < len && logical[i + 1].codepoint == 0;
-        width = wide && new_cols >= 2 ? 2 : 1;
-        if (col + width > new_cols) {
-            if (GridCellBufFill(out_cells, blank, (size_t)(new_cols - col)) || GridByteBufPush(out_wraps, 1)) {
-                return -1;
-            }
+        if (col + width > o->cols) {
+            GridReflowEnd(o, row, col, true);
+            row = GridReflowRow(o);
             col = 0;
         }
-        GridMapAnchors(anchors, na, i, wide ? 2 : 1, (uint32_t)out_wraps->len, col, width);
-        GridMapPositions(ps, np, i, wide ? 2 : 1, (uint32_t)out_wraps->len, col, width);
-        if (GridCellBufPush(out_cells, &c, 1)) {
-            return -1;
-        }
-        col++;
+        GridMapAnchors(as, na, i, wide ? 2 : 1, o->rows, col, width);
+        row[col++] = logical[i];
         if (width == 2) {
-            if (GridCellBufPush(out_cells, &logical[i + 1], 1)) {
-                return -1;
-            }
-            col++;
-            i++;
+            row[col++] = logical[++i];
         }
-        i++;
     }
-    for (size_t k = 0; k < np; k++) {
-        grid_reflow_position *p = &ps[k];
-
-        if (p->offset < 0 || (size_t)p->offset != len) {
-            continue;
-        }
-        p->row = (uint32_t)out_wraps->len;
-        p->col = col;
-        if (col == new_cols) {
-            p->col--;
-            p->wrap_pending = true;
-        } else {
-            p->wrap_pending = false;
-        }
-        p->mapped = true;
-        p->offset = GRID_NO_OFFSET;
-    }
-    if (GridCellBufFill(out_cells, blank, (size_t)(new_cols - col))) {
-        return -1;
-    }
-    return GridByteBufPush(out_wraps, 0);
-}
-
-static uint32_t
-GridCursorOffsetInLogical(const grid *g, uint32_t oldest, uint16_t old_cols, uint32_t log_start, uint32_t cur_abs,
-                          uint16_t cur_col, cell blank)
-{
-    uint32_t off = 0;
-    uint32_t src;
-    uint32_t take;
-
-    for (uint32_t r = log_start; r < cur_abs; r++) {
-        src = (oldest + r) % g->cap;
-        off += g->wraps[src] ? old_cols : GridRowContentLen(g->cells + g->starts[src], old_cols, blank);
-    }
-    src = (oldest + cur_abs) % g->cap;
-    take = g->wraps[src] ? old_cols : GridRowContentLen(g->cells + g->starts[src], old_cols, blank);
-    return off + (cur_col < take ? cur_col : take);
-}
-
-static inline int64_t
-GridClampI64(int64_t v, int64_t lo, int64_t hi)
-{
-    return v < lo ? lo : v > hi ? hi : v;
-}
-
-static int
-GridResizeReflow(grid *g, uint16_t old_cols, uint16_t old_rows, uint16_t new_cols, uint16_t new_rows, uint32_t min_cap,
-                 grid_anchor *anchors, size_t na)
-{
-    uint32_t hist = g->used > old_rows ? g->used - old_rows : 0;
-    uint32_t old_total = hist + old_rows;
-    int64_t oldest_line = (int64_t)g->base - hist;
-    uint32_t oldest = (g->head + g->cap - hist) % g->cap;
-    cell blank = GridBlankCell(g);
-    grid_reflow_position ps[2] = {
-        { g->cursor, g->wrap_pending, GRID_NO_OFFSET, 0, 0, false },
-        { g->saved.cursor, g->saved.wrap_pending, GRID_NO_OFFSET, 0, 0, false },
-    };
-    grid_cell_buf out_cells = { 0 };
-    grid_byte_buf out_wraps = { 0 };
-    grid_cell_buf logical = { 0 };
-    uint32_t top_out = 0;
-    uint32_t out_rows, cur_line, view_top, new_cap, drop, keep, view;
-    grid_reflow_position active;
-    cell *cells = NULL;
-    uint32_t *starts = NULL;
-    uint8_t *wraps = NULL;
-    int rc = -1;
-
     for (size_t k = 0; k < na; k++) {
-        int64_t relative = anchors[k].row - oldest_line;
+        grid_anchor *a = &as[k];
 
-        anchors[k].outside_rows = relative - GridClampI64(relative, 0, (int64_t)old_total - 1);
-        anchors[k].mapped = false;
+        if (a->offset >= 0 && (size_t)a->offset == len) {
+            a->mapped_row = o->rows;
+            a->mapped_col = (uint16_t)MIN(col, o->cols - 1u);
+            a->wrap_pending = col == o->cols;
+            a->mapped = true;
+            a->offset = GRID_NO_OFFSET;
+        }
+    }
+    GridReflowEnd(o, row, col, false);
+}
+
+/* How far into its logical line the cursor is, or the end of the text there if
+   it is past that. */
+static size_t
+GridCursorOffset(const grid *g, uint32_t oldest, uint32_t log_start, uint32_t cur_abs, uint16_t cur_col, cell blank)
+{
+    size_t off = 0;
+
+    for (uint32_t r = log_start;; r++) {
+        uint32_t src = (oldest + r) % g->cap;
+        uint16_t take = g->wraps[src] ? g->width : GridRowContentLen(g->cells + g->starts[src], g->width, blank);
+
+        if (r == cur_abs) {
+            return off + MIN(cur_col, take);
+        }
+        off += take;
+    }
+}
+
+static void
+GridResizeReflow(grid *g, uint16_t new_cols, uint16_t new_rows, grid_anchor *anchors, size_t na)
+{
+    grid old = *g;
+    uint32_t hist = old.used - old.height;
+    uint32_t old_total = old.used;
+    int64_t oldest_line = (int64_t)old.base - hist;
+    uint32_t oldest = (old.head + old.cap - hist) % old.cap;
+    arena scratch = { 0 };
+    /* The cursor, the saved one, and then anchors. */
+    size_t n = na + 2;
+    grid_anchor *all = ArenaPush(&scratch, n * sizeof *all);
+    size_t cells = (size_t)old_total * old.width;
+    arena logical_memory = ArenaSplit(&scratch, cells * sizeof(cell));
+    cell *logical = (cell *)logical_memory.base;
+    /* At most a row for each cell or line, and then a screen. */
+    grid_reflow out = {
+        .cells = &g->lines[!g->lines_now],
+        .wraps = ArenaSplit(&scratch, cells + old_total + new_rows),
+        .cols = new_cols,
+        .blank = GridBlankCell(g),
+    };
+    uint32_t top_out = 0;
+    uint32_t cur_line, view, content;
+
+    all[0] = (grid_anchor){ .row = (int64_t)old.base + old.cursor.row,
+                            .col = old.cursor.col,
+                            .wrap_pending = old.wrap_pending };
+    all[1] = (grid_anchor){ .row = (int64_t)old.base + old.saved.cursor.row,
+                            .col = old.saved.cursor.col,
+                            .wrap_pending = old.saved.wrap_pending };
+    for (size_t k = 0; k < n; k++) {
+        int64_t relative;
+
+        if (k >= 2) {
+            all[k] = anchors[k - 2];
+        }
+        relative = all[k].row - oldest_line;
+        all[k].outside_rows = relative - CLAMP(relative, 0, (int64_t)old_total - 1);
+        all[k].mapped = false;
     }
     for (uint32_t i = 0; i < old_total; i++) {
         uint32_t log_start = i;
-        uint32_t log_end;
+        size_t len = 0;
+        bool here = false;
 
-        logical.len = 0;
-        for (;;) {
-            uint32_t src = (oldest + i) % g->cap;
-            const cell *row = g->cells + g->starts[src];
-            bool wrapped = g->wraps[src] && i + 1 < old_total;
-            uint16_t take = wrapped ? old_cols : GridRowContentLen(row, old_cols, blank);
+        for (;; i++) {
+            uint32_t src = (oldest + i) % old.cap;
+            const cell *row = old.cells + old.starts[src];
+            bool wrapped = old.wraps[src] && i + 1 < old_total;
+            uint16_t take = wrapped ? old.width : GridRowContentLen(row, old.width, out.blank);
 
-            if (GridCellBufPush(&logical, row, take)) {
-                goto done;
-            }
+            ArenaGrow(&logical_memory, (len + take) * sizeof *logical);
+            memcpy(logical + len, row, take * sizeof *logical);
+            len += take;
             if (!wrapped) {
                 break;
             }
-            i++;
         }
-        log_end = i;
-        for (size_t k = 0; k < na; k++) {
-            grid_anchor *a = &anchors[k];
-            int64_t relative = GridClampI64(a->row - oldest_line, 0, (int64_t)old_total - 1);
-            size_t col, offset;
+        for (size_t k = 0; k < n; k++) {
+            grid_anchor *a = &all[k];
+            uint32_t at = (uint32_t)(a->row - a->outside_rows - oldest_line);
+            size_t offset;
 
             a->offset = GRID_NO_OFFSET;
-            if (relative < log_start || relative > log_end) {
+            if (at < log_start || at > i) {
                 continue;
             }
-            col = (size_t)GridClampI64(a->col, 0, old_cols - 1);
-            offset = (size_t)(relative - log_start) * old_cols + col;
-            a->offset = (int64_t)offset;
-            if (logical.len <= offset && GridCellBufFill(&logical, blank, offset + 1 - logical.len)) {
-                goto done;
-            }
-        }
-        for (size_t k = 0; k < 2; k++) {
-            grid_reflow_position *p = &ps[k];
-            uint32_t abs = hist + p->source.row;
-            uint32_t offset;
-
-            p->offset = GRID_NO_OFFSET;
-            if (abs < log_start || abs > log_end) {
-                continue;
-            }
-            if (k == 1 || na) {
-                offset = (abs - log_start) * old_cols + p->source.col;
-                if (logical.len <= offset && GridCellBufFill(&logical, blank, offset + 1 - logical.len)) {
-                    goto done;
-                }
+            if (k == 0 && !na) {
+                offset = GridCursorOffset(&old, oldest, log_start, at, old.cursor.col, out.blank);
             } else {
-                offset = GridCursorOffsetInLogical(g, oldest, old_cols, log_start, abs, p->source.col, blank);
+                offset = (size_t)(at - log_start) * old.width + (size_t)CLAMP(a->col, 0, old.width - 1);
+                if (len <= offset) {
+                    ArenaGrow(&logical_memory, (offset + 1) * sizeof *logical);
+                    GridFillCells(logical + len, offset + 1 - len, out.blank);
+                    len = offset + 1;
+                }
             }
-            p->offset = (int64_t)offset + p->wrap_pending;
+            a->offset = (int64_t)offset + a->wrap_pending;
+            here = true;
         }
-        if (hist >= log_start && hist <= log_end) {
-            top_out = (uint32_t)out_wraps.len + (hist - log_start) * old_cols / new_cols;
+        if (hist >= log_start && hist <= i) {
+            top_out = out.rows + (hist - log_start) * old.width / new_cols;
         }
-        if (GridWrapLogical(&out_cells, &out_wraps, logical.ptr, logical.len, new_cols, blank, anchors, na, ps, 2)) {
-            goto done;
-        }
+        GridWrapLogical(&out, logical, len, all, here ? n : 0);
     }
 
-    out_rows = (uint32_t)out_wraps.len;
-    active = ps[0];
-    cur_line = active.mapped ? active.row : (out_rows ? out_rows - 1 : 0);
-    for (size_t k = 0; k < na; k++) {
-        if (anchors[k].mapped && anchors[k].outside_rows <= 0 && anchors[k].mapped_row > cur_line) {
-            cur_line = anchors[k].mapped_row;
+    /* Blank lines at the end go, but not those on screen or before what must stay. */
+    cur_line = all[0].mapped ? all[0].mapped_row : out.rows - 1;
+    for (size_t k = 2; k < n; k++) {
+        if (all[k].mapped && all[k].outside_rows <= 0) {
+            cur_line = MAX(cur_line, all[k].mapped_row);
         }
     }
-    while (out_rows > new_rows && out_rows > cur_line + 1) {
-        uint32_t last = out_rows - 1;
-
-        if (GridRowContentLen(out_cells.ptr + (size_t)last * new_cols, new_cols, blank)) {
-            break;
-        }
-        out_rows = last;
+    while (out.rows > new_rows && out.rows > cur_line + 1 &&
+           !GridRowContentLen((cell *)out.cells->base + (size_t)(out.rows - 1) * new_cols, new_cols, out.blank)) {
+        out.rows--;
     }
-    out_cells.len = (size_t)out_rows * new_cols;
-    out_wraps.len = out_rows;
-    while (out_rows < new_rows) {
-        if (GridCellBufFill(&out_cells, blank, new_cols) || GridByteBufPush(&out_wraps, 0)) {
-            goto done;
-        }
-        out_rows++;
+    content = MAX(out.rows, new_rows);
+    view = content - new_rows;
+    if (old.keep_top_on_grow && new_rows > old.height && top_out > view) {
+        view = top_out;
+        content = view + new_rows;
     }
-    view_top = out_rows > new_rows ? out_rows - new_rows : 0;
-    if (g->keep_top_on_grow && new_rows > old_rows && top_out > view_top) {
-        view_top = top_out;
-        while (out_rows < view_top + new_rows) {
-            if (GridCellBufFill(&out_cells, blank, new_cols) || GridByteBufPush(&out_wraps, 0)) {
-                goto done;
-            }
-            out_rows++;
-        }
+    while (out.rows < content) {
+        GridReflowEnd(&out, GridReflowRow(&out), 0, false);
     }
-    if (active.mapped && active.row < view_top) {
-        view_top = active.row;
+    if (all[0].mapped) {
+        view = CLAMP(view, all[0].mapped_row + 1 > new_rows ? all[0].mapped_row + 1 - new_rows : 0, all[0].mapped_row);
     }
-    if (active.mapped && active.row >= view_top + new_rows) {
-        view_top = active.row + 1 - new_rows;
-    }
-
-    new_cap = min_cap > out_rows ? min_cap : out_rows;
-    if (GridNewRing(new_cols, new_cap, blank, &cells, &starts, &wraps)) {
-        goto done;
-    }
-    drop = out_rows > new_cap ? out_rows - new_cap : 0;
-    keep = out_rows - drop;
-    for (uint32_t n = 0; n < keep; n++) {
-        uint32_t src_row = drop + n;
-
-        memcpy(cells + starts[n], out_cells.ptr + (size_t)src_row * new_cols, new_cols * sizeof(cell));
-        wraps[n] = out_wraps.ptr[src_row];
-    }
-    if (GridResizeTracking(g, new_cap)) {
-        free(cells);
-        free(starts);
-        free(wraps);
-        goto done;
-    }
-    GridCommitRing(g, new_cols, new_cap, cells, starts, wraps);
-    {
-        uint32_t a = view_top > drop ? view_top - drop : 0;
-        uint32_t b = keep > new_rows ? keep - new_rows : 0;
-
-        view = a < b ? a : b;
-    }
+    assert(view + new_rows <= out.rows);
+    GridNewLines(g, new_cols, out.rows);
+    memcpy(g->wraps, out.wraps.base, out.rows);
+    GridDropLines(g);
     g->head = view;
     g->used = view + new_rows;
     g->scroll = 0;
-    for (int k = 0; k < 2; k++) {
-        cursor *cur = k == 0 ? &g->cursor : &g->saved.cursor;
-        bool pending = ps[k].mapped && ps[k].wrap_pending;
-
-        if (ps[k].mapped) {
-            uint32_t r = ps[k].row > drop ? ps[k].row - drop : 0;
-
-            r = r > view ? r - view : 0;
-            cur->row = GridMin16(r, new_rows - 1u);
-            cur->col = GridMin16(ps[k].col, new_cols - 1u);
-        } else {
-            cur->row = GridMin16(cur->row, new_rows - 1u);
-            cur->col = GridMin16(cur->col, new_cols - 1u);
-        }
-        if (k == 0) {
-            g->wrap_pending = pending;
-        } else {
-            g->saved.wrap_pending = pending;
-        }
+    if (all[0].mapped) {
+        g->cursor = (cursor){ (uint16_t)(all[0].mapped_row - view), all[0].mapped_col };
     }
-    GridClampScrollRegion(g, old_rows, new_rows);
+    if (all[1].mapped) {
+        uint32_t r = all[1].mapped_row > view ? all[1].mapped_row - view : 0;
+
+        g->saved.cursor = (cursor){ (uint16_t)MIN(r, new_rows - 1u), all[1].mapped_col };
+    }
+    g->wrap_pending = all[0].mapped && all[0].wrap_pending;
+    g->saved.wrap_pending = all[1].mapped && all[1].wrap_pending;
+    GridClampCursors(g, new_cols, new_rows);
     for (size_t k = 0; k < na; k++) {
-        if (anchors[k].mapped) {
-            anchors[k].row =
-                (int64_t)g->base + anchors[k].mapped_row - (int64_t)view - (int64_t)drop + anchors[k].outside_rows;
-            anchors[k].col = anchors[k].mapped_col;
-        }
+        const grid_anchor *a = &all[k + 2];
+
+        assert(a->mapped);
+        anchors[k].row = (int64_t)g->base + a->mapped_row - (int64_t)view + a->outside_rows;
+        anchors[k].col = a->mapped_col;
     }
-    rc = 0;
-done:
-    free(out_cells.ptr);
-    free(out_wraps.ptr);
-    free(logical.ptr);
-    return rc;
+    ArenaRelease(&scratch);
 }
 
-static int
-GridResize(grid *g, uint16_t cols, uint16_t rows, uint32_t min_cap, bool primary, grid_anchor *anchors,
-           size_t anchors_len)
+/* The primary grid keeps its lines, and wraps them again. */
+static void
+GridResize(grid *g, uint16_t cols, uint16_t rows, bool primary, grid_anchor *anchors, size_t na)
 {
-    uint16_t old_cols = g->width;
     uint16_t old_rows = g->height;
-    int rc;
 
-    if (primary && cols != old_cols) {
-        rc = GridResizeReflow(g, old_cols, old_rows, cols, rows, min_cap, anchors, anchors_len);
+    assert(cols && rows && g->used >= old_rows);
+    if (primary && cols != g->width) {
+        GridResizeReflow(g, cols, rows, anchors, na);
     } else {
-        rc = GridResizeClip(g, old_cols, old_rows, cols, rows, min_cap, primary);
+        GridResizeClip(g, cols, rows, primary);
     }
-    if (!rc) {
-        g->height = rows;
-    }
-    return rc;
+    GridClampScrollRegion(g, old_rows, rows);
+    g->height = rows;
 }

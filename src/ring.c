@@ -1,6 +1,8 @@
 #include "ring.h"
 #include "simd.h"
 
+#include <assert.h>
+
 typedef char ring_run_is_12_bytes[sizeof(run) == 12 ? 1 : -1];
 
 static inline uint8_t
@@ -21,62 +23,12 @@ RunMake(run_kind kind, run_role role, uint16_t flags, uint32_t off, uint32_t len
     return (run){ (uint8_t)kind, (uint8_t)role, flags, off, len };
 }
 
-static int
-RingReserveBounded(void **ptr, size_t *cap, size_t len, size_t extra, size_t limit, size_t size)
-{
-    size_t need = len + extra;
-    size_t grow = *cap * 2 > 64 ? *cap * 2 : 64;
-    void *p;
-
-    if (need <= *cap) {
-        return 0;
-    }
-    grow = grow > need ? grow : need;
-    grow = grow < limit ? grow : limit;
-    p = realloc(*ptr, grow * size);
-    if (!p) {
-        return -1;
-    }
-    *ptr = p;
-    *cap = grow;
-    return 0;
-}
-
-static int
-RingPreparserInit(preparser *p)
-{
-    memset(p, 0, sizeof *p);
-    p->csi_ok = true;
-    p->runs = malloc(1024 * sizeof *p->runs);
-    if (!p->runs) {
-        return -1;
-    }
-    p->runs_cap = 1024;
-    return 0;
-}
-
-static void
-RingPreparserFree(preparser *p)
-{
-    free(p->runs);
-    free(p->csis);
-    free(p->csi_params);
-    free(p->csi_subs);
-    memset(p, 0, sizeof *p);
-}
-
-static size_t
-RingPreparserMetadataCapacity(const preparser *p)
-{
-    return p->runs_cap * sizeof(run) + p->csis_cap * sizeof(csi_head) + p->csi_params_cap * sizeof(csi_param) +
-           p->csi_subs_cap * sizeof(uint32_t);
-}
-
 static inline csi_seq
 RingPreparserCsiAt(const preparser *p, size_t k)
 {
     csi_head h = p->csis[k];
 
+    assert(k < p->csis_len);
     return (csi_seq){ h.private_bytes, h.final, p->csi_params + h.params, h.n, p->csi_subs + h.subs, h.n_subs };
 }
 
@@ -90,9 +42,8 @@ RingPreparserOverwrite(preparser *p, size_t index, const preparse_overwrite *o)
     }
     while (pos < o->bytes.len) {
         size_t n = SimdSkipOutRange((str){ o->bytes.ptr + pos, o->bytes.len - pos }, 0x20, 0x7E);
-        size_t avail = pos == 0 ? (o->cols > o->col ? (size_t)(o->cols - o->col) : 0) : o->cols;
 
-        if (n < PREPARSE_MIN_UPDATE || n >= avail || n < previous) {
+        if (n < PREPARSE_MIN_UPDATE || n >= o->cols || n < previous) {
             break;
         }
         if (pos) {
@@ -177,6 +128,7 @@ RingPreparserIsSpanObsolete(preparser *p, size_t index, const preparse_overwrite
 {
     run span;
 
+    assert(index < p->runs_len);
     if (overwrite) {
         return RingPreparserOverwrite(p, index, overwrite);
     }
@@ -190,19 +142,12 @@ RingPreparserIsSpanObsolete(preparser *p, size_t index, const preparse_overwrite
     return index < p->cut[RunScreen(span)];
 }
 
-static bool
-RingPreparserProofIsCold(const preparser *p, size_t index)
-{
-    run r = p->runs[index];
-
-    return p->prune && !p->blind && !p->visibility_ready && (r.kind == RUN_TEXT || r.role == ROLE_LF);
-}
-
 static inline void
 RingScanPushAt(preparse_scan *st, run r)
 {
     preparser *p = st->parser;
 
+    assert(p->runs_len < PREPARSE_MAX_RUNS);
     st->home = false;
     p->runs[p->runs_len++] = r;
     if (st->track_visibility) {
@@ -242,6 +187,7 @@ RingScanEsc(preparse_scan *st, run *ev, str bytes)
 {
     uint8_t final = (uint8_t)bytes.ptr[bytes.len - 1];
 
+    assert(bytes.len >= 2);
     if (bytes.len == 2) {
         switch (final) {
         case '8':
@@ -367,7 +313,7 @@ RingScanCsi(preparse_scan *st, run *ev, const csi_seq *q)
             }
             break;
         case 'r':
-            if (CsiRegionOf(CsiSat16(p0), CsiSat16(CsiSeqValue(q, 1)), st->rows, &region)) {
+            if (CsiRegionOf(NumSat16(p0), NumSat16(CsiSeqValue(q, 1)), st->rows, &region)) {
                 ev->flags |= RUN_MOVES;
                 st->full[st->screen] = CsiRegionFull(region, st->rows);
             }
@@ -481,7 +427,7 @@ RingSeqExtent(str rest)
 static uint32_t
 RingUtf8Tail(const uint8_t *bytes, size_t n)
 {
-    for (size_t back = 1; back <= (n < 4 ? n : 4); back++) {
+    for (size_t back = 1; back <= MIN(n, 4); back++) {
         uint8_t b = bytes[n - back];
 
         if ((b & 0xC0) == 0x80) {
@@ -493,39 +439,6 @@ RingUtf8Tail(const uint8_t *bytes, size_t n)
         return back < SimdUtf8SeqLen(b) ? (uint32_t)back : 0;
     }
     return 0;
-}
-
-static bool
-RingPreparserCsiFailed(preparser *p)
-{
-    p->csi_ok = false;
-    return false;
-}
-
-static __attribute__((noinline)) bool
-RingPreparserGrowCsi(preparser *p)
-{
-    if (!p->csi_ok) {
-        return false;
-    }
-    if (RingReserveBounded((void **)&p->csis, &p->csis_cap, p->csis_len, 1, PREPARSE_MAX_CSIS, sizeof *p->csis) ||
-        RingReserveBounded((void **)&p->csi_params, &p->csi_params_cap, p->csi_params_len, CSI_PARAM_SLOTS,
-                           PREPARSE_MAX_CSI_PARAMS, sizeof *p->csi_params) ||
-        RingReserveBounded((void **)&p->csi_subs, &p->csi_subs_cap, p->csi_subs_len, CSI_MAX_SUBS,
-                           PREPARSE_MAX_CSI_SUBS, sizeof *p->csi_subs)) {
-        return RingPreparserCsiFailed(p);
-    }
-    return true;
-}
-
-static inline bool
-RingPreparserReserveCsi(preparser *p)
-{
-    if (p->csi_ok && p->csis_len < p->csis_cap && p->csi_params_cap - p->csi_params_len >= CSI_PARAM_SLOTS &&
-        p->csi_subs_cap - p->csi_subs_len >= CSI_MAX_SUBS) {
-        return true;
-    }
-    return RingPreparserGrowCsi(p);
 }
 
 static inline void
@@ -546,25 +459,19 @@ RingPreparserEscape(preparser *p, preparse_scan *st, str slice, uint32_t start, 
     preparse_extent seq;
 
     if (rest.len >= 2 && rest.ptr[1] == '[') {
-        bool ok;
         csi_scanned r;
 
-        if (p->csi_ok && (p->csis_len == PREPARSE_MAX_CSIS ||
-                          p->csi_params_len + CSI_PARAM_SLOTS > PREPARSE_MAX_CSI_PARAMS ||
-                          p->csi_subs_len + CSI_MAX_SUBS > PREPARSE_MAX_CSI_SUBS)) {
+        if (p->csis_len == PREPARSE_MAX_CSIS || p->csi_params_len + CSI_PARAM_SLOTS > PREPARSE_MAX_CSI_PARAMS ||
+            p->csi_subs_len + CSI_MAX_SUBS > PREPARSE_MAX_CSI_SUBS) {
             *out = (preparse_result){ .held = (uint32_t)rest.len, .retry = true };
             return true;
         }
-        ok = RingPreparserReserveCsi(p);
-        r = ok ? CsiScanTo(rest, p->csi_params + p->csi_params_len, p->csi_subs + p->csi_subs_len)
-               : CsiScan(rest, &p->csi_spare);
+        r = CsiScanTo(rest, p->csi_params + p->csi_params_len, p->csi_subs + p->csi_subs_len);
         if (!r.len) {
             *out = (preparse_result){ .held = rest.len <= PREPARSE_MAX_HOLD ? (uint32_t)rest.len : 0 };
             return true;
         }
-        if (ok) {
-            RingPreparserRecordCsi(p, &r.seq);
-        }
+        RingPreparserRecordCsi(p, &r.seq);
         RingScanCsiRun(st, start + *i, r.len, &r.seq);
         *i += r.len;
         return false;
@@ -605,7 +512,6 @@ RingPreparserScan(preparser *p, str slice, uint32_t start, run_view view, const 
     p->csis_len = 0;
     p->csi_params_len = 0;
     p->csi_subs_len = 0;
-    p->csi_ok = true;
     p->blind = false;
     p->screens = 0;
     p->barriers = 0;
@@ -619,8 +525,7 @@ RingPreparserScan(preparser *p, str slice, uint32_t start, run_view view, const 
         uint16_t plain;
         uint8_t c;
 
-        if (p->runs_len + 2 > PREPARSE_MAX_RUNS ||
-            RingReserveBounded((void **)&p->runs, &p->runs_cap, p->runs_len, 2, PREPARSE_MAX_RUNS, sizeof *p->runs)) {
+        if (p->runs_len + 2 > PREPARSE_MAX_RUNS) {
             return (preparse_result){ .held = to_read - i, .retry = true };
         }
         if (b[i] == 0x1B) {
@@ -635,7 +540,7 @@ RingPreparserScan(preparser *p, str slice, uint32_t start, run_view view, const 
             t = SimdScanText((str){ slice.ptr + i, to_read - i }, STR("\x0A\x0B\x0C\x0E\x0F\x1B"));
         }
         i += t.stop;
-        plain = (uint16_t)((t.plain < RUN_MAX_PLAIN ? t.plain : RUN_MAX_PLAIN) << RUN_PLAIN_SHIFT);
+        plain = (uint16_t)(MIN(t.plain, RUN_MAX_PLAIN) << RUN_PLAIN_SHIFT);
         if (i >= to_read) {
             uint32_t cut = RingUtf8Tail(b + text_start, i - text_start);
 
@@ -674,33 +579,33 @@ RingPreparserPrepare(preparser *p, str slice, uint32_t start, run_view view, boo
     return RingPreparserScan(p, slice, start, view, initial);
 }
 
-static int
-RingCreate(ring *r, size_t capacity)
+static size_t
+RingMemory(ring_params params)
 {
-    memset(r, 0, sizeof *r);
-    if (!capacity || (capacity & (capacity - 1))) {
-        return -1;
+    return (sizeof(ring) + RING_GRAIN - 1) / RING_GRAIN * RING_GRAIN + params.capacity;
+}
+
+static ring *
+RingPlaceInMemory(ring_params params, void *memory)
+{
+    ring *r = memory;
+
+    assert(params.capacity && !(params.capacity & (params.capacity - 1)));
+    if (r) {
+        r->storage = (uint8_t *)memory + RingMemory(params) - params.capacity;
+        r->capacity = params.capacity;
+        r->max_stream = RING_DEFAULT_MAX_STREAM;
     }
-    if (RingPreparserInit(&r->preparser)) {
-        return -1;
-    }
-    r->storage = PlatformMirrorMap(capacity);
-    if (!r->storage) {
-        RingPreparserFree(&r->preparser);
-        return -1;
-    }
-    r->capacity = capacity;
-    r->max_stream = RING_DEFAULT_MAX_STREAM;
-    return 0;
+    return r;
 }
 
 static void
-RingDestroy(ring *r)
+RingRelease(ring *r)
 {
-    PlatformMirrorUnmap(r->storage, r->capacity);
-    RingPreparserFree(&r->preparser);
-    free(r->stream);
-    memset(r, 0, sizeof *r);
+    if (r) {
+        ArenaRelease(&r->stream);
+        PlatformMirrorUnmap((uint8_t *)r, RingMemory((ring_params){ r->capacity }), r->capacity);
+    }
 }
 
 static inline size_t
@@ -737,6 +642,7 @@ RingReadDest(ring *r, size_t *cap)
 static void
 RingCommitRead(ring *r, size_t n)
 {
+    assert(n <= RingFreeSpace(r));
     r->head += n;
 }
 
@@ -746,25 +652,9 @@ RingAppend(ring *r, str src)
     size_t cap;
     uint8_t *dst = RingReadDest(r, &cap);
 
+    assert(src.len <= cap);
     memcpy(dst, src.ptr, src.len);
     RingCommitRead(r, src.len);
-}
-
-static int
-RingStreamReserve(ring *r, size_t need)
-{
-    uint8_t *p;
-
-    if (need <= r->stream_cap) {
-        return 0;
-    }
-    p = realloc(r->stream, need);
-    if (!p) {
-        return -1;
-    }
-    r->stream = p;
-    r->stream_cap = need;
-    return 0;
 }
 
 static void
@@ -778,20 +668,19 @@ RingAppendStream(ring *r, str bytes)
     }
     need = r->stream_len + bytes.len;
     if (r->stream_len - sp->base + bytes.len > r->max_stream ||
-        (need > r->stream_cap &&
-         RingStreamReserve(r, need > r->stream_cap * 2 ? need : r->stream_cap * 2) &&
-         RingStreamReserve(r, need))) {
+        !ArenaTryGrow(&r->stream, need)) {
         sp->discard = true;
         r->stream_len = sp->base;
         return;
     }
-    memcpy(r->stream + r->stream_len, bytes.ptr, bytes.len);
+    memcpy(r->stream.base + r->stream_len, bytes.ptr, bytes.len);
     r->stream_len = need;
 }
 
 static void
 RingOpenStream(ring *r, str bytes, run_kind kind)
 {
+    assert(!r->open && bytes.len);
     r->open = true;
     r->open_state = (ring_stream_state){ kind, r->stream_len, bytes.ptr[bytes.len - 1] == 0x1B, false, false };
     RingAppendStream(r, bytes);
@@ -807,7 +696,7 @@ RingFinishStream(ring *r, preparse_initial *out)
     if (done.discard) {
         return false;
     }
-    bytes = (str){ (const char *)r->stream + done.base, r->stream_len - done.base };
+    bytes = (str){ (const char *)r->stream.base + done.base, r->stream_len - done.base };
     *out = (preparse_initial){ RunMake(done.kind, ROLE_OTHER, RUN_STREAM, (uint32_t)done.base, (uint32_t)bytes.len),
                                bytes };
     return true;
@@ -855,22 +744,15 @@ RingDirectDest(ring *r, size_t *want_out)
     }
     len = r->stream_len - sp->base;
     room = (r->max_stream > len ? r->max_stream - len : 0) + 2;
-    want = room < r->capacity ? room : r->capacity;
-    if (want > (len > 4096 ? len : 4096)) {
-        want = len > 4096 ? len : 4096;
+    want = MIN(room, r->capacity);
+    if (want > MAX(len, 4096)) {
+        want = MAX(len, 4096);
     }
-    if (r->stream_cap - r->stream_len < want) {
-        size_t grown = r->stream_len + want > r->stream_cap * 2 ? r->stream_len + want : r->stream_cap * 2;
-
-        if (grown > r->stream_len + room) {
-            grown = r->stream_len + room;
-        }
-        if (RingStreamReserve(r, grown)) {
-            return NULL;
-        }
+    if (!ArenaTryGrow(&r->stream, r->stream_len + want)) {
+        return NULL;
     }
     *want_out = want;
-    return r->stream + r->stream_len;
+    return r->stream.base + r->stream_len;
 }
 
 static void
@@ -878,12 +760,14 @@ RingStreamRead(ring *r, size_t n)
 {
     ring_stream_state *sp = &r->open_state;
     size_t at = r->stream_len;
-    const uint8_t *fresh = r->stream + at;
+    const uint8_t *fresh = r->stream.base + at;
     size_t end = 0;
     bool found;
     size_t take;
     size_t off;
 
+    assert(r->open && r->head == r->tail);
+    assert(n && at + n <= r->stream.used);
     if (sp->esc && fresh[0] == '\\') {
         end = 1;
         found = true;
@@ -914,26 +798,17 @@ RingStreamRead(ring *r, size_t n)
     r->head += n - end;
 }
 
-static uint8_t *
+static arena
 RingTakeStream(ring *r, size_t off, size_t len)
 {
-    uint8_t *buf = r->stream;
-    size_t cap = r->stream_cap;
+    arena taken = r->stream;
 
     if (r->open || len < r->capacity / 2 || off + len != r->stream_len) {
-        return NULL;
+        return (arena){ 0 };
     }
-    r->stream = NULL;
+    r->stream = (arena){ 0 };
     r->stream_len = 0;
-    r->stream_cap = 0;
-    if (cap - (off + len) > cap / 8) {
-        uint8_t *small = realloc(buf, off + len);
-
-        if (small) {
-            buf = small;
-        }
-    }
-    return buf;
+    return taken;
 }
 
 static void
@@ -942,11 +817,12 @@ RingCompactStream(ring *r)
     ring_stream_state *st = &r->open_state;
     size_t rest;
 
-    if (!r->open || !st->base) {
+    assert(r->open);
+    if (!st->base) {
         return;
     }
     rest = r->stream_len - st->base;
-    memmove(r->stream, r->stream + st->base, rest);
+    memmove(r->stream.base, r->stream.base + st->base, rest);
     r->stream_len = rest;
     st->base = 0;
 }
@@ -958,10 +834,8 @@ RingTidyStream(ring *r)
         RingCompactStream(r);
         return;
     }
-    if (r->stream_cap > RING_STREAM_KEEP) {
-        free(r->stream);
-        r->stream = NULL;
-        r->stream_cap = 0;
+    if (r->stream.committed > RING_STREAM_KEEP) {
+        ArenaRelease(&r->stream);
     }
     r->stream_len = 0;
 }
@@ -1004,6 +878,7 @@ RingDrainRuns(ring *r, ring_sink sink, ring_drain kind)
             ring_batch batch = { r, runs, n, false };
             size_t consumed = sink.feed(sink.ctx, &batch);
 
+            assert(consumed <= n);
             r->fed = r->fed || consumed;
             if (consumed < n) {
                 run next = runs[consumed];
@@ -1022,6 +897,7 @@ RingDrainRuns(ring *r, ring_sink sink, ring_drain kind)
             RingOpenStream(r, (str){ (const char *)r->storage + result.stream.off, result.stream.len },
                            (run_kind)result.stream.kind);
         }
+        assert(result.held <= r->head - r->tail);
         r->tail = r->head - result.held;
         r->hold_at_head = result.held && !result.retry ? r->head : 0;
         RingTidyStream(r);
@@ -1050,7 +926,7 @@ RingFeedAll(ring *r, ring_sink sink, str bytes)
         if (!RingFreeSpace(r)) {
             RingDrain(r, sink, DRAIN_PRESSURE);
         }
-        n = RingFreeSpace(r) < bytes.len ? RingFreeSpace(r) : bytes.len;
+        n = MIN(RingFreeSpace(r), bytes.len);
         RingAppend(r, (str){ bytes.ptr, n });
         bytes.ptr += n;
         bytes.len -= n;
@@ -1066,7 +942,7 @@ RingTimeoutMs(uint64_t remaining_ns)
 {
     uint64_t ms = (remaining_ns + 999999) / 1000000;
 
-    return (int)(ms < 1 ? 1 : ms > 1000 ? 1000 : ms);
+    return (int)CLAMP(ms, 1, 1000);
 }
 
 static int
@@ -1148,7 +1024,7 @@ RingReadSource(ring *r, ring_source source, ring_read_options options, const rin
 static inline str
 RingBatchBytes(const ring_batch *b, run r)
 {
-    const uint8_t *src = (r.flags & RUN_STREAM) ? b->ring->stream : b->ring->storage;
+    const uint8_t *src = (r.flags & RUN_STREAM) ? b->ring->stream.base : b->ring->storage;
 
     return (str){ (const char *)src + r.off, r.len };
 }
@@ -1176,11 +1052,11 @@ RingBatchRetainsLive(const ring_batch *b)
     return b->ring->retain_live;
 }
 
-static uint8_t *
+static arena
 RingBatchTakeStream(const ring_batch *b, run r)
 {
     if (!(r.flags & RUN_STREAM)) {
-        return NULL;
+        return (arena){ 0 };
     }
     return RingTakeStream(b->ring, r.off, r.len);
 }
@@ -1191,26 +1067,8 @@ RingBatchOverwritten(const ring_batch *b, size_t index, preparse_overwrite query
     return RingPreparserIsSpanObsolete(&b->ring->preparser, index, &query);
 }
 
-static inline bool
-RingBatchCsi(const ring_batch *b, size_t k, csi_seq *out)
+static inline csi_seq
+RingBatchCsi(const ring_batch *b, size_t k)
 {
-    const preparser *p = &b->ring->preparser;
-
-    if (!p->csi_ok) {
-        return false;
-    }
-    *out = RingPreparserCsiAt(p, k);
-    return true;
-}
-
-static bool
-RingBatchCsiCount(const ring_batch *b, size_t *count)
-{
-    const preparser *p = &b->ring->preparser;
-
-    if (!p->csi_ok) {
-        return false;
-    }
-    *count = p->csis_len;
-    return true;
+    return RingPreparserCsiAt(&b->ring->preparser, k);
 }

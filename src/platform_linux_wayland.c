@@ -1,3 +1,4 @@
+#include <assert.h>
 #include <sys/timerfd.h>
 
 #define WAYLAND_LIBRARY     "libwayland-client.so.0"
@@ -761,7 +762,8 @@ WaylandScale120(const wayland_window *ww)
     if (ww->viewport && ww->frac_120) {
         return ww->frac_120;
     }
-    return (uint32_t)(ww->int_scale > 0 ? ww->int_scale : 1) * WAYLAND_SCALE_ONE;
+    assert(ww->int_scale > 0);
+    return (uint32_t)ww->int_scale * WAYLAND_SCALE_ONE;
 }
 
 static bool
@@ -771,7 +773,6 @@ WaylandBuffer(window *w, uint32_t width, uint32_t height)
     framebuffer *fb = &w->fb;
     size_t len = (size_t)width * height * sizeof *fb->pixels;
     wl_proxy *pool, *buffers[2];
-    uint32_t *pixels;
     uint8_t *shm;
     int fd;
 
@@ -800,18 +801,13 @@ WaylandBuffer(window *w, uint32_t width, uint32_t height)
                                                           { .u = i ? WAYLAND_SHM_ARGB8888 : WAYLAND_SHM_XRGB8888 } });
     }
     WaylandDestroy(&pool, WAYLAND_OP_SHM_POOL_DESTROY);
-    pixels = buffers[0] && buffers[1] ? realloc(fb->pixels, len) : NULL;
-    if (!pixels) {
+    if (!buffers[0] || !buffers[1]) {
         WaylandDestroy(&buffers[0], WAYLAND_OP_BUFFER_DESTROY);
         WaylandDestroy(&buffers[1], WAYLAND_OP_BUFFER_DESTROY);
         munmap(shm, len);
         return false;
     }
-    memset(pixels, 0, len);
-    fb->pixels = pixels;
-    fb->width = width;
-    fb->height = height;
-    fb->stride = width;
+    LinuxResizeFb(w, width, height);
     WaylandDestroy(&ww->buffers[0], WAYLAND_OP_BUFFER_DESTROY);
     WaylandDestroy(&ww->buffers[1], WAYLAND_OP_BUFFER_DESTROY);
     if (ww->shm) {
@@ -1066,9 +1062,11 @@ static void
 WaylandPoint(double sx, double sy, int32_t *x, int32_t *y)
 {
     wayland_window *ww = WaylandWin();
-    double fx = ww && ww->logical_w ? (double)wayland.win->fb.width / ww->logical_w : 1.0;
-    double fy = ww && ww->logical_h ? (double)wayland.win->fb.height / ww->logical_h : 1.0;
+    double fx, fy;
 
+    assert(ww && ww->logical_w && ww->logical_h); /* The pointer is over it. */
+    fx = (double)wayland.win->fb.width / ww->logical_w;
+    fy = (double)wayland.win->fb.height / ww->logical_h;
     *x = (int32_t)(sx * fx);
     *y = (int32_t)(sy * fy);
 }
@@ -1504,9 +1502,9 @@ static wl_proxy *
 WaylandBind(wl_proxy *registry, uint32_t name, const wayland_interface *iface, uint32_t offered, uint32_t most)
 {
     uint32_t known = iface->version > 0 ? (uint32_t)iface->version : 1;
-    uint32_t version = offered < most ? offered : most;
+    uint32_t version = MIN(offered, most);
 
-    version = version < known ? version : known;
+    version = MIN(version, known);
 
     return wl.wl_proxy_marshal_array_flags(registry, WAYLAND_OP_REGISTRY_BIND, iface, version, 0,
                                            (wayland_argument[]){ { .u = name }, { .s = iface->name }, { .u = version }, { .o = NULL } });
@@ -1804,12 +1802,10 @@ WaylandInit(void)
 static int
 WaylandWindowOpen(window *w, const char *title, const char *class_name, uint32_t width, uint32_t height)
 {
-    wayland_window *ww = calloc(1, sizeof *ww);
+    wayland_window *ww;
 
-    if (!ww || wayland.win) {
-        free(ww);
-        return -1;
-    }
+    assert(!wayland.win);
+    ww = ArenaPush(&w->memory, sizeof *ww);
     w->native = ww;
     wayland.win = w;
     ww->logical_w = width ? width : 1;
@@ -1885,7 +1881,6 @@ WaylandWindowClose(window *w)
         munmap(ww->shm, ww->shm_len);
     }
     wl.wl_display_flush(wayland.display);
-    free(ww);
     w->native = NULL;
     wayland.win = NULL;
     wayland.hover = false;
@@ -1928,9 +1923,8 @@ WaylandWindowPresent(window *w, uint32_t y, uint32_t h)
     framebuffer *fb = &w->fb;
     size_t row = (size_t)fb->stride * sizeof *fb->pixels;
 
-    if (!ww->configured || !ww->buffers[0]) {
-        return;
-    }
+    assert(ww->configured && ww->buffers[0]);
+    assert(y < fb->height && h <= fb->height - y && (size_t)fb->height * row <= ww->shm_len);
     if (ww->attached_w != fb->width || ww->attached_h != fb->height) {
         y = 0;
         h = fb->height;
@@ -2041,11 +2035,11 @@ static void
 WaylandWindowRequestPaste(window *w, clipboard from)
 {
     wayland_clip *c = &wayland.clips[from];
-    str_buf text = { 0 };
+    str_buf *text = &w->paste;
     int fds[2];
 
     if (c->source || !c->device) {
-        if (!StrBufSet(&text, StrBufView(&linux_clip[from]))) {
+        if (!StrBufSet(text, StrBufView(&linux_clip[from]))) {
             return;
         }
     } else {
@@ -2058,7 +2052,8 @@ WaylandWindowRequestPaste(window *w, clipboard from)
                        (wayland_argument[]){ { .s = c->mime }, { .h = fds[1] } });
         wl.wl_display_flush(wayland.display);
         close(fds[1]);
-        while (text.len < LINUX_CLIP_MAX) {
+        StrBufClear(text);
+        while (text->len < LINUX_CLIP_MAX) {
             struct pollfd pfd = { fds[0], POLLIN, 0 };
             char buf[4096];
             ssize_t n;
@@ -2067,16 +2062,14 @@ WaylandWindowRequestPaste(window *w, clipboard from)
                 break;
             }
             n = read(fds[0], buf, sizeof buf);
-            if (n <= 0 || !StrBufAppend(&text, (str){ buf, (size_t)n })) {
+            if (n <= 0 || !StrBufAppend(text, (str){ buf, (size_t)n })) {
                 break;
             }
         }
         close(fds[0]);
     }
-    if (text.len) {
-        LinuxPushPaste(w, &((wayland_window *)w->native)->q, text.ptr, text.len);
-    } else {
-        StrBufFree(&text);
+    if (text->len) {
+        LinuxPushPaste(w, &((wayland_window *)w->native)->q);
     }
 }
 
@@ -2154,11 +2147,8 @@ WaylandWaitBegin(window *w, struct pollfd *pfd)
 }
 
 static void
-WaylandWaitEnd(const struct pollfd *pfd, int n)
+WaylandWaitEnd(const struct pollfd *pfd)
 {
-    if (n <= 0) {
-        return;
-    }
     if (pfd[0].revents & (POLLIN | POLLERR | POLLHUP)) {
         if (wl.wl_display_read_events(wayland.display) < 0) {
             WaylandFail();

@@ -1,13 +1,13 @@
 #include "vt.h"
 
+#include <assert.h>
 #include <stdarg.h>
-#include <stdlib.h>
 #include <string.h>
 
 #define VT_UTF8_CHUNK         256
-#define VT_TITLE_STACK_MAX    128
 #define VT_HYPERLINK_COOLDOWN 256
 #define VT_REPLY_FMT_MAX      96
+#define VT_SIXEL_MAX_DIM      2048u
 #define VT_FLAG(field)                                                                                                 \
     do {                                                                                                               \
         int old = f->field;                                                                                            \
@@ -24,7 +24,7 @@ typedef struct {
 
 typedef struct {
     uint64_t     *used;
-    size_t        bits;
+    size_t        uris_len;
     const styles *styles;
 } vt_link_mark;
 
@@ -56,24 +56,6 @@ static const vt_cap vt_caps[] = {
     { "RGB", "8" },            { "Tc", "" },              { "bce", "" },           { "kmous", "\x1b[<" },
     { "sitm", "\x1b[3m" },     { "ritm", "\x1b[23m" },    { "smul", "\x1b[4m" },   { "rmul", "\x1b[24m" },
 };
-
-static inline uint16_t
-VtSatAdd16(uint32_t a, uint32_t b)
-{
-    return a + b > UINT16_MAX ? UINT16_MAX : (uint16_t)(a + b);
-}
-
-static inline uint16_t
-VtSatSub16(uint16_t a, uint16_t b)
-{
-    return a > b ? (uint16_t)(a - b) : 0;
-}
-
-static inline uint16_t
-VtSatMul16(uint32_t a, uint32_t b)
-{
-    return a * b > UINT16_MAX ? UINT16_MAX : (uint16_t)(a * b);
-}
 
 static inline __attribute__((always_inline)) bool
 VtColorEqual(color a, color b)
@@ -308,65 +290,50 @@ VtClipboardsAny(clipboards c)
 }
 
 static void
-VtOutboxFree(outbox *o)
+VtTextSet(vt_text *t, str s)
 {
-    StrBufFree(&o->title);
-    for (size_t i = 0; i < o->title_stack_len; i++) {
-        StrBufFree(&o->title_stack[i]);
+    t->len = MIN(s.len, sizeof t->text);
+    if (t->len) {
+        memcpy(t->text, s.ptr, t->len);
     }
-    free(o->title_stack);
-    StrBufFree(&o->app_id);
-    StrBufFree(&o->clip);
-    StrBufFree(&o->notify_title);
-    StrBufFree(&o->notify_body);
-    *o = (outbox){ 0 };
+}
+
+static str
+VtTextView(const vt_text *t)
+{
+    return (str){ t->text, t->len };
 }
 
 static void
 VtOutboxSetTitle(outbox *o, str title)
 {
-    o->title_changed = StrBufSet(&o->title, title);
+    VtTextSet(&o->titles[o->titles_top], title);
+    o->title_changed = true;
 }
 
 static void
 VtOutboxPushTitle(outbox *o)
 {
-    str_buf copy = { 0 };
-
-    if (o->title_stack_len >= VT_TITLE_STACK_MAX) {
-        return;
+    if (o->titles_top < VT_TITLE_STACK_MAX) {
+        VtTextSet(&o->titles[o->titles_top + 1], VtTextView(&o->titles[o->titles_top]));
+        o->titles_top++;
     }
-    if (o->title_stack_len == o->title_stack_cap) {
-        size_t cap = o->title_stack_cap ? o->title_stack_cap * 2 : 8;
-        str_buf *p = realloc(o->title_stack, cap * sizeof *p);
-
-        if (!p) {
-            return;
-        }
-        o->title_stack = p;
-        o->title_stack_cap = cap;
-    }
-    if (o->title.len && !StrBufSet(&copy, StrBufView(&o->title))) {
-        return;
-    }
-    o->title_stack[o->title_stack_len++] = copy;
 }
 
 static void
 VtOutboxPopTitle(outbox *o)
 {
-    if (!o->title_stack_len) {
-        return;
+    if (o->titles_top) {
+        o->titles_top--;
+        o->title_changed = true;
     }
-    StrBufFree(&o->title);
-    o->title = o->title_stack[--o->title_stack_len];
-    o->title_changed = true;
 }
 
 static void
 VtOutboxSetAppId(outbox *o, str id)
 {
-    o->app_id_changed = StrBufSet(&o->app_id, id);
+    VtTextSet(&o->app_id, id);
+    o->app_id_changed = true;
 }
 
 static void
@@ -377,15 +344,11 @@ VtOutboxSetPointer(outbox *o, cursor_shape shape)
 }
 
 static void
-VtOutboxSetClipboard(outbox *o, char *owned, size_t len, clipboards into)
-{
-    o->clip_into = StrBufAdopt(&o->clip, owned, len) ? into : (clipboards){ 0 };
-}
-
-static void
 VtOutboxNotify(outbox *o, str title, str body)
 {
-    o->notify_pending = StrBufSet(&o->notify_title, title) && StrBufSet(&o->notify_body, body);
+    VtTextSet(&o->notify_title, title);
+    VtTextSet(&o->notify_body, body);
+    o->notify_pending = true;
 }
 
 static host_requests
@@ -394,10 +357,10 @@ VtOutboxTake(outbox *o)
     host_requests r = { 0 };
 
     if (o->title_changed) {
-        r.title = StrBufView(&o->title);
+        r.title = VtTextView(&o->titles[o->titles_top]);
     }
     if (o->app_id_changed) {
-        r.app_id = StrBufView(&o->app_id);
+        r.app_id = VtTextView(&o->app_id);
     }
     if (o->pointer_changed) {
         r.pointer_changed = true;
@@ -410,8 +373,8 @@ VtOutboxTake(outbox *o)
     }
     if (o->notify_pending) {
         r.notification = true;
-        r.notification_title = StrBufView(&o->notify_title);
-        r.notification_body = StrBufView(&o->notify_body);
+        r.notification_title = VtTextView(&o->notify_title);
+        r.notification_body = VtTextView(&o->notify_body);
     }
     o->title_changed = false;
     o->app_id_changed = false;
@@ -421,160 +384,96 @@ VtOutboxTake(outbox *o)
     return r;
 }
 
-static void
-VtHyperlinksFree(hyperlinks *h)
+static hyperlinks *
+VtHyperlinksPlaceInMemory(arena *memory)
 {
-    for (size_t i = 0; i < h->uris_len; i++) {
-        free((void *)h->uris[i].ptr);
-    }
-    free(h->uris);
-    free(h->map);
-    free(h->free_ids);
-    *h = (hyperlinks){ .limit = HYPERLINKS_MIN_ENTRIES };
+    hyperlinks *h = ArenaPush(memory, sizeof *h);
+
+    h->uris_memory = ArenaSplit(memory, HYPERLINKS_RESERVE);
+    h->map_memory = ArenaSplit(memory, HYPERLINKS_RESERVE);
+    h->text[0] = ArenaSplit(memory, HYPERLINKS_RESERVE);
+    h->text[1] = ArenaSplit(memory, HYPERLINKS_RESERVE);
+    h->uris = (str *)h->uris_memory.base;
+    h->limit = HYPERLINKS_MIN_ENTRIES;
+    return h;
 }
 
 static bool
 VtHyperlinksGet(const hyperlinks *h, uint32_t id, str *out)
 {
-    if (id == 0 || id > h->uris_len || !h->uris[id - 1].len) {
+    assert(id <= h->uris_len);
+    if (id == 0 || !h->uris[id - 1].len) {
         return false;
     }
     *out = h->uris[id - 1];
     return true;
 }
 
-static size_t
-VtHyperlinksLive(const hyperlinks *h)
-{
-    return h->uris_len - h->free_len;
-}
-
 static bool
 VtHyperlinksFull(const hyperlinks *h, size_t len)
 {
-    return VtHyperlinksLive(h) >= h->limit || h->bytes + len > HYPERLINKS_MAX_BYTES;
+    return h->live >= h->limit || h->bytes + len > HYPERLINKS_MAX_BYTES;
 }
 
 static uint32_t
-VtHyperlinksFind(const hyperlinks *h, str uri)
+VtHyperlinksFind(const hyperlinks *h, str uri, uint32_t hash)
 {
-    uint32_t mask = h->map_cap - 1;
+    uint32_t probe = 0, id;
 
-    if (!h->map_cap) {
-        return 0;
+    while ((id = HashMapNext(h->map, hash, &probe)) != HASHMAP_NONE && !StrEq(h->uris[id], uri)) {
     }
-    for (uint32_t i = (uint32_t)StrHash(uri) & mask;; i = (i + 1) & mask) {
-        uint32_t id = h->map[i];
-        str u;
-
-        if (!id) {
-            return 0;
-        }
-        u = h->uris[id - 1];
-        if (u.len == uri.len && !memcmp(u.ptr, uri.ptr, uri.len)) {
-            return id;
-        }
-    }
-}
-
-static void
-VtHyperlinksPlace(uint32_t *map, uint32_t cap, str uri, uint32_t id)
-{
-    uint32_t mask = cap - 1;
-    uint32_t i = (uint32_t)StrHash(uri) & mask;
-
-    while (map[i]) {
-        i = (i + 1) & mask;
-    }
-    map[i] = id;
-}
-
-static bool
-VtHyperlinksRebuild(hyperlinks *h, uint32_t cap)
-{
-    uint32_t *map = calloc(cap, sizeof *map);
-
-    if (!map) {
-        return false;
-    }
-    for (size_t i = 0; i < h->uris_len; i++) {
-        if (h->uris[i].len) {
-            VtHyperlinksPlace(map, cap, h->uris[i], (uint32_t)i + 1);
-        }
-    }
-    free(h->map);
-    h->map = map;
-    h->map_cap = cap;
-    return true;
+    return id;
 }
 
 static void
 VtHyperlinksMark(void *ctx, cell c)
 {
     vt_link_mark *m = ctx;
-    uint32_t id;
+    uint32_t id = GridStyleLinkId(GridStylesOf(m->styles, c));
 
-    if (c.style >= m->styles->list_len) {
-        return;
-    }
-    id = GridStyleLinkId(m->styles->list[c.style]);
-    if (id && id < m->bits) {
-        m->used[id / 64] |= 1ull << (id % 64);
+    assert(id <= m->uris_len);
+    if (id) {
+        NumBitSet(m->used, id - 1);
     }
 }
 
+/* Free the links that no cell has, except keep. */
 static void
 VtHyperlinksCollect(hyperlinks *h, const styles *s, uint32_t keep)
 {
-    size_t n = h->uris_len;
-    vt_link_mark m = { calloc((n + 1 + 63) / 64, sizeof(uint64_t)), n + 1, s };
-    size_t k = keep < n ? keep : n;
-    bool removed = false;
+    arena scratch = { 0 };
+    vt_link_mark m = { ArenaPush(&scratch, NumBitWords(h->uris_len) * sizeof *m.used), h->uris_len, s };
+    arena *from = &h->text[h->text_now], *to = &h->text[!h->text_now];
 
-    if (!m.used) {
-        return;
+    assert(keep <= h->uris_len);
+    if (keep) {
+        NumBitSet(m.used, keep - 1);
     }
-    m.used[k / 64] |= 1ull << (k % 64);
     GridStylesForEachCell(s, &m, VtHyperlinksMark);
-    for (size_t id = 1; id <= n; id++) {
-        str *u = &h->uris[id - 1];
+    assert(!to->used);
+    h->live = h->bytes = h->next = 0;
+    HashMapClear(h->map);
+    for (size_t i = 0; i < h->uris_len; i++) {
+        str u = h->uris[i];
 
-        if (!u->len || (m.used[id / 64] >> (id % 64) & 1)) {
+        if (!NumBitGet(m.used, i) || !u.len) {
+            h->uris[i] = (str){ 0 };
             continue;
         }
-        if (h->free_len == h->free_cap) {
-            size_t cap = h->free_cap ? h->free_cap * 2 : 64;
-            uint32_t *p = realloc(h->free_ids, cap * sizeof *p);
-
-            if (!p) {
-                break;
-            }
-            h->free_ids = p;
-            h->free_cap = cap;
-        }
-        h->free_ids[h->free_len++] = (uint32_t)id;
-        h->bytes -= u->len;
-        free((void *)u->ptr);
-        *u = (str){ NULL, 0 };
-        removed = true;
+        h->uris[i].ptr = memcpy(ArenaPush(to, u.len), u.ptr, u.len);
+        h->live++;
+        h->bytes += u.len;
+        HashMapPut(h->map, (uint32_t)StrHash(u), (uint32_t)i);
     }
-    if (removed) {
-        memset(h->map, 0, h->map_cap * sizeof *h->map);
-        for (size_t i = 0; i < h->uris_len; i++) {
-            if (h->uris[i].len) {
-                VtHyperlinksPlace(h->map, h->map_cap, h->uris[i], (uint32_t)i + 1);
-            }
-        }
-    }
-    free(m.used);
+    from->used = 0;
+    h->text_now = !h->text_now;
+    ArenaRelease(&scratch);
 }
 
 static uint32_t
 VtHyperlinksIntern(hyperlinks *h, str uri, const styles *s, uint32_t keep)
 {
-    uint32_t id;
-    char *owned;
-    bool reuse;
+    uint32_t hash = (uint32_t)StrHash(uri), id;
 
     if (!uri.len || uri.len > HYPERLINKS_MAX_URI) {
         return 0;
@@ -586,9 +485,9 @@ VtHyperlinksIntern(hyperlinks *h, str uri, const styles *s, uint32_t keep)
             return 0;
         }
     }
-    id = VtHyperlinksFind(h, uri);
-    if (id) {
-        return id;
+    id = VtHyperlinksFind(h, uri, hash);
+    if (id != HASHMAP_NONE) {
+        return id + 1;
     }
     if (VtHyperlinksFull(h, uri.len)) {
         if (h->cooldown) {
@@ -596,55 +495,32 @@ VtHyperlinksIntern(hyperlinks *h, str uri, const styles *s, uint32_t keep)
             return 0;
         }
         VtHyperlinksCollect(h, s, keep);
-        h->limit = (size_t)GridGrownLimit((uint32_t)h->limit, (uint32_t)VtHyperlinksLive(h), HYPERLINKS_MAX_ENTRIES);
+        h->limit = GridGrownLimit((uint32_t)h->limit, (uint32_t)h->live, HYPERLINKS_MAX_ENTRIES);
         if (VtHyperlinksFull(h, uri.len)) {
             h->cooldown = VT_HYPERLINK_COOLDOWN;
             return 0;
         }
     }
-    if ((VtHyperlinksLive(h) + 1) * 2 > h->map_cap) {
-        uint32_t cap = h->map_cap ? h->map_cap * 2 : 64;
-
-        if (!VtHyperlinksRebuild(h, cap)) {
-            return 0;
-        }
+    while (h->next < h->uris_len && h->uris[h->next].len) {
+        h->next++;
     }
-    owned = malloc(uri.len);
-    if (!owned) {
-        return 0;
-    }
-    memcpy(owned, uri.ptr, uri.len);
-    reuse = h->free_len != 0;
-    if (reuse) {
-        id = h->free_ids[h->free_len - 1];
-    } else {
-        if (h->uris_len == h->uris_cap) {
-            size_t cap = h->uris_cap ? h->uris_cap * 2 : 64;
-            str *p = realloc(h->uris, cap * sizeof *p);
-
-            if (!p) {
-                free(owned);
-                return 0;
-            }
-            h->uris = p;
-            h->uris_cap = cap;
-        }
-        h->uris[h->uris_len++] = (str){ NULL, 0 };
-        id = (uint32_t)h->uris_len;
-    }
-    if (reuse) {
-        h->free_len--;
-    }
-    h->uris[id - 1] = (str){ owned, uri.len };
-    VtHyperlinksPlace(h->map, h->map_cap, h->uris[id - 1], id);
+    ArenaGrow(&h->uris_memory, (h->next + 1) * sizeof *h->uris);
+    h->map = HashMapReserve(h->map, &h->map_memory);
+    HashMapPut(h->map, hash, (uint32_t)h->next);
+    h->uris[h->next++] = (str){ memcpy(ArenaPush(&h->text[h->text_now], uri.len), uri.ptr, uri.len), uri.len };
+    h->uris_len = MAX(h->uris_len, h->next);
+    h->live++;
     h->bytes += uri.len;
-    return id;
+    return (uint32_t)h->next;
 }
 
 static inline __attribute__((always_inline)) grid *
 VtGrid(vt_state *vt)
 {
-    return &vt->grids[vt->which];
+    grid *g = &vt->grids[vt->which];
+
+    assert(g->cursor.row < g->height && g->cursor.col < g->width);
+    return g;
 }
 
 static inline __attribute__((always_inline)) const grid *
@@ -656,30 +532,27 @@ VtGridConst(const vt_state *vt)
 static inline __attribute__((always_inline)) void
 VtMarkDirty(vt_state *vt, uint16_t row)
 {
-    if (row < vt->rows) {
-        vt->line_dirty[row / 64] |= 1ull << (row % 64);
-    }
+    assert(row < vt->rows);
+    NumBitSet(vt->line_dirty, row);
 }
 
 static void
 VtMarkDirtyAll(vt_state *vt)
 {
-    memset(vt->line_dirty, 0xFF, vt->line_dirty_len * sizeof *vt->line_dirty);
+    memset(vt->line_dirty, 0xFF, NumBitWords(vt->rows) * sizeof *vt->line_dirty);
 }
 
 static void
 VtClearDirty(vt_state *vt)
 {
-    memset(vt->line_dirty, 0, vt->line_dirty_len * sizeof *vt->line_dirty);
+    memset(vt->line_dirty, 0, NumBitWords(vt->rows) * sizeof *vt->line_dirty);
 }
 
 static bool
 VtLineDirty(const vt_state *vt, uint16_t row)
 {
-    if (row >= vt->rows) {
-        return false;
-    }
-    return (vt->line_dirty[row / 64] >> (row % 64)) & 1;
+    assert(row < vt->rows);
+    return NumBitGet(vt->line_dirty, row);
 }
 
 static void
@@ -713,26 +586,18 @@ VtTakeReply(vt_state *vt)
 }
 
 static void
-VtDefaultTabs(uint64_t *tabs, size_t len, uint16_t cols)
+VtDefaultTabs(vt_state *vt)
 {
-    memset(tabs, 0, len * sizeof *tabs);
-    for (uint32_t c = 8; c < cols; c += 8) {
-        tabs[c / 64] |= 1ull << (c % 64);
+    memset(vt->tabs, 0, sizeof vt->tabs);
+    for (uint32_t c = 8; c < vt->cols; c += 8) {
+        NumBitSet(vt->tabs, c);
     }
-}
-
-static bool
-VtTabIsSet(const vt_state *vt, uint16_t col)
-{
-    size_t i = col / 64;
-
-    return i < vt->tabs_len && (vt->tabs[i] >> (col % 64) & 1);
 }
 
 static color
 VtColorIndex(const vt_state *vt, uint32_t i)
 {
-    return vt->table[i < 255 ? i : 255];
+    return vt->table[MIN(i, 255)];
 }
 
 static void
@@ -776,69 +641,31 @@ VtResetFields(vt_state *vt)
     vt->kitty_kbd_idx = 0;
 }
 
-static int
-VtInit(vt_state *vt, uint16_t cols, uint16_t rows, uint32_t scrollback)
+static vt_state *
+VtPlaceInMemory(vt_params params, arena *memory)
 {
-    memset(vt, 0, sizeof *vt);
-    vt->cols = cols;
-    vt->rows = rows;
-    vt->styles = GridStylesCreate();
-    if (!vt->styles) {
-        return -1;
-    }
-    if (GridInit(&vt->grids[0], cols, rows, scrollback > rows ? scrollback : rows, vt->styles, 0)) {
-        goto fail_styles;
-    }
-    if (GridInit(&vt->grids[1], cols, rows, rows, vt->styles, 1)) {
-        goto fail_primary;
-    }
-    vt->line_dirty_len = ((size_t)rows + 63) / 64;
-    vt->line_dirty = malloc(vt->line_dirty_len * sizeof *vt->line_dirty);
-    if (!vt->line_dirty) {
-        goto fail_alt;
-    }
+    vt_state *vt = ArenaPush(memory, sizeof *vt);
+    grid_params primary = { .cols = params.cols, .rows = params.rows, .scrollback = params.scrollback };
+    grid_params alt = { .cols = params.cols, .rows = params.rows, .slot = 1 };
+
+    assert(params.cols && params.rows);
+    vt->cols = params.cols;
+    vt->rows = params.rows;
+    vt->styles = primary.styles = alt.styles = GridStylesPlaceInMemory(memory);
+    vt->hyperlinks = VtHyperlinksPlaceInMemory(memory);
+    vt->reply.memory = ArenaSplit(memory, VT_TEXT_RESERVE);
+    vt->host.clip.memory = ArenaSplit(memory, VT_TEXT_RESERVE);
+    GridPlaceInMemory(primary, &vt->grids[0], memory);
+    GridPlaceInMemory(alt, &vt->grids[1], memory);
     VtMarkDirtyAll(vt);
-    vt->tabs_len = ((size_t)cols + 63) / 64;
-    vt->tabs = malloc(vt->tabs_len * sizeof *vt->tabs);
-    if (!vt->tabs) {
-        goto fail_dirty;
-    }
-    VtDefaultTabs(vt->tabs, vt->tabs_len, cols);
+    VtDefaultTabs(vt);
     GridColorSchemeDefault(&vt->scheme);
     vt->orig = vt->scheme;
-    vt->cell_px_w = 8;
-    vt->cell_px_h = 16;
     vt->visible = true;
-    vt->hyperlinks.limit = HYPERLINKS_MIN_ENTRIES;
     VtResetFields(vt);
     VtInitTable(vt);
-    GraphicsKittyStoreInit(&vt->kitty);
-    GraphicsKittyStoreSetCellSize(&vt->kitty, vt->cell_px_w, vt->cell_px_h);
-    return 0;
-fail_dirty:
-    free(vt->line_dirty);
-fail_alt:
-    GridFree(&vt->grids[1]);
-fail_primary:
-    GridFree(&vt->grids[0]);
-fail_styles:
-    GridStylesDestroy(vt->styles);
-    return -1;
-}
-
-static void
-VtFree(vt_state *vt)
-{
-    StrBufFree(&vt->reply);
-    VtHyperlinksFree(&vt->hyperlinks);
-    VtOutboxFree(&vt->host);
-    GridFree(&vt->grids[0]);
-    GridFree(&vt->grids[1]);
-    GridStylesDestroy(vt->styles);
-    free(vt->line_dirty);
-    free(vt->tabs);
-    GraphicsKittyStoreFree(&vt->kitty);
-    memset(vt, 0, sizeof *vt);
+    VtSetPixelSize(vt, 8, 16, 0, 0);
+    return vt;
 }
 
 static void
@@ -851,7 +678,7 @@ VtReset(vt_state *vt)
     vt->scheme = vt->orig;
     VtInitTable(vt);
     GraphicsKittyStoreClear(&vt->kitty);
-    VtDefaultTabs(vt->tabs, vt->tabs_len, vt->cols);
+    VtDefaultTabs(vt);
     GridReset(&vt->grids[0], &vt->scheme);
     GridReset(&vt->grids[1], &vt->scheme);
     VtMarkDirtyAll(vt);
@@ -1084,7 +911,7 @@ VtSetFgIndex(vt_state *vt, uint32_t idx)
 
     g->pen.fg = VtColorIndex(vt, idx);
     g->pen.attrs |= ATTR_FG_EXPLICIT;
-    g->pen.fg_index = (int16_t)(idx < 255 ? idx : 255);
+    g->pen.fg_index = (int16_t)MIN(idx, 255);
 }
 
 static void
@@ -1108,7 +935,8 @@ VtJoinMarks(vt_state *vt, const uint32_t *marks, size_t count)
         size_t len;
         const uint32_t *cur = GridStylesText(vt->styles, *slot, &one, &len);
 
-        n = len < CLUSTERS_MAX_LEN ? len : CLUSTERS_MAX_LEN;
+        assert(len <= CLUSTERS_MAX_LEN);
+        n = len;
         memcpy(buf, cur, n * sizeof *buf);
     }
     len0 = j->len;
@@ -1164,6 +992,7 @@ VtWidenJoin(vt_state *vt)
     uint16_t end;
 
     if (j->col + 1 >= vt->cols) {
+        assert(vt->flags.auto_wrap && vt->cols >= 2);
         if (!vt->ghost) {
             style_id id = VtPenId(vt);
             cell *slot = GridCellPtr(g, j->row, j->col);
@@ -1215,13 +1044,14 @@ VtNarrowJoin(vt_state *vt)
     vt_join *j = &vt->join;
     grid *g = VtGrid(vt);
 
-    if (!vt->ghost && j->col + 1 < vt->cols) {
+    assert(j->col + 1 < vt->cols);
+    if (!vt->ghost) {
         cell *row = GridCellPtr(g, j->row, 0);
 
         row[j->col + 1] = (cell){ ' ', row[j->col].style };
         VtMarkDirty(vt, j->row);
     }
-    g->cursor.col = (uint16_t)(j->col + 1 < vt->cols - 1 ? j->col + 1 : vt->cols - 1);
+    g->cursor.col = (uint16_t)(j->col + 1);
     g->wrap_pending = false;
     j->wide = false;
     j->cur_col = g->cursor.col;
@@ -1265,7 +1095,7 @@ VtJoinShaped(vt_state *vt, uint32_t cp, grapheme_props p)
     g = VtGrid(vt);
     slot = GridCellPtr(g, j->row, j->col);
     cur = GridStylesText(vt->styles, *slot, &one, &len);
-    n = len < CLUSTERS_MAX_LEN - 1 ? len : CLUSTERS_MAX_LEN - 1;
+    n = MIN(len, CLUSTERS_MAX_LEN - 1);
     memcpy(buf, cur, n * sizeof *buf);
     buf[n] = cp;
     slot->codepoint = GridStylesInternCluster(vt->styles, buf, n + 1);
@@ -1287,20 +1117,12 @@ VtPrintCell(vt_state *vt, uint32_t mapped, grapheme_props p)
     cell *slot;
     uint16_t at;
 
+    assert(width == 1 || width == 2);
     if (g->wrap_pending) {
         g->wrap_pending = false;
         if (vt->flags.auto_wrap) {
             VtDoWrap(vt);
             g = VtGrid(vt);
-        }
-    }
-    if (g->cursor.col >= vt->cols) {
-        if (vt->flags.auto_wrap) {
-            VtDoWrap(vt);
-            g = VtGrid(vt);
-        } else {
-            g->cursor.col = (uint16_t)(vt->cols - 1);
-            width = 1;
         }
     }
     if (width == 2 && g->cursor.col + 1 >= vt->cols) {
@@ -1315,15 +1137,11 @@ VtPrintCell(vt_state *vt, uint32_t mapped, grapheme_props p)
     if (vt->flags.insert_mode) {
         VtIch(vt, width);
     }
-    g = VtGrid(vt);
-    if (g->cursor.col >= vt->cols) {
-        g->cursor.col = (uint16_t)(vt->cols - 1);
-    }
     id = VtPenId(vt);
     slot = GridCellPtr(g, g->cursor.row, g->cursor.col);
-    GridNoteWrite(g, g->cursor.row, g->cursor.col + width < vt->cols ? (uint16_t)(g->cursor.col + width) : vt->cols);
+    GridNoteWrite(g, g->cursor.row, (uint16_t)(g->cursor.col + width));
     *slot = (cell){ mapped, id };
-    if (width == 2 && g->cursor.col + 1 < vt->cols) {
+    if (width == 2) {
         slot[1] = (cell){ 0, id };
     }
     VtMarkDirty(vt, g->cursor.row);
@@ -1385,13 +1203,13 @@ VtPrintPlain(vt_state *vt, str bytes)
         size_t n;
         uint16_t at;
 
-        if (g->wrap_pending || g->cursor.col >= vt->cols) {
+        if (g->wrap_pending) {
             VtPrintCodepoint(vt, rest[0]);
             rest++;
             left--;
             continue;
         }
-        n = (size_t)(vt->cols - g->cursor.col) < left ? (size_t)(vt->cols - g->cursor.col) : left;
+        n = MIN((size_t)(vt->cols - g->cursor.col), left);
         at = (uint16_t)(g->cursor.col + n - 1);
         if (!vt->ghost) {
             style_id id = VtPenId(vt);
@@ -1420,6 +1238,7 @@ VtSyncPrinted(vt_state *vt, uint16_t col, uint32_t cp, const bool paint)
 {
     uint16_t w = UnicodeGraphemeProps(cp).width;
 
+    assert(w && col >= w);
     vt->last_cp = cp;
     VtStartJoin(vt, VtGrid(vt)->cursor.row, (uint16_t)(col - w), col, false, w == 2, cp);
     if (paint) {
@@ -1599,6 +1418,9 @@ VtFeedText(vt_state *vt, str bytes)
 static inline __attribute__((always_inline)) void
 VtFeedTextFrom(vt_state *vt, str bytes, uint16_t plain)
 {
+    assert(plain <= bytes.len && SimdSkipOutRange((str){ bytes.ptr, plain }, 0x20, 0x7E) == plain);
+    /* A count that is not capped ends at a byte that is not plain. */
+    assert(!plain || plain == RUN_MAX_PLAIN || plain == bytes.len || (uint8_t)(bytes.ptr[plain] - 0x20) > 0x7E - 0x20);
     if (plain) {
         VtPrintPlain(vt, (str){ bytes.ptr, plain });
     }
@@ -1631,7 +1453,7 @@ VtSkipDeadLine(vt_state *vt, str bytes)
     }
     g = VtGrid(vt);
     bottom = GridFullRegion(g) && g->cursor.row + 1 == vt->rows;
-    if (vt->flags.auto_wrap && (!bottom || GraphicsKittyStoreHasPlacements(&vt->kitty))) {
+    if (vt->flags.auto_wrap && (!bottom || vt->kitty.placements_len)) {
         return false;
     }
     while (i < body.len) {
@@ -1701,6 +1523,7 @@ VtFeedOverwrittenText(vt_state *vt, ring_batch *batch, size_t run_index, str sli
     if (!proven) {
         return false;
     }
+    assert(start + cut < slice.len && slice.ptr[start + cut] == '\r');
     if (start) {
         VtFeedText(vt, (str){ slice.ptr, start });
     }
@@ -1722,7 +1545,8 @@ VtOldestLine(const vt_state *vt)
 {
     const grid *g = VtGridConst(vt);
 
-    return (int64_t)g->base - (g->used > vt->rows ? g->used - vt->rows : 0);
+    assert(g->used >= vt->rows);
+    return (int64_t)g->base - (g->used - vt->rows);
 }
 
 static kitty_cursor
@@ -1753,16 +1577,12 @@ VtFeedKitty(vt_state *vt, str bytes, const kitty_donor *donor)
     }
 }
 
-static uint8_t *
-VtDonatedTake(void *ctx, size_t *len)
+static arena
+VtDonatedTake(void *ctx)
 {
     vt_donated *d = ctx;
-    uint8_t *buf = RingBatchTakeStream(d->batch, d->run);
 
-    if (buf) {
-        *len = (size_t)d->run.off + d->run.len;
-    }
-    return buf;
+    return RingBatchTakeStream(d->batch, d->run);
 }
 
 static inline __attribute__((always_inline)) size_t
@@ -1794,25 +1614,15 @@ VtFeedImpl(vt_state *vt, const bool overwrite, ring_batch *batch)
             }
             break;
         case RUN_C0:
-            if (slice.len) {
-                VtC0Dispatch(vt, (uint8_t)slice.ptr[0]);
-            }
+            assert(slice.len == 1);
+            VtC0Dispatch(vt, (uint8_t)slice.ptr[0]);
             break;
         case RUN_ESC:
             VtEscDispatch(vt, slice);
             break;
         case RUN_CSI: {
-            csi_seq seq;
+            csi_seq seq = RingBatchCsi(batch, next_csi++);
 
-            if (!RingBatchCsi(batch, next_csi, &seq)) {
-                csi_bufs bufs;
-
-                seq = CsiParse(slice, &bufs);
-                next_csi++;
-                CsiApply(&seq, vt);
-                break;
-            }
-            next_csi++;
             CsiApply(&seq, vt);
             break;
         }
@@ -1820,7 +1630,7 @@ VtFeedImpl(vt_state *vt, const bool overwrite, ring_batch *batch)
             VtOscDispatch(vt, slice);
             break;
         case RUN_STR:
-            if (GraphicsKittyIsPrefix(slice)) {
+            if (StrStartsWith(slice, STR("\x1b_G"))) {
                 vt_donated d = { batch, r };
                 kitty_donor donor = { &d, r.off, VtDonatedTake };
 
@@ -1840,7 +1650,8 @@ VtFeedImpl(vt_state *vt, const bool overwrite, ring_batch *batch)
 static size_t
 VtFeed(vt_state *vt, ring_batch *batch)
 {
-    if (RingBatchRetainsLive(batch) && batch->runs_len) {
+    assert(batch->runs_len);
+    if (RingBatchRetainsLive(batch)) {
         run first = batch->runs[0];
         run last = batch->runs[batch->runs_len - 1];
 
@@ -1900,7 +1711,8 @@ VtViewScroll(vt_state *vt, int32_t delta)
         return;
     }
     g = VtGrid(vt);
-    max_scroll = g->used > vt->rows ? g->used - vt->rows : 0;
+    assert(g->used >= vt->rows);
+    max_scroll = g->used - vt->rows;
     if (delta > 0) {
         uint64_t s = (uint64_t)g->scroll + (uint32_t)delta;
 
@@ -1933,9 +1745,9 @@ static cursor
 VtCursorCell(const vt_state *vt)
 {
     cursor c = VtCursor(vt);
-    uint16_t rmax = VtSatSub16(vt->rows, 1), cmax = VtSatSub16(vt->cols, 1);
 
-    return (cursor){ c.row < rmax ? c.row : rmax, c.col < cmax ? c.col : cmax };
+    assert(c.row < vt->rows && c.col < vt->cols);
+    return c;
 }
 
 static bool
@@ -1986,7 +1798,7 @@ VtPixelWidth(const vt_state *vt, bool window)
     if (window && vt->win_px_w) {
         return vt->win_px_w;
     }
-    return VtSatMul16(vt->cols, vt->cell_px_w);
+    return NumSat16((uint64_t)vt->cols * vt->cell_px_w);
 }
 
 static uint16_t
@@ -1995,7 +1807,7 @@ VtPixelHeight(const vt_state *vt, bool window)
     if (window && vt->win_px_h) {
         return vt->win_px_h;
     }
-    return VtSatMul16(vt->rows, vt->cell_px_h);
+    return NumSat16((uint64_t)vt->rows * vt->cell_px_h);
 }
 
 static void
@@ -2005,78 +1817,47 @@ VtReportSize(vt_state *vt)
                  (unsigned)VtPixelWidth(vt, true));
 }
 
-static int
+static void
 VtResize(vt_state *vt, uint16_t cols, uint16_t rows)
 {
     grid_anchor anchors[KITTY_MAX_PLACEMENTS + 1];
     size_t n;
-    bool keep_view;
-    uint16_t old_cols = vt->cols;
-    size_t dirty_len, tab_len;
     grid *g0 = &vt->grids[0];
+    bool keep_view = g0->scroll != 0;
 
-    if (!cols || !rows || (cols == vt->cols && rows == vt->rows)) {
-        return 0;
+    assert(cols && rows);
+    if (cols == vt->cols && rows == vt->rows) {
+        return;
     }
     vt->join.ok = false;
     n = GraphicsKittyStoreAnchors(&vt->kitty, 0, anchors);
-    keep_view = g0->scroll != 0;
     if (keep_view) {
-        anchors[n] = (grid_anchor){ .row = (int64_t)g0->base - g0->scroll, .col = 0, .offset = GRID_NO_OFFSET };
+        anchors[n] = (grid_anchor){ .row = (int64_t)g0->base - g0->scroll };
     }
-    if (GridResize(g0, cols, rows, g0->cap, true, anchors, n + keep_view)) {
-        return -1;
-    }
+    GridResize(g0, cols, rows, true, anchors, n + keep_view);
     if (keep_view) {
-        int64_t offset = (int64_t)g0->base - anchors[n].row;
-        int64_t max = g0->used > rows ? (int64_t)(g0->used - rows) : 0;
-
-        offset = offset > 0 ? offset : 0;
-        g0->scroll = (uint32_t)(offset < max ? offset : max);
+        g0->scroll = (uint32_t)CLAMP((int64_t)g0->base - anchors[n].row, 0, (int64_t)(g0->used - rows));
     }
     GraphicsKittyStoreMoveTo(&vt->kitty, 0, anchors, n);
-    if (GridResize(&vt->grids[1], cols, rows, rows, false, NULL, 0)) {
-        return -1;
-    }
-    dirty_len = ((size_t)rows + 63) / 64;
-    if (dirty_len != vt->line_dirty_len) {
-        uint64_t *p = realloc(vt->line_dirty, dirty_len * sizeof *p);
-
-        if (!p) {
-            return -1;
-        }
-        vt->line_dirty = p;
-        vt->line_dirty_len = dirty_len;
-    }
-    tab_len = ((size_t)cols + 63) / 64;
-    if (tab_len != vt->tabs_len) {
-        uint64_t *p = realloc(vt->tabs, tab_len * sizeof *p);
-
-        if (!p) {
-            return -1;
-        }
-        vt->tabs = p;
-        vt->tabs_len = tab_len;
-        VtDefaultTabs(vt->tabs, vt->tabs_len, cols);
-    } else if (cols != old_cols) {
-        VtDefaultTabs(vt->tabs, vt->tabs_len, cols);
-    }
-    vt->cols = cols;
+    GridResize(&vt->grids[1], cols, rows, false, NULL, 0);
     vt->rows = rows;
+    if (cols != vt->cols) {
+        vt->cols = cols;
+        VtDefaultTabs(vt);
+    }
     VtMarkDirtyAll(vt);
     if (vt->flags.size_notifications) {
         VtReportSize(vt);
     }
-    return 0;
 }
 
 static void
 VtSetPixelSize(vt_state *vt, uint32_t cell_w, uint32_t cell_h, uint32_t win_w, uint32_t win_h)
 {
-    vt->cell_px_w = (uint16_t)(cell_w < UINT16_MAX ? cell_w : UINT16_MAX);
-    vt->cell_px_h = (uint16_t)(cell_h < UINT16_MAX ? cell_h : UINT16_MAX);
-    vt->win_px_w = (uint16_t)(win_w < UINT16_MAX ? win_w : UINT16_MAX);
-    vt->win_px_h = (uint16_t)(win_h < UINT16_MAX ? win_h : UINT16_MAX);
+    vt->cell_px_w = (uint16_t)MIN(cell_w, UINT16_MAX);
+    vt->cell_px_h = (uint16_t)MIN(cell_h, UINT16_MAX);
+    vt->win_px_w = (uint16_t)MIN(win_w, UINT16_MAX);
+    vt->win_px_h = (uint16_t)MIN(win_h, UINT16_MAX);
     GraphicsKittyStoreSetCellSize(&vt->kitty, vt->cell_px_w, vt->cell_px_h);
 }
 
@@ -2096,13 +1877,13 @@ static void
 VtCup(vt_state *vt, uint16_t row1, uint16_t col1)
 {
     grid *g = VtGrid(vt);
-    uint16_t row = VtSatSub16(row1, 1);
-    uint16_t col = VtSatSub16(col1, 1);
+    uint16_t row = NumSatSub16(row1, 1);
+    uint16_t col = NumSatSub16(col1, 1);
 
     if (vt->flags.origin_mode) {
-        uint16_t r = VtSatAdd16(g->scroll_top, row);
+        uint16_t r = NumSatAdd16(g->scroll_top, row);
 
-        row = r < g->scroll_bottom ? r : g->scroll_bottom;
+        row = MIN(r, g->scroll_bottom);
     } else {
         row = row < vt->rows - 1 ? row : (uint16_t)(vt->rows - 1);
     }
@@ -2116,10 +1897,10 @@ VtCuu(vt_state *vt, uint16_t count)
 {
     grid *g = VtGrid(vt);
     uint16_t top = vt->flags.origin_mode ? g->scroll_top : 0;
-    uint16_t room = VtSatSub16(g->cursor.row, top);
+    uint16_t room = NumSatSub16(g->cursor.row, top);
 
     g->wrap_pending = false;
-    g->cursor.row = (uint16_t)(g->cursor.row - (count < room ? count : room));
+    g->cursor.row = (uint16_t)(g->cursor.row - MIN(count, room));
 }
 
 static void
@@ -2127,17 +1908,17 @@ VtCud(vt_state *vt, uint16_t count)
 {
     grid *g = VtGrid(vt);
     uint16_t bot = vt->flags.origin_mode ? g->scroll_bottom : (uint16_t)(vt->rows - 1);
-    uint16_t room = VtSatSub16(bot, g->cursor.row);
+    uint16_t room = NumSatSub16(bot, g->cursor.row);
 
     g->wrap_pending = false;
-    g->cursor.row = (uint16_t)(g->cursor.row + (count < room ? count : room));
+    g->cursor.row = (uint16_t)(g->cursor.row + MIN(count, room));
 }
 
 static void
 VtCuf(vt_state *vt, uint16_t count)
 {
     grid *g = VtGrid(vt);
-    uint16_t c = VtSatAdd16(g->cursor.col, count);
+    uint16_t c = NumSatAdd16(g->cursor.col, count);
 
     g->wrap_pending = false;
     g->cursor.col = c < vt->cols - 1 ? c : (uint16_t)(vt->cols - 1);
@@ -2149,7 +1930,7 @@ VtCub(vt_state *vt, uint16_t count)
     grid *g = VtGrid(vt);
 
     g->wrap_pending = false;
-    g->cursor.col = VtSatSub16(g->cursor.col, count);
+    g->cursor.col = NumSatSub16(g->cursor.col, count);
 }
 
 static void
@@ -2179,7 +1960,7 @@ VtTabForward(vt_state *vt, uint16_t count)
 
         g->wrap_pending = false;
         for (uint32_t c = (uint32_t)g->cursor.col + 1; c < vt->cols; c++) {
-            if (VtTabIsSet(vt, (uint16_t)c)) {
+            if (NumBitGet(vt->tabs, c)) {
                 dest = (uint16_t)c;
                 break;
             }
@@ -2208,7 +1989,7 @@ VtTabBack(vt_state *vt, uint16_t count)
     }
     while (c > 0 && left > 0) {
         c--;
-        if (VtTabIsSet(vt, c)) {
+        if (NumBitGet(vt->tabs, c)) {
             col = c;
             left--;
         }
@@ -2222,24 +2003,16 @@ VtTabBack(vt_state *vt, uint16_t count)
 static void
 VtSetTab(vt_state *vt)
 {
-    uint16_t col = VtGrid(vt)->cursor.col;
-
-    if ((size_t)(col / 64) < vt->tabs_len) {
-        vt->tabs[col / 64] |= 1ull << (col % 64);
-    }
+    NumBitSet(vt->tabs, VtGrid(vt)->cursor.col);
 }
 
 static void
 VtTabClear(vt_state *vt, uint16_t mode)
 {
     if (mode == 0) {
-        uint16_t col = VtGrid(vt)->cursor.col;
-
-        if ((size_t)(col / 64) < vt->tabs_len) {
-            vt->tabs[col / 64] &= ~(1ull << (col % 64));
-        }
+        NumBitClear(vt->tabs, VtGrid(vt)->cursor.col);
     } else if (mode == 3) {
-        memset(vt->tabs, 0, vt->tabs_len * sizeof *vt->tabs);
+        memset(vt->tabs, 0, sizeof vt->tabs);
     }
 }
 
@@ -2305,7 +2078,7 @@ VtIndex(vt_state *vt)
 
     g->wrap_pending = false;
     if (vt->ghost && g->cursor.row == g->scroll_bottom && GridFullRegion(g) &&
-        !GraphicsKittyStoreHasPlacements(&vt->kitty)) {
+        !vt->kitty.placements_len) {
         return;
     }
     if (g->cursor.row == g->scroll_bottom) {
@@ -2355,7 +2128,7 @@ VtEd(vt_state *vt, uint16_t mode)
         }
         break;
     case 1: {
-        size_t end = (size_t)g->cursor.col + 1 < vt->cols ? (size_t)g->cursor.col + 1 : vt->cols;
+        size_t end = (size_t)g->cursor.col + 1;
 
         for (uint16_t r = 0; r < g->cursor.row; r++) {
             GridClearRange(g, r, 0, vt->cols);
@@ -2401,9 +2174,7 @@ VtEl(vt_state *vt, uint16_t mode)
     if (mode == 0) {
         GridFillCells(line + g->cursor.col, (size_t)(vt->cols - g->cursor.col), blank);
     } else if (mode == 1) {
-        size_t end = (size_t)g->cursor.col + 1 < vt->cols ? (size_t)g->cursor.col + 1 : vt->cols;
-
-        GridFillCells(line, end, blank);
+        GridFillCells(line, (size_t)g->cursor.col + 1, blank);
     } else {
         GridFillCells(line, vt->cols, blank);
     }
@@ -2432,13 +2203,11 @@ static void
 VtEch(vt_state *vt, uint16_t n)
 {
     grid *g = VtGrid(vt);
-    uint16_t end = VtSatAdd16(g->cursor.col, n);
+    uint16_t end = NumSatAdd16(g->cursor.col, n);
 
-    end = end < vt->cols ? end : vt->cols;
-    if (end > g->cursor.col) {
-        GridFillCells(GridRow(g, g->cursor.row) + g->cursor.col, (size_t)(end - g->cursor.col), GridBlankCell(g));
-        VtMarkDirty(vt, g->cursor.row);
-    }
+    end = MIN(end, vt->cols);
+    GridFillCells(GridRow(g, g->cursor.row) + g->cursor.col, (size_t)(end - g->cursor.col), GridBlankCell(g));
+    VtMarkDirty(vt, g->cursor.row);
 }
 
 static void
@@ -2476,7 +2245,7 @@ VtRep(vt_state *vt, uint16_t n)
 
         memset(buf, (int)cp, sizeof buf);
         while (left) {
-            size_t k = left < sizeof buf ? left : sizeof buf;
+            size_t k = MIN(left, sizeof buf);
 
             VtPrintPlain(vt, (str){ buf, k });
             left -= k;
@@ -2512,16 +2281,7 @@ VtSaveCursor(vt_state *vt)
 static void
 VtRestoreCursor(vt_state *vt)
 {
-    grid *g = VtGrid(vt);
-
-    GridRestoreCursor(g);
-    if (g->cursor.row >= vt->rows) {
-        g->cursor.row = (uint16_t)(vt->rows - 1);
-    }
-    if (g->cursor.col >= vt->cols) {
-        g->cursor.col = (uint16_t)(vt->cols - 1);
-        g->wrap_pending = false;
-    }
+    GridRestoreCursor(VtGrid(vt));
 }
 
 static void
@@ -2844,7 +2604,7 @@ VtSetModifyKeys(vt_state *vt, const uint32_t *params, size_t len)
         return;
     }
     pv = len > 1 ? params[1] : 0;
-    vt->modify_other_keys = (uint8_t)(pv < 2 ? pv : 2);
+    vt->modify_other_keys = (uint8_t)MIN(pv, 2);
 }
 
 static void
@@ -2912,7 +2672,7 @@ static uint16_t
 VtCursorReportRow(const vt_state *vt)
 {
     const grid *g = VtGridConst(vt);
-    uint16_t row = vt->flags.origin_mode ? VtSatSub16(g->cursor.row, g->scroll_top) : g->cursor.row;
+    uint16_t row = vt->flags.origin_mode ? NumSatSub16(g->cursor.row, g->scroll_top) : g->cursor.row;
 
     return (uint16_t)(row + 1);
 }
@@ -2943,17 +2703,18 @@ VtSixelMax(const vt_state *vt, uint32_t *w, uint32_t *h)
 
     VtSixelArea(vt, &aw, &ah);
     if (vt->sixel.geo_w) {
-        uint32_t cap = aw > SIXEL_MAX_DIM ? aw : SIXEL_MAX_DIM;
+        uint32_t cap = MAX(aw, VT_SIXEL_MAX_DIM);
 
-        aw = vt->sixel.geo_w < cap ? vt->sixel.geo_w : cap;
+        aw = MIN(vt->sixel.geo_w, cap);
     }
     if (vt->sixel.geo_h) {
-        uint32_t cap = ah > SIXEL_MAX_DIM ? ah : SIXEL_MAX_DIM;
+        uint32_t cap = MAX(ah, VT_SIXEL_MAX_DIM);
 
-        ah = vt->sixel.geo_h < cap ? vt->sixel.geo_h : cap;
+        ah = MIN(vt->sixel.geo_h, cap);
     }
-    *w = aw ? aw : 1;
-    *h = ah ? ah : 1;
+    assert(aw && ah);
+    *w = aw;
+    *h = ah;
 }
 
 static void
@@ -2969,7 +2730,7 @@ VtXtsmgraphics(vt_state *vt, uint32_t pi, uint32_t pa, uint32_t pv, uint32_t pv2
             VtRespondFmt(vt, "\x1b[?1;0;256S");
             break;
         case 3:
-            vt->sixel.registers = (uint16_t)(pv < 2 ? 2 : pv > 256 ? 256 : pv);
+            vt->sixel.registers = (uint16_t)CLAMP(pv, 2, 256);
             VtRespondFmt(vt, "\x1b[?1;0;%uS", (unsigned)vt->sixel.registers);
             break;
         case 4: VtRespondFmt(vt, "\x1b[?1;0;256S"); break;
@@ -2990,8 +2751,8 @@ VtXtsmgraphics(vt_state *vt, uint32_t pi, uint32_t pa, uint32_t pv, uint32_t pv2
             VtRespondFmt(vt, "\x1b[?2;0;%u;%uS", (unsigned)w, (unsigned)h);
             break;
         case 3:
-            vt->sixel.geo_w = CsiSat16(pv);
-            vt->sixel.geo_h = CsiSat16(pv2);
+            vt->sixel.geo_w = NumSat16(pv);
+            vt->sixel.geo_h = NumSat16(pv2);
             VtSixelMax(vt, &w, &h);
             VtRespondFmt(vt, "\x1b[?2;0;%u;%uS", (unsigned)w, (unsigned)h);
             break;
@@ -3007,9 +2768,8 @@ VtXtsmgraphics(vt_state *vt, uint32_t pi, uint32_t pa, uint32_t pv, uint32_t pv2
 }
 
 static void
-VtFeedSixel(vt_state *vt, sixel_header header, str bytes)
+VtFeedSixel(vt_state *vt, bool transparent, str body)
 {
-    str body = VtCtlStringPayload(bytes, header.body);
     uint32_t mw, mh;
     kitty_image img;
     kitty_span span;
@@ -3026,7 +2786,7 @@ VtFeedSixel(vt_state *vt, sixel_header header, str bytes)
     }
     if (!GraphicsKittySixelImage(body,
                                  (sixel_params){
-                                     .transparent = header.transparent,
+                                     .transparent = transparent,
                                      .max_w = mw,
                                      .max_h = mh,
                                      .palette = vt->flags.sixel_private_palette ? NULL : vt->sixel.palette,
@@ -3035,15 +2795,15 @@ VtFeedSixel(vt_state *vt, sixel_header header, str bytes)
                                  &img)) {
         return;
     }
-    span = GraphicsKittyStoreSpanOf(&vt->kitty, img.width, img.height);
+    span = GraphicsKittyPlacementSpan(&(kitty_placement){ 0 }, &img, vt->kitty.cell_w, vt->kitty.cell_h);
     cur = VtGrid(vt)->cursor;
     if (vt->flags.sixel_cursor_right && !vt->flags.sixel_display) {
-        uint16_t need = CsiSat16(span.rows);
-        uint16_t room = VtSatSub16(vt->rows, cur.row);
+        uint16_t need = NumSat16(span.rows);
+        uint16_t room = NumSatSub16(vt->rows, cur.row);
 
         if (need > room) {
             VtRegionScrollUp(vt, (uint16_t)(need - room));
-            VtGrid(vt)->cursor.row = VtSatSub16(VtGrid(vt)->cursor.row, (uint16_t)(need - room));
+            VtGrid(vt)->cursor.row = NumSatSub16(VtGrid(vt)->cursor.row, (uint16_t)(need - room));
             cur = VtGrid(vt)->cursor;
         }
     }
@@ -3053,11 +2813,11 @@ VtFeedSixel(vt_state *vt, sixel_header header, str bytes)
     g = VtGrid(vt);
     g->wrap_pending = false;
     if (vt->flags.sixel_cursor_right) {
-        uint16_t c = VtSatAdd16(cur.col, CsiSat16(span.cols));
+        uint16_t c = NumSatAdd16(cur.col, NumSat16(span.cols));
 
         g->cursor.col = c < vt->cols - 1 ? c : (uint16_t)(vt->cols - 1);
     } else {
-        uint16_t down = CsiSat16(span.rows);
+        uint16_t down = NumSat16(span.rows);
         uint16_t r = cur.row;
 
         for (uint16_t k = 0; k < down; k++) {
@@ -3100,7 +2860,7 @@ VtKittyKbdPush(vt_state *vt, uint32_t flags)
 static void
 VtKittyKbdPop(vt_state *vt, uint32_t count)
 {
-    uint32_t n = count < 8 ? count : 8;
+    uint32_t n = MIN(count, 8);
     uint8_t idx = vt->kitty_kbd_idx;
 
     for (uint32_t i = 0; i < n; i++) {
@@ -3132,9 +2892,6 @@ VtXtPushColors(vt_state *vt, uint32_t slot0)
 
     if (slot > 16) {
         slot = 16;
-    }
-    if (!slot) {
-        return;
     }
     if (vt->color_stack_size < slot) {
         vt->color_stack_size = (uint8_t)slot;
@@ -3190,13 +2947,13 @@ VtDecaln(vt_state *vt)
 static uint16_t
 VtRowRelToAbs(const vt_state *vt, uint32_t rel)
 {
-    uint16_t r = (uint16_t)(rel < 65535 ? rel : 65535);
+    uint16_t r = (uint16_t)MIN(rel, 65535);
     const grid *g = VtGridConst(vt);
 
     if (vt->flags.origin_mode) {
-        uint16_t a = VtSatAdd16(g->scroll_top, r);
+        uint16_t a = NumSatAdd16(g->scroll_top, r);
 
-        return a < g->scroll_bottom ? a : g->scroll_bottom;
+        return MIN(a, g->scroll_bottom);
     }
     return r < vt->rows - 1 ? r : (uint16_t)(vt->rows - 1);
 }
@@ -3205,8 +2962,8 @@ static bool
 VtRectArea(const vt_state *vt, vt_rect rect, uint16_t *top, uint16_t *left, uint16_t *bottom, uint16_t *right)
 {
     uint32_t cmax = (uint32_t)vt->cols - 1;
-    uint16_t l = (uint16_t)(rect.left < cmax ? rect.left : cmax);
-    uint16_t rr = (uint16_t)(rect.right < cmax ? rect.right : cmax);
+    uint16_t l = (uint16_t)MIN(rect.left, cmax);
+    uint16_t rr = (uint16_t)MIN(rect.right, cmax);
 
     if (rect.top > rect.bottom || l > rr) {
         return false;
@@ -3215,6 +2972,7 @@ VtRectArea(const vt_state *vt, vt_rect rect, uint16_t *top, uint16_t *left, uint
     *left = l;
     *bottom = VtRowRelToAbs(vt, rect.bottom);
     *right = rr;
+    assert(*top <= *bottom && *bottom < vt->rows);
     return true;
 }
 
@@ -3316,20 +3074,18 @@ VtDeccra(vt_state *vt, vt_rect rect, uint32_t dst_top_rel, uint32_t dst_left_col
     if (!VtRectArea(vt, rect, &top, &left, &bottom, &right)) {
         return;
     }
-    dst_left = (uint16_t)(dst_left_col < cmax ? dst_left_col : cmax);
+    dst_left = (uint16_t)MIN(dst_left_col, cmax);
     height = (uint16_t)(bottom - top + 1);
     width = (uint16_t)(right - left + 1);
     dst_top = VtRowRelToAbs(vt, dst_top_rel);
     dst_bottom = VtRowRelToAbs(vt, (uint32_t)(dst_top_rel + (uint64_t)(height - 1) > UINT32_MAX
                                                    ? UINT32_MAX
                                                    : dst_top_rel + (uint32_t)(height - 1)));
-    dst_right = VtSatAdd16(dst_left, (uint16_t)(width - 1));
+    dst_right = NumSatAdd16(dst_left, (uint16_t)(width - 1));
     dst_right = dst_right < cmax ? dst_right : (uint16_t)cmax;
-    if (dst_left > dst_right || dst_top > dst_bottom) {
-        return;
-    }
-    row_count = (uint16_t)((bottom - top < dst_bottom - dst_top ? bottom - top : dst_bottom - dst_top) + 1);
-    cell_count = (uint16_t)((right - left < dst_right - dst_left ? right - left : dst_right - dst_left) + 1);
+    assert(dst_left <= dst_right && dst_top <= dst_bottom);
+    row_count = (uint16_t)(MIN(bottom - top, dst_bottom - dst_top) + 1);
+    cell_count = (uint16_t)(MIN(right - left, dst_right - dst_left) + 1);
     for (uint16_t k = 0; k < row_count; k++) {
         uint16_t r = dst_top > top ? (uint16_t)(row_count - 1 - k) : k;
 
@@ -3501,12 +3257,7 @@ VtDcsDecrqssSgr(vt_state *vt)
         stbsp_snprintf(tmp, sizeof tmp, "58:2::%u:%u:%u", p->ul.r, p->ul.g, p->ul.b);
         n = VtDcsAppend(buf, sizeof buf, n, tmp);
     }
-    if (n > 0) {
-        n--;
-    }
-    if (n < sizeof buf) {
-        buf[n++] = 'm';
-    }
+    buf[n - 1] = 'm'; /* over the last ';' */
     VtRespond(vt, STR("\x1bP1$r"));
     VtRespond(vt, (str){ buf, n });
     VtRespond(vt, STR("\x1b\\"));
@@ -3565,7 +3316,8 @@ VtDcsXtgettcap(vt_state *vt, str query)
             char hv[64];
             size_t hn = 0;
 
-            for (const char *c = found; *c && hn + 2 <= sizeof hv; c++) {
+            assert(2 * strlen(found) <= sizeof hv);
+            for (const char *c = found; *c; c++) {
                 hv[hn++] = hex[(uint8_t)*c >> 4];
                 hv[hn++] = hex[(uint8_t)*c & 0xF];
             }
@@ -3587,18 +3339,17 @@ VtDcsDispatch(vt_state *vt, str bytes)
 {
     size_t i = 2;
     uint8_t priv = 0;
-    sixel_header header;
+    uint8_t b;
+    size_t body;
+    bool transparent;
 
     if (bytes.len < 3 || bytes.ptr[0] != 0x1b || bytes.ptr[1] != 'P') {
         return;
     }
-    if (i < bytes.len) {
-        uint8_t b = (uint8_t)bytes.ptr[i];
-
-        if ((b >= 0x20 && b <= 0x2F) || (b >= 0x3C && b <= 0x3F)) {
-            priv = b;
-            i++;
-        }
+    b = (uint8_t)bytes.ptr[i];
+    if ((b >= 0x20 && b <= 0x2F) || (b >= 0x3C && b <= 0x3F)) {
+        priv = b;
+        i++;
     }
     switch (priv) {
     case '$':
@@ -3629,8 +3380,9 @@ VtDcsDispatch(vt_state *vt, str bytes)
         }
         break;
     default:
-        if (GraphicsSixelHeader(bytes, &header)) {
-            VtFeedSixel(vt, header, bytes);
+        body = GraphicsSixelHeader(bytes, &transparent);
+        if (body) {
+            VtFeedSixel(vt, transparent, VtCtlStringPayload(bytes, body));
         }
         break;
     }
@@ -3853,7 +3605,7 @@ VtOsc8(vt_state *vt, str payload)
         return;
     }
     vt->flags.osc8 = uri.len > 0;
-    vt->link_id = uri.len ? VtHyperlinksIntern(&vt->hyperlinks, uri, vt->styles, vt->link_id) : 0;
+    vt->link_id = uri.len ? VtHyperlinksIntern(vt->hyperlinks, uri, vt->styles, vt->link_id) : 0;
 }
 
 static void
@@ -3926,10 +3678,11 @@ VtOsc777(vt_state *vt, str payload)
 static void
 VtOsc52(vt_state *vt, str payload)
 {
+    outbox *o = &vt->host;
+    size_t pending = VtClipboardsAny(o->clip_into) ? o->clip.len : 0, n;
     str which, data;
     clipboards into;
-    uint8_t *dec;
-    size_t n;
+    char *dec;
 
     if (!StrCut(payload, ';', &which, &data)) {
         return;
@@ -3942,11 +3695,19 @@ VtOsc52(vt_state *vt, str payload)
     if (!VtClipboardsAny(into)) {
         into.clipboard = true;
     }
-    dec = SimdBase64DecodeAlloc(data, &n);
-    if (!dec) {
+    if (!pending) {
+        StrBufClear(&o->clip);
+    }
+    /* What is pending stays if this turns out to be invalid. */
+    dec = StrBufExtend(&o->clip, data.len / 4 * 3 + 3);
+    o->clip.len = pending;
+    n = dec ? SimdBase64DecodeText(data, (uint8_t *)dec) : SIZE_MAX;
+    if (n == SIZE_MAX) {
         return;
     }
-    VtOutboxSetClipboard(&vt->host, (char *)dec, n, into);
+    memmove(o->clip.memory.base, dec, n);
+    o->clip.len = n;
+    o->clip_into = into;
 }
 
 static void

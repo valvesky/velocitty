@@ -6,24 +6,15 @@ TabOpen(void *ctx)
     t->failed = PlatformPtyOpen(&t->pty, t->how.dims, (spawn_options){ t->how.cmd, t->how.cwd, IDENTITY_TERM, IDENTITY_PROGRAM }) != 0;
 }
 
-static void
-TabIconFree(tab_icon *icon)
-{
-    free(icon->file);
-    free(icon->pixels);
-    *icon = (tab_icon){ 0 };
-}
-
 #if PLATFORM_HAS_TABS
-static bool
-TabIconLoad(tab_icon *icon, const char *file, int32_t size)
+static tab_icon
+TabsNewIcon(tabs *t, const char *file, int32_t size)
 {
-    *icon = (tab_icon){ StrDup(StrCstr(file)), malloc((size_t)size * (size_t)size * sizeof *icon->pixels), size };
-    if (!icon->file || !icon->pixels || !PlatformUiIcon(file, size, icon->pixels)) {
-        TabIconFree(icon);
-        return false;
-    }
-    return true;
+    size_t n = strlen(file) + 1;
+    char *name = ArenaPush(&t->icons_memory, n);
+
+    memcpy(name, file, n);
+    return (tab_icon){ name, ArenaPush(&t->icons_memory, (size_t)size * (size_t)size * sizeof(uint32_t)) };
 }
 
 static void
@@ -32,39 +23,27 @@ TabNameRun(void *ctx)
     tab *t = ctx;
 
     PlatformShellAbout(t->how.cmd, &t->shell);
-    if (t->icon.size) { /* The first tab. */
+    if (t->icon) { /* The first tab. */
         PlatformUiPrepare(t->window);
-        TabIconLoad(&t->icon, t->shell.icon, t->icon.size);
+        t->has_icon = PlatformUiIcon(t->shell.icon, t->icon_size, t->icon);
     }
     __atomic_store_n(&t->named, true, __ATOMIC_RELEASE);
 }
 #endif
-
-static void
-TabJoin(platform_thread **t)
-{
-    if (*t) {
-        PlatformThreadJoin(*t);
-        *t = NULL;
-    }
-}
 
 /* Start a shell. Its screen comes with TabsAdd, its name with TabName, and
    whether it runs is for TabOpened to say. */
 static tab *
 TabStart(const tab_options *o)
 {
-    tab *t = calloc(1, sizeof *t);
+    arena memory = { 0 };
+    tab *t = ArenaPush(&memory, sizeof *t);
 
-    if (!t) {
-        return NULL;
-    }
+    t->pty.memory = ArenaSplit(&memory, TAB_PTY_RESERVE); /* TabOpen uses it on a thread. */
+    t->memory = memory;
     t->how = *o;
     t->pty.fd = PLATFORM_HANDLE_INVALID;
-#if PLATFORM_LATE_SHOW
-    t->opening = PlatformThreadStart(TabOpen, t);
-#endif
-    if (!t->opening) {
+    if (!PLATFORM_LATE_SHOW || !PlatformThreadStart(&t->opening, TabOpen, t)) {
         TabOpen(t);
     }
 #if !PLATFORM_HAS_TABS
@@ -80,10 +59,12 @@ TabName(window *w, tab *t)
 {
 #if PLATFORM_HAS_TABS
     /* Later tabs find the icon of an earlier one, or get it as they are drawn. */
-    t->icon.size = w->tabs->count > 1 ? 0 : TabsPx(w, TABS_ICON);
+    if (w->tabs->count == 1) {
+        t->icon_size = TabsPx(w, TABS_ICON);
+        t->icon = ArenaPush(&t->memory, (size_t)t->icon_size * (size_t)t->icon_size * sizeof *t->icon);
+    }
     t->window = w;
-    t->naming = PlatformThreadStart(TabNameRun, t);
-    if (!t->naming) {
+    if (!PlatformThreadStart(&t->naming, TabNameRun, t)) {
         TabNameRun(t);
     }
 #else
@@ -99,16 +80,18 @@ TabNamed(window *w, tab *t, bool wait)
 #if PLATFORM_HAS_TABS
     tabs *all = w->tabs;
 
-    if (!t->naming || !(wait || __atomic_load_n(&t->named, __ATOMIC_ACQUIRE))) {
+    if (!t->naming.fn || !(wait || __atomic_load_n(&t->named, __ATOMIC_ACQUIRE))) {
         return false;
     }
-    TabJoin(&t->naming);
+    PlatformThreadJoin(&t->naming);
     if (!t->title[0]) {
         TabSetTitle(t, StrCstr(t->how.title ? t->how.title : t->shell.name));
     }
-    if (t->icon.pixels && t->icon.size == TabsPx(w, TABS_ICON) && all->icons_len < TABS_MAX_ICONS) {
-        all->icons[all->icons_len++] = t->icon;
-        t->icon = (tab_icon){ 0 };
+    if (t->has_icon && t->icon_size == TabsPx(w, TABS_ICON) && all->icons_len < TABS_MAX_ICONS) {
+        tab_icon icon = TabsNewIcon(all, t->shell.icon, t->icon_size);
+
+        memcpy(icon.pixels, t->icon, (size_t)t->icon_size * (size_t)t->icon_size * sizeof *icon.pixels);
+        all->icons[all->icons_len++] = icon;
     }
     return true;
 #else
@@ -124,15 +107,13 @@ TabNamed(window *w, tab *t, bool wait)
 static int
 TabOpened(tab *t)
 {
-    dimensions dims = { .cols = t->vt.cols, .rows = t->vt.rows };
-
-    TabJoin(&t->opening);
+    PlatformThreadJoin(&t->opening);
     if (t->failed) {
         PlatformDiagnosticsReport("cannot start the shell or command");
         return -1;
     }
-    if (dims.cols && (dims.cols != t->how.dims.cols || dims.rows != t->how.dims.rows)) {
-        PlatformPtySetWinsize(&t->pty, dims);
+    if (t->vt && (t->vt->cols != t->how.dims.cols || t->vt->rows != t->how.dims.rows)) {
+        PlatformPtySetWinsize(&t->pty, (dimensions){ .cols = t->vt->cols, .rows = t->vt->rows });
     }
     return 0;
 }
@@ -141,8 +122,8 @@ TabOpened(tab *t)
 static int
 TabRetry(tab *t, const char *const *cmd)
 {
-    TabJoin(&t->naming); /* It reads the command. */
-    TabIconFree(&t->icon);
+    PlatformThreadJoin(&t->naming); /* It reads the command. */
+    t->has_icon = false;
     t->named = false;
     t->how.cmd = cmd;
     TabOpen(t);
@@ -150,19 +131,18 @@ TabRetry(tab *t, const char *const *cmd)
 }
 
 static void
-TabFree(tab *t)
+TabClose(tab *t)
 {
-    TabJoin(&t->opening);
-    TabJoin(&t->naming);
-    TabIconFree(&t->icon);
-    if (t->vt.styles) {
-        VtFree(&t->vt);
-    }
-    if (t->ring.storage) {
-        RingDestroy(&t->ring);
-    }
+    arena memory = t->memory;
+
+    PlatformThreadJoin(&t->opening);
+    PlatformThreadJoin(&t->naming);
     PlatformPtyClose(&t->pty);
-    free(t);
+    RingRelease(t->ring);
+    if (t->vt) {
+        GraphicsKittyStoreRelease(&t->vt->kitty);
+    }
+    ArenaRelease(&memory);
 }
 
 /* Consoles are titled by the program's path at first: say its name instead. */
@@ -194,7 +174,7 @@ TabMouseReset(tab_mouse *m)
 static void
 TabFlushReply(tab *t)
 {
-    str reply = VtTakeReply(&t->vt);
+    str reply = VtTakeReply(t->vt);
 
     if (reply.len) {
         PlatformPtyWrite(&t->pty, reply);
@@ -205,10 +185,10 @@ static void
 TabFocus(tab *t, bool on)
 {
     TabMouseReset(&t->mouse);
-    if (t->vt.flags.focus_event) {
+    if (t->vt->flags.focus_event) {
         PlatformPtyWrite(&t->pty, on ? STR("\x1b[I") : STR("\x1b[O"));
     }
-    VtSetVisible(&t->vt, on);
+    VtSetVisible(t->vt, on);
     TabFlushReply(t);
 }
 
@@ -216,7 +196,7 @@ static int
 TabRead(void *ctx, char *dest, size_t cap)
 {
     tab *t = ctx;
-    int n = t->budget ? PlatformPtyRead(&t->pty, dest, cap < t->budget ? cap : t->budget) : PTY_WOULD_BLOCK;
+    int n = t->budget ? PlatformPtyRead(&t->pty, dest, MIN(cap, t->budget)) : PTY_WOULD_BLOCK;
 
     t->budget -= n > 0 ? (size_t)n : 0;
     return n;
@@ -235,39 +215,38 @@ static void
 TabServe(tab *t)
 {
     ring_source source = { t, TabRead, TabWait };
-    ring_sink sink = VtSink(&t->vt);
+    ring_sink sink = VtSink(t->vt);
 
     t->budget = TAB_BACKGROUND_BYTES;
-    if (RingReadSource(&t->ring, source, (ring_read_options){ .hz = RING_UNPACED_HZ }, &sink)) {
+    if (RingReadSource(t->ring, source, (ring_read_options){ .hz = RING_UNPACED_HZ }, &sink)) {
         t->closing = true;
     }
-    VtCollectImages(&t->vt);
-    RingDrain(&t->ring, sink, DRAIN_FRAME);
-    t->ring.fed = false;
+    VtCollectImages(t->vt);
+    RingDrain(t->ring, sink, DRAIN_FRAME);
+    t->ring->fed = false;
 }
 
-/* Give a new tab its screen and the last place, or free it. */
+/* Give a new tab its screen and the last place, or close it. */
 static int
 TabsAdd(window *w, tab *t, const tab_options *o)
 {
+    ring_params ring = { .capacity = RING_DEFAULT_CAPACITY };
     tabs *all = w->tabs;
 
-    if (all->count == PLATFORM_MAX_TABS || RingCreate(&t->ring, RING_DEFAULT_CAPACITY)) {
-        TabFree(t);
+    assert(all->count < PLATFORM_MAX_TABS);
+    t->ring = RingPlaceInMemory(ring, PlatformMirrorMap(RingMemory(ring), ring.capacity));
+    if (!t->ring) {
+        TabClose(t);
         return -1;
     }
-    if (VtInit(&t->vt, o->dims.cols, o->dims.rows, o->scrollback)) {
-        t->vt.styles = NULL;
-        TabFree(t);
-        return -1;
-    }
+    t->vt = VtPlaceInMemory((vt_params){ o->dims.cols, o->dims.rows, o->scrollback }, &t->memory);
 #if defined(_WIN32)
     /* ConPTY repaints its own screen, top-aligned, after every resize. */
-    t->vt.grids[0].keep_top_on_grow = true;
+    t->vt->grids[0].keep_top_on_grow = true;
 #endif
-    VtDecodeImagesInBackground(&t->vt);
-    VtApplyScheme(&t->vt, o->scheme);
-    VtSetPixelSize(&t->vt, o->cell_w, o->cell_h, w->fb.width, w->fb.height);
+    VtDecodeImagesInBackground(t->vt);
+    VtApplyScheme(t->vt, o->scheme);
+    VtSetPixelSize(t->vt, o->cell_w, o->cell_h, w->fb.width, w->fb.height);
 #if PLATFORM_HAS_TABS
     TabsRelease(w);
 #endif
@@ -300,6 +279,7 @@ TabsMove(tabs *t, int from, int to)
     tab *moved = t->list[from];
     int step = to > from ? 1 : -1;
 
+    assert(from >= 0 && from < t->count && to >= 0 && to < t->count);
     for (int i = from; i != to; i += step) {
         t->list[i] = t->list[i + step];
     }
@@ -326,7 +306,7 @@ TabsSurvivor(const tabs *t)
     return NULL;
 }
 
-/* Free the tabs marked closing. */
+/* Close the tabs marked closing. */
 static void
 TabsSweep(window *w)
 {
@@ -335,7 +315,7 @@ TabsSweep(window *w)
 
     for (int i = 0; i < t->count; i++) {
         if (t->list[i]->closing) {
-            TabFree(t->list[i]);
+            TabClose(t->list[i]);
         } else {
             t->list[n++] = t->list[i];
         }
@@ -349,23 +329,13 @@ TabsSweep(window *w)
 }
 
 static void
-TabsFreeIcons(tabs *t)
-{
-    for (int i = 0; i < t->icons_len; i++) {
-        TabIconFree(&t->icons[i]);
-    }
-    t->icons_len = 0;
-}
-
-static void
-TabsFree(tabs *t)
+TabsClose(tabs *t)
 {
     for (int i = 0; i < t->count; i++) {
-        TabFree(t->list[i]);
+        TabClose(t->list[i]);
     }
-    TabsFreeIcons(t);
-    free(t->pixels);
-    free(t->mask);
+    ArenaRelease(&t->icons_memory);
+    ArenaRelease(&t->pixels_memory);
     memset(t, 0, sizeof *t);
 }
 
@@ -395,7 +365,7 @@ TabsEach(const window *w)
     int32_t room = t->width - TabsPx(w, TABS_LEFT + TABS_NEW_GAP + TABS_NEW_W + TABS_GRIP + 3 * TABS_CAPTION_W);
     int32_t each = t->count ? room / t->count : room, most = TabsPx(w, TABS_TAB_W);
 
-    return each > most ? most : each > 1 ? each : 1;
+    return each > most ? most : MAX(each, 1);
 }
 
 /* The tab in hand is where the mouse holds it. */
@@ -488,27 +458,14 @@ TabsPartEq(tab_part a, tab_part b)
     return a.kind == b.kind && a.at == b.at;
 }
 
-static uint32_t
-TabsBlend(uint32_t under, uint32_t over, uint32_t alpha)
-{
-    uint32_t out = 0;
-
-    for (int shift = 0; shift < 24; shift += 8) {
-        uint32_t u = under >> shift & 0xFF, o = over >> shift & 0xFF;
-
-        out |= ((u * (255 - alpha) + o * alpha + 127) / 255) << shift;
-    }
-    return out;
-}
-
 /* Fill r with round corners. With a flare, the bottom corners instead curve
    outwards, as those of the tab on screen do. */
 static void
 TabsFill(tabs *t, ui_rect r, int32_t round, int32_t flare, uint32_t color, uint32_t alpha)
 {
-    for (int32_t y = r.y0 > 0 ? r.y0 : 0; y < r.y1 && y < t->height; y++) {
+    for (int32_t y = MAX(r.y0, 0); y < r.y1 && y < t->height; y++) {
         for (int32_t x = r.x0 > flare ? r.x0 - flare : 0; x < r.x1 + flare && x < t->width; x++) {
-            int32_t in = x - r.x0 < r.x1 - 1 - x ? x - r.x0 : r.x1 - 1 - x;
+            int32_t in = MIN(x - r.x0, r.x1 - 1 - x);
             float cover = 1, dx, dy;
 
             if (in < 0) {
@@ -522,11 +479,11 @@ TabsFill(tabs *t, ui_rect r, int32_t round, int32_t flare, uint32_t color, uint3
                 dy = (float)(round - down) - 0.5f;
                 cover = (float)round - sqrtf(dx * dx + dy * dy) + 0.5f;
             }
-            cover = cover < 0 ? 0 : cover > 1 ? 1 : cover;
+            cover = CLAMP(cover, 0, 1);
             if (cover > 0) {
                 uint32_t *p = &t->pixels[(size_t)y * (size_t)t->width + (size_t)x];
 
-                *p = TabsBlend(*p, color, (uint32_t)(cover * (float)alpha + 0.5f));
+                *p = ColorMix(*p, color, (uint32_t)(cover * (float)alpha + 0.5f));
             }
         }
     }
@@ -536,8 +493,8 @@ TabsFill(tabs *t, ui_rect r, int32_t round, int32_t flare, uint32_t color, uint3
 static bool
 TabsMaskSize(const tabs *t, ui_rect r, int32_t *width, int32_t *height)
 {
-    *width = r.x1 - r.x0 < t->width ? r.x1 - r.x0 : t->width;
-    *height = r.y1 - r.y0 < t->height ? r.y1 - r.y0 : t->height;
+    *width = MIN(r.x1 - r.x0, t->width);
+    *height = MIN(r.y1 - r.y0, t->height);
     return *width > 0 && *height > 0;
 }
 
@@ -551,7 +508,7 @@ TabsInk(tabs *t, ui_rect r, int32_t width, int32_t height, uint32_t color, uint3
             if (cover) {
                 uint32_t *p = &t->pixels[(size_t)(r.y0 + y) * (size_t)t->width + (size_t)(r.x0 + x)];
 
-                *p = TabsBlend(*p, color, cover * alpha / 255);
+                *p = ColorMix(*p, color, cover * alpha / 255);
             }
         }
     }
@@ -582,6 +539,7 @@ static const uint32_t *
 TabsIcon(window *w, const char *file)
 {
     tabs *t = w->tabs;
+    size_t before = t->icons_memory.used;
     tab_icon icon;
 
     for (int i = 0; i < t->icons_len; i++) {
@@ -589,7 +547,12 @@ TabsIcon(window *w, const char *file)
             return t->icons[i].pixels;
         }
     }
-    if (t->icons_len == TABS_MAX_ICONS || !TabIconLoad(&icon, file, TabsPx(w, TABS_ICON))) {
+    if (t->icons_len == TABS_MAX_ICONS) {
+        return NULL;
+    }
+    icon = TabsNewIcon(t, file, TabsPx(w, TABS_ICON));
+    if (!PlatformUiIcon(file, TabsPx(w, TABS_ICON), icon.pixels)) {
+        ArenaRewind(&t->icons_memory, before);
         return NULL;
     }
     t->icons[t->icons_len++] = icon;
@@ -612,7 +575,7 @@ TabsDrawIcon(window *w, const char *file, int32_t x0, int32_t y0)
             uint32_t over = icon[y * size + x];
 
             /* over is premultiplied already. */
-            *p = TabsBlend(*p, 0, over >> 24) + (over & 0xFFFFFF);
+            *p = ColorMix(*p, 0, over >> 24) + (over & 0xFFFFFF);
         }
     }
 }
@@ -640,7 +603,7 @@ TabsDrawTab(window *w, int at, uint32_t ink)
     text.x1 = (has_cross ? cross.x0 : r.x1) - TabsPx(w, 4);
     if (r.x1 - r.x0 >= TabsPx(w, TABS_ICON_SHOW) || !has_cross) {
         if (text.x0 + icon <= r.x1) {
-            TabsDrawIcon(w, one->naming ? "" : one->shell.icon, text.x0, r.y0 + (r.y1 - r.y0 - icon) / 2);
+            TabsDrawIcon(w, one->naming.fn ? "" : one->shell.icon, text.x0, r.y0 + (r.y1 - r.y0 - icon) / 2);
         }
         text.x0 += icon + TabsPx(w, 8);
     }
@@ -697,18 +660,9 @@ TabsFit(window *w)
     size_t n = t->width > 0 && height > 0 ? (size_t)t->width * (size_t)height : 0;
 
     if (n > t->pixels_len) {
-        uint32_t *pixels = realloc(t->pixels, n * sizeof *pixels);
-        uint8_t *mask;
-
-        if (!pixels) {
-            return false;
-        }
-        t->pixels = pixels;
-        mask = realloc(t->mask, n);
-        if (!mask) {
-            return false;
-        }
-        t->mask = mask;
+        ArenaRewind(&t->pixels_memory, 0);
+        t->pixels = ArenaPush(&t->pixels_memory, n * sizeof *t->pixels);
+        t->mask = ArenaPush(&t->pixels_memory, n);
         t->pixels_len = n;
     }
     t->height = height;
@@ -754,7 +708,8 @@ static void
 TabsRescale(window *w)
 {
     w->tabs->scale = PlatformWindowScale(w);
-    TabsFreeIcons(w->tabs);
+    w->tabs->icons_len = 0;
+    ArenaRewind(&w->tabs->icons_memory, 0);
 }
 
 static void
@@ -871,7 +826,7 @@ TabsDrag(window *w, int32_t x)
     }
     t->dragging = true;
     t->drag_x = x - t->grab_x;
-    t->drag_x = t->drag_x < left ? left : t->drag_x > last ? last : t->drag_x;
+    t->drag_x = CLAMP(t->drag_x, left, last);
     to = (t->drag_x - left + each / 2) / each;
     if (to != t->down.at) {
         TabsMove(t, t->down.at, to);

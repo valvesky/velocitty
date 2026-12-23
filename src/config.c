@@ -1,7 +1,7 @@
 #include "config.h"
 
+#include <assert.h>
 #include <math.h>
-#include <stdlib.h>
 #include <string.h>
 
 static const char *const config_ansi_names[8] = { "black", "red", "green", "yellow", "blue", "magenta", "cyan", "white" };
@@ -46,6 +46,7 @@ ConfigShell(const config *c, config_shell *out)
             i++;
             continue;
         }
+        assert(n < CONFIG_SHELL_ARGS - 1);
         out->argv[n++] = to;
         for (; i < s.len && (quote || (s.ptr[i] != ' ' && s.ptr[i] != '\t')); i++) {
             if (quote ? s.ptr[i] == quote : s.ptr[i] == '"' || s.ptr[i] == '\'') {
@@ -75,6 +76,7 @@ ConfigFonts(const config *c, str names[CONFIG_MAX_FONT_FALLBACKS + 1])
 {
     font_request r = { .fallbacks = names, .fallbacks_len = c->font_fallbacks_len };
 
+    assert(c->font_fallbacks_len <= CONFIG_MAX_FONT_FALLBACKS);
     for (size_t i = 0; i < c->font_fallbacks_len; i++) {
         names[i] = ConfigFontFamilyName(&c->font_fallbacks[i]);
     }
@@ -284,9 +286,8 @@ ConfigParseString(config_parser *p, str *out)
             i++;
             continue;
         }
-        if (++i >= raw.len) {
-            return false;
-        }
+        i++;
+        assert(i < raw.len); /* ConfigSkipString takes a backslash with what it escapes. */
         switch (raw.ptr[i]) {
         case 'b': escaped = 0x08; break;
         case 't': escaped = '\t'; break;
@@ -395,6 +396,7 @@ ConfigSkipBracketed(config_parser *p)
     char closes[64];
     size_t depth = 1;
 
+    assert(ConfigAt(p, '{') || ConfigAt(p, '['));
     closes[0] = p->src.ptr[p->i] == '{' ? '}' : ']';
     p->i++;
     while (p->i < p->src.len && depth) {
@@ -569,6 +571,7 @@ ConfigSlotOf(str table, str key)
 static void
 ConfigSlotSet(config_slot slot, color_scheme *s, color c)
 {
+    assert(slot.palette < 16);
     switch (slot.kind) {
     case CONFIG_SLOT_FG:
         s->fg = c;
@@ -593,6 +596,7 @@ ConfigHexByte(str s, size_t at, uint8_t *out)
 {
     int hi = StrDigit(s.ptr[at], 16), lo = StrDigit(s.ptr[at + 1], 16);
 
+    assert(at + 2 <= s.len);
     if (hi < 0 || lo < 0) {
         return false;
     }
@@ -629,6 +633,7 @@ ConfigParseTable(config_parser *p)
     bool array;
     str name;
 
+    assert(ConfigAt(p, '['));
     p->i++;
     array = ConfigAt(p, '[');
     if (array) {
@@ -764,7 +769,7 @@ ConfigParseKeyValue(config_parser *p, config *c)
         if (!ConfigParseInteger(p, &c->scrollback)) {
             return false;
         }
-        c->scrollback = c->scrollback < CONFIG_MAX_SCROLLBACK ? c->scrollback : CONFIG_MAX_SCROLLBACK;
+        c->scrollback = MIN(c->scrollback, CONFIG_MAX_SCROLLBACK);
     } else if (slot.kind == CONFIG_SLOT_SHELL) {
         if (!ConfigParseString(p, &value) || !StrToCstr(value, c->shell, sizeof c->shell)) {
             return false;
@@ -804,7 +809,7 @@ ConfigParseKeyValue(config_parser *p, config *c)
 static config_error
 ConfigErrorAt(str src, size_t at)
 {
-    size_t pos = at < src.len ? at : src.len, line_start = 0;
+    size_t pos = MIN(at, src.len), line_start = 0;
     uint32_t line = 1;
 
     for (size_t i = 0; i < pos; i++) {
@@ -854,15 +859,13 @@ ConfigOverlayFile(const char *path, config *c)
 {
     config_error err;
     size_t len;
-    uint8_t *bytes = PlatformFileRead(path, CONFIG_MAX_FILE, &len);
+    arena memory = { 0 };
+    uint8_t *bytes = PlatformFileRead(&memory, path, CONFIG_MAX_FILE, &len);
 
-    if (!bytes) {
-        return;
-    }
-    if (ConfigParse((str){ (const char *)bytes, len }, c, c, &err)) {
+    if (bytes && ConfigParse((str){ (const char *)bytes, len }, c, c, &err)) {
         PlatformDiagnosticsReport("invalid config %s line %u column %u", path, err.line, err.col);
     }
-    free(bytes);
+    ArenaRelease(&memory);
 }
 
 static bool
@@ -1033,12 +1036,6 @@ ConfigLoad(void)
     return c;
 }
 
-static inline uint64_t
-ConfigMix(uint64_t a, uint64_t b)
-{
-    return a * 0x9e3779b97f4a7c15ull ^ b;
-}
-
 static uint64_t
 ConfigWatchStamp(void)
 {
@@ -1049,25 +1046,25 @@ ConfigWatchStamp(void)
     ConfigCandidates(&paths);
     for (size_t i = 0; i < CONFIG_MAX_CANDIDATES; i++) {
         if (paths.set[i]) {
-            stamp = ConfigMix(stamp, PlatformFileStamp(paths.path[i]));
+            stamp = NumHash(stamp, PlatformFileStamp(paths.path[i]));
         }
     }
 #if defined(__linux__)
     if (ConfigOmarchyCurrentPath(buf, "theme.name")) {
-        stamp = ConfigMix(stamp, PlatformFileStamp(buf));
+        stamp = NumHash(stamp, PlatformFileStamp(buf));
     }
     if (ConfigOmarchyThemePath(buf, "colors.toml")) {
-        stamp = ConfigMix(stamp, PlatformFileStamp(buf));
+        stamp = NumHash(stamp, PlatformFileStamp(buf));
     }
     if (ConfigOmarchyThemePath(buf, "alacritty.toml")) {
-        stamp = ConfigMix(stamp, PlatformFileStamp(buf));
+        stamp = NumHash(stamp, PlatformFileStamp(buf));
     }
     if (ConfigViciThemePath(buf, "colors.toml")) {
-        stamp = ConfigMix(stamp, PlatformFileStamp(buf));
+        stamp = NumHash(stamp, PlatformFileStamp(buf));
     }
 #endif
     if (ConfigXdgPath(buf, "alacritty/alacritty.toml")) {
-        stamp = ConfigMix(stamp, PlatformFileStamp(buf));
+        stamp = NumHash(stamp, PlatformFileStamp(buf));
     }
     return stamp;
 }
@@ -1084,6 +1081,7 @@ ConfigSlotNth(int i)
     };
     int n = sizeof kinds / sizeof *kinds;
 
+    assert(i >= 0 && i < CONFIG_SLOTS);
     return i < n ? (config_slot){ kinds[i], 0 } : (config_slot){ CONFIG_SLOT_PALETTE, (uint8_t)(i - n) };
 }
 
@@ -1306,6 +1304,7 @@ ConfigFind(str src, config_slot slot)
             return at;
         }
         ConfigSkipSpaces(&p);
+        assert(ConfigAt(&p, '='));
         p.i++;
         ConfigSkipSpaces(&p);
         start = p.i;
@@ -1338,6 +1337,7 @@ ConfigPut(str_buf *text, config_slot slot, const config *c)
     str_buf out = { 0 };
     bool ok;
 
+    assert(at.start <= at.end && at.end <= src.len);
     before = StrTake(src, at.start);
     after = StrDrop(src, at.end);
     ok = StrBufAppend(&out, before);
@@ -1357,10 +1357,10 @@ ConfigPut(str_buf *text, config_slot slot, const config *c)
     }
     ok = ok && StrBufAppend(&out, after);
     if (!ok) {
-        StrBufFree(&out);
+        ArenaRelease(&out.memory);
         return false;
     }
-    StrBufFree(text);
+    ArenaRelease(&text->memory);
     *text = out;
     return true;
 }
@@ -1396,6 +1396,7 @@ ConfigSave(const config *old, const config *next)
     str_buf text = { 0 };
     size_t len = SIZE_MAX;
     uint8_t *bytes;
+    arena memory = { 0 };
     bool changed = false, ok = true;
 
     ConfigCandidates(&paths);
@@ -1404,16 +1405,16 @@ ConfigSave(const config *old, const config *next)
         PlatformDiagnosticsReport("cannot save the settings: there is no folder for them");
         return false;
     }
-    bytes = PlatformFileRead(path, CONFIG_MAX_FILE, &len);
+    bytes = PlatformFileRead(&memory, path, CONFIG_MAX_FILE, &len);
     if (bytes) {
         ok = StrBufAppend(&text, (str){ (const char *)bytes, len });
-        free(bytes);
     } else if (len && PlatformFileExists(path)) {
         ok = false;
     }
+    ArenaRelease(&memory);
     if (!ok || ConfigParse(StrBufView(&text), NULL, &want, NULL)) {
         PlatformDiagnosticsReport("cannot save the settings: %s cannot be read", path);
-        StrBufFree(&text);
+        ArenaRelease(&text.memory);
         return false;
     }
     for (int i = 0; i < CONFIG_SLOTS; i++) {
@@ -1428,7 +1429,7 @@ ConfigSave(const config *old, const config *next)
     if (!ok) {
         PlatformDiagnosticsReport("cannot save the settings: %s cannot be written", path);
     }
-    StrBufFree(&text);
+    ArenaRelease(&text.memory);
     return ok;
 }
 #endif
@@ -1452,7 +1453,7 @@ ConfigNumber(const char *label, float number, float min, float max, float step)
 {
     return (setting){
         .kind = SETTING_NUMBER, .label = label, .number = number, .step = step,
-        .min = number < min ? number : min, .max = number > max ? number : max,
+        .min = MIN(number, min), .max = MAX(number, max),
     };
 }
 
@@ -1487,6 +1488,7 @@ ConfigToSettings(const config *c, settings *s)
 
         n += stbsp_snprintf(list[CONFIG_SETTING_FALLBACKS].text + n, SETTING_TEXT_MAX - n, "%s%.*s", i ? ", " : "", (int)name.len,
                             name.ptr);
+        assert(n < SETTING_TEXT_MAX);
     }
     list[CONFIG_SETTING_SIZE] = ConfigNumber("Font size", c->font_size, 4, 96, 1);
     list[CONFIG_SETTING_PAD] = ConfigNumber("Padding", (float)c->pad_px, 0, 200, 1);
