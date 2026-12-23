@@ -311,7 +311,7 @@ BenchSpeed(void)
 #if defined(__x86_64__)
     __asm__ volatile(".p2align 6\n1: dec %0\n jnz 1b" : "+r"(n) : : "cc");
 #else
-    __asm__ volatile(".p2align 6\n1: subs %0, %0, #1\n b.ne 1b" : "+r"(n) : : "cc");
+    __asm__ volatile("1: subs %0, %0, #1\n b.ne 1b" : "+r"(n) : : "cc");
 #endif
     return (double)BENCH_CHAIN / (double)(BenchTicks() - t0);
 }

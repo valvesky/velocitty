@@ -1,0 +1,66 @@
+name: Tests
+
+# Builds and tests on ARM64: with asserts first, then the packages as a release
+# has them. Nothing is published.
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7.0.1
+      - name: Install X11 headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libx11-dev
+      - name: Test
+        run: |
+          cc -O2 -o build build.c
+          ./build test
+      - name: Test the release build and package it
+        run: ./build package 0.0.0-ci
+
+  windows-arm64:
+    runs-on: windows-11-arm
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      # gcc-compat has clang answer to gcc, which is what build.c runs.
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: CLANGARM64
+          update: true
+          install: mingw-w64-clang-aarch64-clang mingw-w64-clang-aarch64-gcc-compat
+
+      - name: Put the CLANGARM64 toolchain first on PATH
+        run: |
+          "${{ steps.msys2.outputs.msys2-location }}\clangarm64\bin" | Add-Content -Path $env:GITHUB_PATH
+
+      - name: Test
+        run: |
+          gcc --version
+          gcc -O2 -o build.exe build.c
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          .\build.exe test
+          exit $LASTEXITCODE
+
+      - name: Test the release build and package it
+        run: |
+          .\build.exe package 0.0.0-ci
+          exit $LASTEXITCODE

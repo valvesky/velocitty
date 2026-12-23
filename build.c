@@ -86,7 +86,7 @@ Vendor(void)
             .inputs = { "lib/vendor.c" },
             .flags = {
                 "-c", "-std=gnu99", march, "-w",
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(__x86_64__)
                 "-Wa,-muse-unaligned-vector-move",
 #endif
 #if defined(__x86_64__) || defined(__i386__)
@@ -108,7 +108,13 @@ Late(const char *dll, const char *functions)
 {
     static char libs[4][64];
     static int len;
-    char *lib = libs[len++ % 4], def[64];
+    char *lib = libs[len++ % 4];
+#if defined(__clang__)
+    /* LLVM's dlltool cannot make such a library, but its linker needs none. */
+    (void)functions;
+    snprintf(lib, sizeof libs[0], "-Wl,--delayload=%s.dll,-l%s", dll, dll);
+#else
+    char def[64];
     FILE *f;
 
     snprintf(lib, sizeof libs[0], "obj/late-%s.a", dll);
@@ -125,6 +131,7 @@ Late(const char *dll, const char *functions)
     if (fclose(f) || PoofCmd("dlltool", "-d", def, "-y", lib)) {
         exit(1);
     }
+#endif
     return lib;
 }
 #endif
@@ -350,7 +357,7 @@ Build(const char *output, const char *input, const char *resource, bool gui)
             "-std=gnu99", march, "-Wall", "-Wextra", "-Werror", "-Wno-unused-function", "-ffp-contract=off",
             "-isystem", "lib/wuffs",
             "-isystem", "lib/stb",
-#if defined(_WIN32)
+#if defined(_WIN32) && defined(__x86_64__)
             "-Wa,-muse-unaligned-vector-move",
 #endif
 #if defined(__x86_64__) || defined(__i386__)
